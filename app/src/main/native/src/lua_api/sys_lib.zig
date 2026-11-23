@@ -154,6 +154,17 @@ fn l_uid(L: ?*lua.lua_State) callconv(.c) c_int {
     return 1;
 }
 
+var g_fallback_proc_buf: [256]u8 = @splat(0);
+var g_fallback_proc_len: usize = 0;
+
+/// 在早期 onModuleLoaded 尚未完成 setArgV0（cmdline 还是 `<pre-initialized>`）时提供真实进程名兜底
+pub fn setProcessNameFallback(name: []const u8) void {
+    const n = @min(name.len, g_fallback_proc_buf.len);
+    if (n == 0) return;
+    @memcpy(g_fallback_proc_buf[0..n], name[0..n]);
+    g_fallback_proc_len = n;
+}
+
 fn readProcCmdline(buf: *[512]u8) []const u8 {
     const fd = bionic.open("/proc/self/cmdline", bionic.O_RDONLY);
     if (fd < 0) return "";
@@ -168,16 +179,27 @@ fn readProcCmdline(buf: *[512]u8) []const u8 {
     return slice;
 }
 
+fn resolveProcessName(buf: *[512]u8) []const u8 {
+    const cmdline = readProcCmdline(buf);
+    if (cmdline.len > 0 and !std.mem.eql(u8, cmdline, "<pre-initialized>")) {
+        return cmdline;
+    }
+    if (g_fallback_proc_len > 0) {
+        return g_fallback_proc_buf[0..g_fallback_proc_len];
+    }
+    return cmdline;
+}
+
 fn l_process_name(L: ?*lua.lua_State) callconv(.c) c_int {
     var buf: [512]u8 = undefined;
-    const name = readProcCmdline(&buf);
+    const name = resolveProcessName(&buf);
     lua.lua_pushlstring(L, name.ptr, name.len);
     return 1;
 }
 
 fn l_package_name(L: ?*lua.lua_State) callconv(.c) c_int {
     var buf: [512]u8 = undefined;
-    const proc = readProcCmdline(&buf);
+    const proc = resolveProcessName(&buf);
     const pkg = if (std.mem.indexOfScalar(u8, proc, ':')) |colon| proc[0..colon] else proc;
     lua.lua_pushlstring(L, pkg.ptr, pkg.len);
     return 1;

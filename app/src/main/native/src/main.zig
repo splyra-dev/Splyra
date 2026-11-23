@@ -21,8 +21,16 @@ export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeStartEngine(
     env: [*c]jni.JNIEnv,
     thiz: jni.jobject,
     script_bytes: jni.jbyteArray,
+    process_name: jni.jstring,
 ) callconv(.c) void {
     sys_lib.initJniBridge(env, thiz);
+
+    if (process_name != null) {
+        if (env.*.*.GetStringUTFChars.?(env, process_name, null)) |c_proc| {
+            defer env.*.*.ReleaseStringUTFChars.?(env, process_name, c_proc);
+            sys_lib.setProcessNameFallback(std.mem.span(@as([*:0]const u8, @ptrCast(c_proc))));
+        }
+    }
 
     lua_engine.lock();
     defer lua_engine.unlock();

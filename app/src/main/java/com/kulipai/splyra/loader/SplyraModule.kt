@@ -57,7 +57,7 @@ class SplyraModule : XposedModule() {
         }
     }
 
-    private external fun nativeStartEngine(scriptBytes: ByteArray)
+    private external fun nativeStartEngine(scriptBytes: ByteArray, processName: String)
 
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         super.onModuleLoaded(param)
@@ -79,7 +79,7 @@ class SplyraModule : XposedModule() {
                 read(DEBUG_LUA_PATH)
             }
 
-            nativeStartEngine(scriptBytes)
+            nativeStartEngine(scriptBytes, param.processName)
 
 //            Log.d(TAG, "Native library loaded in ${param.processName}")
 
