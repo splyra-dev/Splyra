@@ -1,0 +1,102 @@
+const std = @import("std");
+const lua = @import("../head/luajit.zig");
+
+// 只收集“当前正在执行 REPL 命令的线程”里产生的 print() 输出，
+// 避免后台其他线程触发的 Hook 日志混进命令行终端里。
+threadlocal var tl_capture_buf: ?*std.ArrayList(u8) = null;
+threadlocal var tl_capture_alloc: std.mem.Allocator = undefined;
+
+/// 供 lua_engine 的 print 实现调用
+pub fn capturePrint(msg: []const u8) void {
+    const buf = tl_capture_buf orelse return;
+    buf.appendSlice(tl_capture_alloc, msg) catch return;
+    buf.append(tl_capture_alloc, '\n') catch return;
+}
+
+pub const EvalResult = struct {
+    status: u8,
+    output: []u8,
+};
+
+/// Frida 风格求值：先尝试 `"return " ++ code`，syntax error 时再按普通语句执行，并捕获返回值与 print 输出
+pub fn evalLuaCode(L: ?*lua.lua_State, allocator: std.mem.Allocator, code: []const u8) EvalResult {
+    var out: std.ArrayList(u8) = .empty;
+    tl_capture_alloc = allocator;
+    tl_capture_buf = &out;
+    defer tl_capture_buf = null;
+
+    const top_before = lua.lua_gettop(L);
+    defer lua.lua_settop(L, top_before);
+
+    var loaded = false;
+    if (std.fmt.allocPrint(allocator, "return {s}", .{code})) |expr_code| {
+        defer allocator.free(expr_code);
+        if (lua.luaL_loadbuffer(L, expr_code.ptr, expr_code.len, "=repl") == lua.LUA_OK) {
+            loaded = true;
+        } else {
+            lua.lua_settop(L, top_before);
+        }
+    } else |_| {}
+
+    if (!loaded) {
+        if (lua.luaL_loadbuffer(L, code.ptr, code.len, "=repl") != lua.LUA_OK) {
+            var err_len: usize = 0;
+            const err_ptr = lua.lua_tolstring(L, -1, &err_len);
+            const msg = if (err_ptr != null) err_ptr[0..err_len] else "syntax error";
+            out.appendSlice(allocator, msg) catch {};
+            return .{ .status = 1, .output = out.toOwnedSlice(allocator) catch &.{} };
+        }
+    }
+
+    if (lua.lua_pcall(L, 0, lua.LUA_MULTRET, 0) != lua.LUA_OK) {
+        var err_len: usize = 0;
+        const err_ptr = lua.lua_tolstring(L, -1, &err_len);
+        const msg = if (err_ptr != null) err_ptr[0..err_len] else "runtime error";
+        out.appendSlice(allocator, msg) catch {};
+        return .{ .status = 1, .output = out.toOwnedSlice(allocator) catch &.{} };
+    }
+
+    const top_after = lua.lua_gettop(L);
+    if (top_after > top_before) {
+        _ = lua.lua_getglobal(L, "tostring");
+        const tostring_idx = lua.lua_gettop(L);
+        var i: c_int = top_before + 1;
+        while (i <= top_after) : (i += 1) {
+            if (i > top_before + 1) out.append(allocator, '\t') catch {};
+            lua.lua_pushvalue(L, tostring_idx);
+            lua.lua_pushvalue(L, i);
+            if (lua.lua_pcall(L, 1, 1, 0) == lua.LUA_OK) {
+                var rlen: usize = 0;
+                const rptr = lua.lua_tolstring(L, -1, &rlen);
+                if (rptr != null) out.appendSlice(allocator, rptr[0..rlen]) catch {};
+            }
+            lua.lua_settop(L, tostring_idx);
+        }
+    }
+
+    while (out.items.len > 0 and out.items[out.items.len - 1] == '\n') {
+        _ = out.pop();
+    }
+
+    return .{ .status = 0, .output = out.toOwnedSlice(allocator) catch &.{} };
+}
+
+test "repl.evalLuaCode expression, statement and print capture" {
+    const L = lua.luaL_newstate() orelse return error.LuaInitFailed;
+    defer lua.lua_close(L);
+    lua.luaL_openlibs(L);
+
+    const alloc = std.testing.allocator;
+    const r1 = evalLuaCode(L, alloc, "1 + 2");
+    defer alloc.free(r1.output);
+    try std.testing.expectEqual(@as(u8, 0), r1.status);
+    try std.testing.expectEqualStrings("3", r1.output);
+
+    const r2 = evalLuaCode(L, alloc, "x = 42");
+    defer alloc.free(r2.output);
+    try std.testing.expectEqual(@as(u8, 0), r2.status);
+
+    const r3 = evalLuaCode(L, alloc, "x * 2");
+    defer alloc.free(r3.output);
+    try std.testing.expectEqualStrings("84", r3.output);
+}

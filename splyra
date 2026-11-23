@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Splyra CLI (splyra) - Android Native + LuaJIT Dynamic Hook & REPL Tool
+"""
+
+import os
+import sys
+import subprocess
+import argparse
+import time
+import re
+import socket
+import struct
+import threading
+from collections import deque
+
+MODULE_PKG = "com.kulipai.splyra"
+RECEIVER = f"{MODULE_PKG}/.cli.CliReceiver"
+DEFAULT_REMOTE_LUA = "/data/local/tmp/a.lua"
+DEFAULT_LOG_TAGS = ["Splyra", "ZIG"]
+DEFAULT_REPL_PORT = 27042
+
+
+class Color:
+    GREEN = "\033[92m"
+    CYAN = "\033[96m"
+    YELLOW = "\033[93m"
+    RED = "\033[91m"
+    GRAY = "\033[90m"
+    BOLD = "\033[1m"
+    RESET = "\033[0m"
+
+
+def log_info(msg):
+    print(f"{Color.CYAN}[*]{Color.RESET} {msg}")
+
+
+def log_success(msg):
+    print(f"{Color.GREEN}[+]{Color.RESET} {msg}")
+
+
+def log_warn(msg):
+    print(f"{Color.YELLOW}[!]{Color.RESET} {msg}")
+
+
+def log_error(msg):
+    print(f"{Color.RED}[-]{Color.RESET} {msg}")
+
+
+def run_cmd(cmd, capture=True, check=True):
+    if capture:
+        res = subprocess.run(
+            cmd, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        if check and res.returncode != 0:
+            return None, res.stderr.strip()
+        return res.stdout.strip(), res.stderr.strip()
+    return subprocess.run(cmd, shell=True).returncode
+
+
+def ensure_device():
+    out, _ = run_cmd("adb get-state")
+    if out != "device":
+        log_error("未检测到已连接的 Android 设备，请检查 adb 连接！")
+        sys.exit(1)
+
+
+def resolve_package(pkg):
+    if not pkg:
+        return None
+    aliases = {
+        "0x8": "com.ad2001.frida0x8",
+        "0x9": "com.ad2001.a0x9",
+        "0xa": "com.ad2001.frida0xa",
+        "0xb": "com.ad2001.frida0xb",
+        "frida0x8": "com.ad2001.frida0x8",
+        "a0x9": "com.ad2001.a0x9",
+        "frida0xa": "com.ad2001.frida0xa",
+        "frida0xb": "com.ad2001.frida0xb",
+    }
+    return aliases.get(pkg.lower(), pkg)
+
+
+def send_module_broadcast(action, extras=None):
+    cmd = f"adb shell am broadcast --receiver-foreground -a {action} -n {RECEIVER}"
+    if extras:
+        for k, v in extras.items():
+            cmd += f" --es {k} '{v}'"
+    out, _ = run_cmd(cmd)
+
+    m = re.search(r'data="([^"]+)"', out or "", re.DOTALL)
+    if m:
+        return m.group(1)
+
+    # 兼容部分 ROM 进程冻结机制，唤醒后重试
+    run_cmd(f"adb shell am force-stop {MODULE_PKG}")
+    time.sleep(0.3)
+    out, _ = run_cmd(cmd)
+    m = re.search(r'data="([^"]+)"', out or "", re.DOTALL)
+    if m:
+        return m.group(1)
+    return out
+
+
+# ==================== REPL Socket 通信层 ====================
+
+def setup_adb_forward(port, remote="localabstract:splyra_repl"):
+    out, err = run_cmd(f"adb forward tcp:{port} {remote}")
+    if out is None:
+        log_error(f"adb forward 端口 {port} -> {remote} 失败: {err}")
+        return False
+    return True
+
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _send_once(port, lua_code):
+    payload = lua_code.encode("utf-8")
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(struct.pack("<I", len(payload)) + payload)
+
+        # 响应协议: [1B status: 0=OK, 1=ERR] + [4B u32 LE len] + [utf-8 body]
+        hdr = recv_exact(sock, 5)
+        if not hdr:
+            raise ConnectionResetError("EOF before header")
+        status, body_len = struct.unpack("<BI", hdr)
+        if body_len == 0:
+            return status, ""
+        body = recv_exact(sock, body_len)
+        if body is None:
+            return 1, "接收响应体不完整"
+        return status, body.decode("utf-8", errors="replace")
+
+
+def send_lua_eval(port, lua_code):
+    """先尝试 localabstract:splyra_repl (免 INTERNET 权限)，不通时自动回退到 TCP 端口"""
+    try:
+        return _send_once(port, lua_code)
+    except (ConnectionError, OSError):
+        if setup_adb_forward(port, f"tcp:{port}"):
+            try:
+                return _send_once(port, lua_code)
+            finally:
+                # 恢复默认 localabstract 映射，方便下次连接无网络权限进程
+                setup_adb_forward(port, "localabstract:splyra_repl")
+        raise
+
+
+# ==================== 子命令实现 ====================
+
+def cmd_info(args):
+    """获取框架、作用域、运行进程等 API 102 信息"""
+    log_info("正在查询 Splyra & LSPosed 运行状态 (API 102)...")
+    res = send_module_broadcast("com.kulipai.splyra.ACTION_INFO")
+    if res:
+        print(f"\n{Color.BOLD}{res}{Color.RESET}\n")
+    else:
+        log_warn("未获取到返回数据，请检查 Splyra 是否在 LSPosed 中启用！")
+
+
+def cmd_reload(args):
+    """热重载指定或所有运行中目标"""
+    pkg = resolve_package(args.package)
+    log_info(f"正在触发模块热重载 (Hot Reload) -> {pkg or '全部运行中目标'}...")
+    extras = {"package": pkg} if pkg else {}
+    res = send_module_broadcast("com.kulipai.splyra.ACTION_RELOAD", extras)
+    if res:
+        log_success(res)
+
+
+def cmd_scope(args):
+    """作用域管理"""
+    sub = args.scope_action
+    if sub == "list" or not sub:
+        res = send_module_broadcast("com.kulipai.splyra.ACTION_INFO")
+        if res:
+            for line in res.splitlines():
+                if "Scope" in line:
+                    print(f"{Color.GREEN}{line}{Color.RESET}")
+    elif sub == "add":
+        pkg = resolve_package(args.target_package)
+        if not pkg:
+            log_error("请指定要申请作用域的包名: splyra scope add <package>")
+            return
+        log_info(f"正在向 LSPosed 动态申请添加作用域: {pkg} (请看手机弹窗)...")
+        res = send_module_broadcast("com.kulipai.splyra.ACTION_SCOPE", {"package": pkg})
+        if res:
+            log_success(res)
+
+
+def cmd_push(args):
+    """仅推送脚本"""
+    src = args.script
+    if not os.path.exists(src):
+        log_error(f"本地脚本不存在: {src}")
+        return False
+    dst = args.dest or DEFAULT_REMOTE_LUA
+    log_info(f"推送脚本: {src} -> {dst}")
+    run_cmd(f"adb push {src} {dst}")
+    run_cmd(f"adb shell chmod 777 {dst}")
+    log_success("推送完成 (777 权限已就绪)")
+    return True
+
+
+def build_logcat_cmd(tags, tail_lines=None):
+    specs = [f"{t}:V" for t in tags]
+    cmd = ["adb", "logcat", "-v", "time"]
+    if tail_lines is not None:
+        cmd.extend(["-T", str(tail_lines)])
+    cmd.extend(["-s", *specs])
+    return cmd
+
+
+def format_log_line(line_str):
+    if " E " in line_str or " E/" in line_str:
+        return f"{Color.RED}{line_str}{Color.RESET}"
+    if " W " in line_str or " W/" in line_str:
+        return f"{Color.YELLOW}{line_str}{Color.RESET}"
+    if " I " in line_str or " I/" in line_str:
+        return f"{Color.GREEN}{line_str}{Color.RESET}"
+    if " D " in line_str or " D/" in line_str:
+        return f"{Color.CYAN}{line_str}{Color.RESET}"
+    return line_str
+
+
+def cmd_log(args, proc=None):
+    """流式监听日志"""
+    tags = args.tag.split(",") if args.tag else DEFAULT_LOG_TAGS
+    if args.clear and not proc:
+        run_cmd("adb logcat -c")
+        log_info("Logcat 缓冲区已清空")
+
+    if not proc:
+        log_info(f"正在监听日志 (Tags: {Color.BOLD}{', '.join(tags)}{Color.RESET}). 按 Ctrl+C 退出...")
+        proc = subprocess.Popen(
+            build_logcat_cmd(tags), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+
+    try:
+        for line in proc.stdout:
+            line_str = line.strip()
+            if not line_str or line_str.startswith("--------- beginning"):
+                continue
+            print(format_log_line(line_str))
+    except KeyboardInterrupt:
+        print("\n")
+        log_info("已停止监听日志")
+    finally:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
+def cmd_run(args):
+    """一键运行/热测工作流"""
+    pkg = resolve_package(args.package)
+    if not pkg:
+        log_error("必须指定目标应用包名 (-p)！例如: splyra -p 0x9 -s a.lua")
+        return
+
+    if args.script:
+        if not cmd_push(args):
+            return
+
+    if args.reload:
+        log_info(f"⚡ 使用 API 102 热重载目标进程: {pkg}")
+        cmd_reload(args)
+        if not args.no_log:
+            cmd_log(args)
+        return
+
+    log_info(f"正在停止旧进程: {pkg}")
+    run_cmd(f"adb shell am force-stop {pkg}")
+    if not args.no_clear:
+        run_cmd("adb logcat -c")
+
+    tags = args.tag.split(",") if args.tag else DEFAULT_LOG_TAGS
+    proc = None
+    if not args.no_log:
+        proc = subprocess.Popen(
+            build_logcat_cmd(tags), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+
+    log_info(f"正在拉起目标应用: {pkg}")
+    run_cmd(f"adb shell monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
+    log_success(f"目标已拉起: {pkg}\n")
+
+    if not args.no_log and proc:
+        cmd_log(args, proc)
+
+
+def cmd_eval(args):
+    """单次向目标进程发送一段 Lua 代码或本地文件立即执行"""
+    port = args.port
+    if not setup_adb_forward(port):
+        return
+
+    if args.file:
+        if not os.path.exists(args.file):
+            log_error(f"本地文件不存在: {args.file}")
+            return
+        with open(args.file, "r", encoding="utf-8") as f:
+            code = f.read()
+    else:
+        code = args.code
+
+    if not code:
+        log_error("请提供要执行的 Lua 代码 (-e) 或脚本文件 (-f)")
+        return
+
+    try:
+        status, output = send_lua_eval(port, code)
+        if status == 0:
+            if output:
+                print(output)
+            else:
+                log_success("执行成功 (无返回值)")
+        else:
+            log_error(f"Lua 执行出错:\n{output}")
+    except ConnectionRefusedError:
+        log_error(f"连接 127.0.0.1:{port} 被拒绝！请确认目标进程已启动，且 Zig REPL 服务已开启。")
+    except Exception as e:
+        log_error(f"通信失败: {e}")
+
+
+def wait_for_repl(port, timeout_sec=5.0):
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        try:
+            status, _ = send_lua_eval(port, "return true")
+            if status == 0:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.2)
+    return False
+
+
+def cmd_repl(args):
+    """类似 Frida CLI 的交互式 Lua 终端（支持同时 -p 启动目标、-s/-l 推脚本，并实时输出后台日志）"""
+    port = args.port
+    if not setup_adb_forward(port):
+        return
+
+    script = getattr(args, "script", None)
+    package = getattr(args, "package", None)
+    cleared_during_launch = False
+    if script:
+        if not cmd_push(args):
+            return
+
+    if package:
+        pkg = resolve_package(package)
+        if getattr(args, "reload", False):
+            cmd_reload(args)
+        else:
+            log_info(f"正在停止旧进程: {pkg}")
+            run_cmd(f"adb shell am force-stop {pkg}")
+            if not getattr(args, "no_clear", False):
+                run_cmd("adb logcat -c")
+                cleared_during_launch = True
+            log_info(f"正在拉起目标应用: {pkg}")
+            run_cmd(f"adb shell monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
+            log_info("等待目标进程 REPL 监听就绪...")
+            if wait_for_repl(port, timeout_sec=5.0):
+                log_success(f"{pkg} REPL 已连接就绪！")
+            else:
+                log_warn("暂未探测到 REPL 响应（可先看 `splyra log`，或进入后直接回车重试）")
+
+    # 支持上下键历史记录与自动补全体验
+    rl_module = None
+    try:
+        import readline as rl_module  # noqa: F401
+    except ImportError:
+        pass
+
+    tag_arg = getattr(args, "tag", None)
+    tags = tag_arg.split(",") if tag_arg else DEFAULT_LOG_TAGS
+    live_log = not getattr(args, "no_log", False)
+
+    prompt_str = f"{Color.GREEN}splyra>{Color.RESET} "
+    io_lock = threading.Lock()
+    prompt_state = {"active": False}
+    recent_logs = deque(maxlen=200)
+    stop_event = threading.Event()
+    log_proc = None
+
+    print(f"{Color.BOLD}{Color.CYAN}=== Splyra Interactive Lua REPL (port {port}) ==={Color.RESET}")
+    log_hint = f"后台日志实时开启 (Tags: {', '.join(tags)})" if live_log else "后台日志已关闭 (--no-log)"
+    print(f"{Color.GRAY}直接输入 Lua 代码回车执行；.help 查看命令，.exit 退出；{log_hint}。{Color.RESET}\n")
+
+    if live_log:
+        tail_lines = None if cleared_during_launch else 15
+        log_proc = subprocess.Popen(
+            build_logcat_cmd(tags, tail_lines=tail_lines),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+        def _log_reader():
+            try:
+                for raw in log_proc.stdout:
+                    if stop_event.is_set():
+                        break
+                    line_str = raw.strip()
+                    if not line_str or line_str.startswith("--------- beginning"):
+                        continue
+                    recent_logs.append(line_str)
+                    formatted = format_log_line(line_str)
+                    with io_lock:
+                        if prompt_state["active"] and sys.stdout.isatty():
+                            buf = rl_module.get_line_buffer() if rl_module else ""
+                            sys.stdout.write(f"\r\033[K{formatted}\n{prompt_str}{buf}")
+                            sys.stdout.flush()
+                        else:
+                            print(formatted, flush=True)
+            except Exception:
+                pass
+
+        threading.Thread(target=_log_reader, daemon=True).start()
+
+    try:
+        while True:
+            try:
+                with io_lock:
+                    prompt_state["active"] = True
+                line = input(prompt_str)
+            except (EOFError, KeyboardInterrupt):
+                with io_lock:
+                    prompt_state["active"] = False
+                print("\n")
+                log_info("退出 REPL")
+                break
+            finally:
+                with io_lock:
+                    prompt_state["active"] = False
+
+            cmd = line.strip()
+            if not cmd:
+                continue
+            if cmd in (".exit", ".quit", "exit", "quit"):
+                break
+            if cmd == ".help":
+                with io_lock:
+                    print(
+                        "  .file <path>   读取本地 .lua 文件并在目标进程立刻执行\n"
+                        "  .log [n]       显示最近 n 条 ZIG/Splyra 日志（默认 30 条）\n"
+                        "  .reload [pkg]  触发 API 102 热重载\n"
+                        "  .exit          退出交互终端\n"
+                        "  其它任何输入    直接发送给目标进程 LuaJIT 执行 (如: Native.VERSION)"
+                    )
+                continue
+            if cmd.startswith(".log"):
+                parts = cmd.split(maxsplit=1)
+                count = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 30
+                if live_log and recent_logs:
+                    lines_to_show = list(recent_logs)[-count:]
+                else:
+                    specs = [f"{t}:V" for t in tags]
+                    out, _ = run_cmd(f"adb logcat -d -v time -t {count} -s " + " ".join(specs), check=False)
+                    lines_to_show = [
+                        l.strip() for l in (out or "").splitlines()
+                        if l.strip() and not l.strip().startswith("--------- beginning")
+                    ]
+                with io_lock:
+                    for item in lines_to_show:
+                        print(format_log_line(item))
+                continue
+            if cmd.startswith(".file "):
+                fpath = cmd[6:].strip()
+                if not os.path.exists(fpath):
+                    log_error(f"文件不存在: {fpath}")
+                    continue
+                with open(fpath, "r", encoding="utf-8") as f:
+                    cmd = f.read()
+            elif cmd.startswith(".reload"):
+                parts = cmd.split(maxsplit=1)
+                pkg = resolve_package(parts[1]) if len(parts) > 1 else None
+                res = send_module_broadcast(
+                    "com.kulipai.splyra.ACTION_RELOAD", {"package": pkg} if pkg else {}
+                )
+                with io_lock:
+                    print(res or "")
+                continue
+
+            try:
+                status, output = send_lua_eval(port, cmd)
+                with io_lock:
+                    if status == 0:
+                        if output:
+                            print(output)
+                    else:
+                        print(f"{Color.RED}{output}{Color.RESET}")
+            except (ConnectionRefusedError, ConnectionResetError):
+                with io_lock:
+                    log_error(
+                        f"无法连接目标 REPL 服务 (127.0.0.1:{port} -> @splyra_repl)。\n"
+                        "    可能原因：1) 目标 App 尚未打开或不在 LSPosed 作用域内；"
+                        "2) Zig REPL 服务未启动（请用 `splyra log` 查看 ZIG 日志）。"
+                    )
+            except Exception as e:
+                with io_lock:
+                    log_error(f"执行异常: {e}")
+    finally:
+        stop_event.set()
+        if log_proc is not None:
+            try:
+                log_proc.terminate()
+            except Exception:
+                pass
+
+
+# ==================== 主入口 ====================
+
+def main():
+    ensure_device()
+
+    parser = argparse.ArgumentParser(
+        prog="splyra",
+        description=f"{Color.BOLD}Splyra CLI{Color.RESET} - Android Native + LuaJIT 动态 Hook & 交互式调试工具",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""常用示例:
+  splyra -p 0x9 -s a.lua        推送 a.lua，重启 0x9 并监听 Splyra/ZIG 日志
+  splyra -p 0x9 -s a.lua -r     推送 a.lua，使用 API 102 热重载 (不杀 App)
+  splyra -e "return 1 + 1"      向运行中的目标进程直接发送一行 Lua 代码执行
+  splyra repl                   进入类似 Frida 的交互式 Lua 终端
+  splyra info                   查看框架信息、API 版本、作用域与运行中进程
+  splyra scope add com.xxx.app  申请添加目标包到作用域
+  splyra log                    实时监听 Splyra 与 ZIG 日志
+""",
+    )
+
+    parser.add_argument("-p", "--package", help="目标应用包名 (支持 0x8, 0x9, 0xa, 0xb 等别名)")
+    parser.add_argument("-s", "-l", "--script", "--lua", help="本地 Lua 脚本路径")
+    parser.add_argument("-r", "--reload", action="store_true", help="使用 API 102 热重载模式")
+    parser.add_argument("-e", "--eval", dest="top_eval", help="直接发送一段 Lua 代码在目标进程运行")
+    parser.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help=f"REPL Socket 端口 (默认: {DEFAULT_REPL_PORT})")
+    parser.add_argument("--dest", help=f"推送路径 (默认: {DEFAULT_REMOTE_LUA})")
+    parser.add_argument("--no-log", action="store_true", help="启动后不自动追踪日志")
+    parser.add_argument("--no-clear", action="store_true", help="启动时不清空旧 logcat")
+    parser.add_argument("-c", "--clear", action="store_true", help="清空 logcat")
+    parser.add_argument("-t", "--tag", help="自定义日志过滤 Tag (逗号分隔，默认: Splyra,ZIG)")
+
+    subparsers = parser.add_subparsers(dest="subcommand", help="子命令")
+
+    p_run = subparsers.add_parser("run", help="启动应用并运行 Lua 脚本")
+    p_run.add_argument("package", nargs="?", help="目标包名")
+    p_run.add_argument("script", nargs="?", help="本地 Lua 脚本")
+    p_run.add_argument("-p", "--package-opt", dest="package", help="目标包名")
+    p_run.add_argument("-s", "-l", "--script-opt", dest="script", help="本地 Lua 脚本")
+    p_run.add_argument("-r", "--reload", action="store_true", help="热重载模式")
+    p_run.add_argument("--no-log", action="store_true", help="不跟踪日志")
+    p_run.add_argument("-t", "--tag", help="日志 Tag")
+
+    subparsers.add_parser("info", help="查看 Splyra & LSPosed 状态")
+
+    p_reload = subparsers.add_parser("reload", help="触发 API 102 模块热重载")
+    p_reload.add_argument("package", nargs="?", help="目标包名")
+
+    p_scope = subparsers.add_parser("scope", help="管理 LSPosed 模块作用域")
+    p_scope.add_argument("scope_action", choices=["list", "add"], default="list", nargs="?")
+    p_scope.add_argument("target_package", nargs="?", help="包名")
+
+    p_push = subparsers.add_parser("push", help="仅推送本地脚本到手机端")
+    p_push.add_argument("script", help="本地 Lua 脚本路径")
+    p_push.add_argument("--dest", help=f"手机端目标路径 (默认: {DEFAULT_REMOTE_LUA})")
+
+    p_log = subparsers.add_parser("log", help="监听日志输出")
+    p_log.add_argument("-c", "--clear", action="store_true", help="清空历史日志")
+    p_log.add_argument("-t", "--tag", help="日志 Tag (逗号分隔)")
+
+    p_eval = subparsers.add_parser("eval", help="单次执行 Lua 代码或文件")
+    p_eval.add_argument("code", nargs="?", help="Lua 代码字符串")
+    p_eval.add_argument("-f", "--file", help="本地 Lua 文件路径")
+    p_eval.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help="REPL 端口")
+
+    p_repl = subparsers.add_parser("repl", help="进入类似 Frida 的交互式 Lua 终端")
+    p_repl.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名 (支持别名，自动拉起)")
+    p_repl.add_argument("-s", "-l", "--script", "--lua", default=argparse.SUPPRESS, help="进入 REPL 前先推送 Lua 脚本")
+    p_repl.add_argument("-r", "--reload", action="store_true", default=argparse.SUPPRESS, help="使用 API 102 热重载模式")
+    p_repl.add_argument("--dest", default=argparse.SUPPRESS, help=f"脚本推送路径 (默认: {DEFAULT_REMOTE_LUA})")
+    p_repl.add_argument("--no-log", action="store_true", default=argparse.SUPPRESS, help="关闭 REPL 实时后台日志输出")
+    p_repl.add_argument("--no-clear", action="store_true", default=argparse.SUPPRESS, help="启动时不清空旧 logcat")
+    p_repl.add_argument("-t", "--tag", default=argparse.SUPPRESS, help="日志 Tag (逗号分隔)")
+    p_repl.add_argument("--port", type=int, default=argparse.SUPPRESS, help="REPL 端口")
+
+    args = parser.parse_args()
+
+    if args.subcommand == "info":
+        cmd_info(args)
+    elif args.subcommand == "reload":
+        cmd_reload(args)
+    elif args.subcommand == "scope":
+        cmd_scope(args)
+    elif args.subcommand == "push":
+        cmd_push(args)
+    elif args.subcommand == "log":
+        cmd_log(args)
+    elif args.subcommand == "run":
+        cmd_run(args)
+    elif args.subcommand == "eval":
+        cmd_eval(args)
+    elif args.subcommand == "repl":
+        cmd_repl(args)
+    elif args.top_eval:
+        args.code = args.top_eval
+        args.file = None
+        cmd_eval(args)
+    elif args.package or args.script:
+        cmd_run(args)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
