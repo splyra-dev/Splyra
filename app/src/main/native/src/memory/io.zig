@@ -69,9 +69,11 @@ pub fn clearCache(beg: usize, end: usize) void {
 /// 修改指定内存区间所在页的保护权限（自动按页对齐）
 pub fn protect(addr: usize, len: usize, prot: c_int) bool {
     if (addr == 0 or len == 0) return false;
+    const end_addr = std.math.add(usize, addr, len) catch return false;
     const ps = pageSize();
     const page_start = pageAlignDown(addr, ps);
-    const page_end = std.mem.alignForward(usize, addr + len, ps);
+    if (page_start == 0) return false;
+    const page_end = std.mem.alignForward(usize, end_addr, ps);
     return bionic.mprotect(@ptrFromInt(page_start), page_end - page_start, prot) == 0;
 }
 
@@ -81,6 +83,7 @@ pub fn isMapped(addr: usize, len: usize) bool {
     const end_addr = std.math.add(usize, addr, len) catch return false;
     const ps = pageSize();
     const page_start = pageAlignDown(addr, ps);
+    if (page_start == 0) return false;
     const page_end = std.mem.alignForward(usize, end_addr, ps);
     return bionic.msync(@ptrFromInt(page_start), page_end - page_start, bionic.MS_ASYNC) == 0;
 }
