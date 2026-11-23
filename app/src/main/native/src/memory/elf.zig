@@ -130,47 +130,280 @@ fn sysvHash(name: []const u8) u32 {
     return h;
 }
 
+const DynInfo = struct {
+    load_bias: usize = 0,
+    strtab: usize = 0,
+    symtab: usize = 0,
+    sysv_hash: usize = 0,
+    gnu_hash: usize = 0,
+    jmprel: usize = 0,
+    pltrelsz: usize = 0,
+    pltrel_is_rela: bool = (@sizeOf(usize) == 8),
+    rela: usize = 0,
+    relasz: usize = 0,
+    rel: usize = 0,
+    relsz: usize = 0,
+};
+
 fn resolveDynPtr(val: usize, load_bias: usize, mod_start: usize, mod_end: usize) usize {
     // glibc 动态链接器会就地重定位 .dynamic 中的 d_val；Android Bionic 保持相对 load_bias 偏移
     if (val >= mod_start and val < mod_end) return val;
     return load_bias +% val;
 }
 
-/// 纯内存解析 ELF PT_DYNAMIC（DT_GNU_HASH / DT_HASH）查找导出符号，彻底绕开 Android Linker Namespace 隔离
-pub fn findSymbol(mod_suffix: []const u8, symbol_name: []const u8) ?usize {
-    if (mod_suffix.len == 0 or symbol_name.len == 0) return null;
-    const mod = findModule(mod_suffix) orelse return null;
+fn extractDynInfo(mod: ElfModule) ?DynInfo {
     const dyn_addr = mod.dynamic_addr orelse return null;
-
     const dyns: [*]const elf.Dyn = @ptrFromInt(dyn_addr);
-    var strtab: usize = 0;
-    var symtab: usize = 0;
-    var sysv_hash_addr: usize = 0;
-    var gnu_hash_addr: usize = 0;
+    var info = DynInfo{ .load_bias = mod.load_bias };
 
     var idx: usize = 0;
     while (dyns[idx].d_tag != elf.DT_NULL) : (idx += 1) {
         const tag = dyns[idx].d_tag;
         const val: usize = @intCast(dyns[idx].d_val);
-        if (tag == elf.DT_STRTAB) strtab = resolveDynPtr(val, mod.load_bias, mod.start, mod.end);
-        if (tag == elf.DT_SYMTAB) symtab = resolveDynPtr(val, mod.load_bias, mod.start, mod.end);
-        if (tag == elf.DT_HASH) sysv_hash_addr = resolveDynPtr(val, mod.load_bias, mod.start, mod.end);
-        if (tag == elf.DT_GNU_HASH) gnu_hash_addr = resolveDynPtr(val, mod.load_bias, mod.start, mod.end);
+        switch (tag) {
+            elf.DT_STRTAB => info.strtab = resolveDynPtr(val, mod.load_bias, mod.start, mod.end),
+            elf.DT_SYMTAB => info.symtab = resolveDynPtr(val, mod.load_bias, mod.start, mod.end),
+            elf.DT_HASH => info.sysv_hash = resolveDynPtr(val, mod.load_bias, mod.start, mod.end),
+            elf.DT_GNU_HASH => info.gnu_hash = resolveDynPtr(val, mod.load_bias, mod.start, mod.end),
+            elf.DT_JMPREL => info.jmprel = resolveDynPtr(val, mod.load_bias, mod.start, mod.end),
+            elf.DT_PLTRELSZ => info.pltrelsz = val,
+            elf.DT_PLTREL => info.pltrel_is_rela = (val == elf.DT_RELA),
+            elf.DT_RELA => info.rela = resolveDynPtr(val, mod.load_bias, mod.start, mod.end),
+            elf.DT_RELASZ => info.relasz = val,
+            elf.DT_REL => info.rel = resolveDynPtr(val, mod.load_bias, mod.start, mod.end),
+            elf.DT_RELSZ => info.relsz = val,
+            else => {},
+        }
     }
-    if (strtab == 0 or symtab == 0) return null;
+    if (info.strtab == 0 or info.symtab == 0) return null;
+    return info;
+}
 
-    const str_ptr: [*:0]const u8 = @ptrFromInt(strtab);
-    const syms: [*]const elf.Sym = @ptrFromInt(symtab);
+fn getDynsymCount(info: DynInfo) usize {
+    if (info.sysv_hash != 0) {
+        const hdr: [*]const u32 = @ptrFromInt(info.sysv_hash);
+        return hdr[1]; // nchain == .dynsym 符号总数
+    }
+    if (info.gnu_hash != 0) {
+        const header: [*]const u32 = @ptrFromInt(info.gnu_hash);
+        const nbuckets = header[0];
+        const symoffset = header[1];
+        const bloom_size = header[2];
+        if (nbuckets == 0) return symoffset;
 
-    if (gnu_hash_addr != 0) {
-        const header: [*]const u32 = @ptrFromInt(gnu_hash_addr);
+        const bloom_ptr: [*]const usize = @ptrFromInt(info.gnu_hash + 16);
+        const buckets: [*]const u32 = @ptrCast(@alignCast(&bloom_ptr[bloom_size]));
+        const chains: [*]const u32 = buckets + nbuckets;
+
+        var max_sym: u32 = 0;
+        for (0..nbuckets) |b| {
+            if (buckets[b] > max_sym) max_sym = buckets[b];
+        }
+        if (max_sym < symoffset) return symoffset;
+
+        var idx = max_sym;
+        while ((chains[idx - symoffset] & 1) == 0) : (idx += 1) {}
+        return idx + 1;
+    }
+    return 0;
+}
+
+pub const ElfSymbol = struct {
+    name_buf: [256]u8 = undefined,
+    name_len: usize = 0,
+    addr: usize = 0,
+    size: usize = 0,
+    sym_type: u4 = 0,
+    bind: u4 = 0,
+
+    pub fn name(self: *const ElfSymbol) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+pub const ElfImport = struct {
+    name_buf: [256]u8 = undefined,
+    name_len: usize = 0,
+    got_addr: usize = 0,
+    target_addr: usize = 0,
+
+    pub fn name(self: *const ElfImport) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+/// 枚举已加载 ELF 模块的所有动态导出符号
+pub fn enumerateExports(allocator: std.mem.Allocator, mod_suffix: []const u8) ![]ElfSymbol {
+    var results: std.ArrayList(ElfSymbol) = .empty;
+    errdefer results.deinit(allocator);
+
+    const mod = findModule(mod_suffix) orelse return try results.toOwnedSlice(allocator);
+    const info = extractDynInfo(mod) orelse return try results.toOwnedSlice(allocator);
+    const count = getDynsymCount(info);
+    if (count == 0) return try results.toOwnedSlice(allocator);
+
+    const str_ptr: [*:0]const u8 = @ptrFromInt(info.strtab);
+    const syms: [*]const elf.Sym = @ptrFromInt(info.symtab);
+
+    for (1..count) |i| {
+        const s = syms[i];
+        if (s.st_shndx == 0 or s.st_value == 0 or s.st_name == 0) continue;
+        const sname = std.mem.span(@as([*:0]const u8, @ptrCast(str_ptr + s.st_name)));
+        if (sname.len == 0) continue;
+
+        var item = ElfSymbol{
+            .addr = mod.load_bias +% s.st_value,
+            .size = @intCast(s.st_size),
+            .sym_type = @truncate(s.st_info & 0x0f),
+            .bind = @truncate(s.st_info >> 4),
+        };
+        const copy_len = @min(sname.len, item.name_buf.len);
+        @memcpy(item.name_buf[0..copy_len], sname[0..copy_len]);
+        item.name_len = copy_len;
+        try results.append(allocator, item);
+    }
+    return try results.toOwnedSlice(allocator);
+}
+
+fn isGotRelocType(r_type: u32) bool {
+    return switch (@import("builtin").cpu.arch) {
+        .aarch64, .aarch64_be => r_type == 1025 or r_type == 1026, // GLOB_DAT / JUMP_SLOT
+        .x86_64 => r_type == 6 or r_type == 7, // GLOB_DAT / JUMP_SLOT
+        .arm, .armeb, .thumb, .thumbeb => r_type == 21 or r_type == 22, // R_ARM_GLOB_DAT / R_ARM_JUMP_SLOT
+        .x86 => r_type == 6 or r_type == 7, // R_386_GLOB_DAT / R_386_JMP_SLOT
+        else => false,
+    };
+}
+
+fn scanRelocTable(
+    comptime EntryT: type,
+    table_addr: usize,
+    table_bytes: usize,
+    only_got_types: bool,
+    info: DynInfo,
+    ctx: anytype,
+    comptime cb: fn (@TypeOf(ctx), []const u8, usize) bool,
+) bool {
+    if (table_addr == 0 or table_bytes < @sizeOf(EntryT)) return true;
+    const count = table_bytes / @sizeOf(EntryT);
+    const entries: [*]const EntryT = @ptrFromInt(table_addr);
+    const syms: [*]const elf.Sym = @ptrFromInt(info.symtab);
+    const str_ptr: [*:0]const u8 = @ptrFromInt(info.strtab);
+
+    for (0..count) |i| {
+        const rel = entries[i];
+        const sym_idx: usize = @intCast(rel.r_sym());
+        if (sym_idx == 0) continue;
+        if (only_got_types and !isGotRelocType(@intCast(rel.r_type()))) continue;
+
+        const s = syms[sym_idx];
+        if (s.st_name == 0) continue;
+        const sname = std.mem.span(@as([*:0]const u8, @ptrCast(str_ptr + s.st_name)));
+        if (sname.len == 0) continue;
+
+        const got_addr = info.load_bias +% @as(usize, @intCast(rel.r_offset));
+        if (!cb(ctx, sname, got_addr)) return false;
+    }
+    return true;
+}
+
+fn forEachGotReloc(
+    mod_suffix: []const u8,
+    ctx: anytype,
+    comptime cb: fn (@TypeOf(ctx), []const u8, usize) bool,
+) void {
+    const mod = findModule(mod_suffix) orelse return;
+    const info = extractDynInfo(mod) orelse return;
+
+    if (info.jmprel != 0 and info.pltrelsz > 0) {
+        const cont = if (info.pltrel_is_rela)
+            scanRelocTable(elf.Rela, info.jmprel, info.pltrelsz, false, info, ctx, cb)
+        else
+            scanRelocTable(elf.Rel, info.jmprel, info.pltrelsz, false, info, ctx, cb);
+        if (!cont) return;
+    }
+    if (info.rela != 0 and info.relasz > 0) {
+        if (!scanRelocTable(elf.Rela, info.rela, info.relasz, true, info, ctx, cb)) return;
+    }
+    if (info.rel != 0 and info.relsz > 0) {
+        _ = scanRelocTable(elf.Rel, info.rel, info.relsz, true, info, ctx, cb);
+    }
+}
+
+/// 枚举模块动态重定位表中的 PLT/GOT 导入符号及其当前解析地址
+pub fn enumerateImports(allocator: std.mem.Allocator, mod_suffix: []const u8) ![]ElfImport {
+    var results: std.ArrayList(ElfImport) = .empty;
+    errdefer results.deinit(allocator);
+
+    const Ctx = struct {
+        alloc: std.mem.Allocator,
+        list: *std.ArrayList(ElfImport),
+        oom: bool = false,
+
+        fn onReloc(self: *@This(), sname: []const u8, got_addr: usize) bool {
+            var item = ElfImport{
+                .got_addr = got_addr,
+                .target_addr = @as(*const usize, @ptrFromInt(got_addr)).*,
+            };
+            const copy_len = @min(sname.len, item.name_buf.len);
+            @memcpy(item.name_buf[0..copy_len], sname[0..copy_len]);
+            item.name_len = copy_len;
+            self.list.append(self.alloc, item) catch {
+                self.oom = true;
+                return false;
+            };
+            return true;
+        }
+    };
+
+    var ctx = Ctx{ .alloc = allocator, .list = &results };
+    forEachGotReloc(mod_suffix, &ctx, Ctx.onReloc);
+    if (ctx.oom) return error.OutOfMemory;
+    return try results.toOwnedSlice(allocator);
+}
+
+/// 查找指定模块内引用目标符号的 GOT 槽位地址列表，返回命中个数
+pub fn findGotSlots(mod_suffix: []const u8, symbol_name: []const u8, out_slots: []usize) usize {
+    if (mod_suffix.len == 0 or symbol_name.len == 0 or out_slots.len == 0) return 0;
+
+    const Ctx = struct {
+        target: []const u8,
+        out: []usize,
+        count: usize = 0,
+
+        fn onReloc(self: *@This(), sname: []const u8, got_addr: usize) bool {
+            if (std.mem.eql(u8, sname, self.target)) {
+                self.out[self.count] = got_addr;
+                self.count += 1;
+                if (self.count >= self.out.len) return false;
+            }
+            return true;
+        }
+    };
+
+    var ctx = Ctx{ .target = symbol_name, .out = out_slots };
+    forEachGotReloc(mod_suffix, &ctx, Ctx.onReloc);
+    return ctx.count;
+}
+
+/// 纯内存解析 ELF PT_DYNAMIC（DT_GNU_HASH / DT_HASH）查找导出符号，彻底绕开 Android Linker Namespace 隔离
+pub fn findSymbol(mod_suffix: []const u8, symbol_name: []const u8) ?usize {
+    if (mod_suffix.len == 0 or symbol_name.len == 0) return null;
+    const mod = findModule(mod_suffix) orelse return null;
+    const info = extractDynInfo(mod) orelse return null;
+
+    const str_ptr: [*:0]const u8 = @ptrFromInt(info.strtab);
+    const syms: [*]const elf.Sym = @ptrFromInt(info.symtab);
+
+    if (info.gnu_hash != 0) {
+        const header: [*]const u32 = @ptrFromInt(info.gnu_hash);
         const nbuckets = header[0];
         const symoffset = header[1];
         const bloom_size = header[2];
         const bloom_shift = header[3];
 
         if (nbuckets > 0 and bloom_size > 0) {
-            const bloom_ptr: [*]const usize = @ptrFromInt(gnu_hash_addr + 16);
+            const bloom_ptr: [*]const usize = @ptrFromInt(info.gnu_hash + 16);
             const buckets: [*]const u32 = @ptrCast(@alignCast(&bloom_ptr[bloom_size]));
             const chains: [*]const u32 = buckets + nbuckets;
 
@@ -201,8 +434,8 @@ pub fn findSymbol(mod_suffix: []const u8, symbol_name: []const u8) ?usize {
         }
     }
 
-    if (sysv_hash_addr != 0) {
-        const hdr: [*]const u32 = @ptrFromInt(sysv_hash_addr);
+    if (info.sysv_hash != 0) {
+        const hdr: [*]const u32 = @ptrFromInt(info.sysv_hash);
         const nbuckets = hdr[0];
         if (nbuckets > 0) {
             const buckets: [*]const u32 = hdr + 2;

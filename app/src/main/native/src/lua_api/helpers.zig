@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const lua = @import("../head/luajit.zig");
 const bionic = @import("../head/bionic.zig");
 const module_registry = @import("../runtime/module_registry.zig");
@@ -138,4 +139,201 @@ pub fn resolveSymbolAddress(
         }
     }
     return null;
+}
+
+const RESOLVED_MT_NAME: [*:0]const u8 = "Splyra.ResolvedAddr";
+
+fn l_resolved_tostring(L: ?*lua.lua_State) callconv(.c) c_int {
+    lua.lua_getfield(L, 1, "text");
+    if (lua.lua_isstring(L, -1) != 0) return 1;
+    lua.lua_pop(L, 1);
+    lua.lua_pushstring(L, "<unknown>");
+    return 1;
+}
+
+fn ensureResolvedMetatable(L: ?*lua.lua_State) void {
+    if (lua.luaL_newmetatable(L, RESOLVED_MT_NAME) != 0) {
+        lua.lua_pushcfunction(L, l_resolved_tostring);
+        lua.lua_setfield(L, -2, "__tostring");
+    }
+    lua.lua_pop(L, 1);
+}
+
+fn basenameSlice(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |idx| {
+        if (idx + 1 < path.len) return path[idx + 1 ..];
+    }
+    return path;
+}
+
+/// 解析任意代码地址对应的模块名、偏移与符号名（dladdr + /proc/self/maps 兜底）
+pub fn pushResolvedAddrTable(L: ?*lua.lua_State, addr: usize) c_int {
+    ensureResolvedMetatable(L);
+
+    var path_buf: [256]u8 = undefined;
+    var path_len: usize = 0;
+    var base: usize = 0;
+    var sym_buf: [256]u8 = undefined;
+    var sym_len: usize = 0;
+    var sym_off: usize = 0;
+
+    if (addr != 0) {
+        var dl_info: bionic.DlInfo = .{};
+        if (bionic.dladdr(@ptrFromInt(addr), &dl_info) != 0) {
+            if (dl_info.dli_fname) |cf| {
+                const s = std.mem.span(cf);
+                const n = @min(s.len, path_buf.len);
+                @memcpy(path_buf[0..n], s[s.len - n ..]);
+                path_len = n;
+            }
+            if (dl_info.dli_fbase) |fb| {
+                base = @intFromPtr(fb);
+            }
+            if (dl_info.dli_sname) |cs| {
+                const s = std.mem.span(cs);
+                const n = @min(s.len, sym_buf.len);
+                @memcpy(sym_buf[0..n], s[0..n]);
+                sym_len = n;
+                if (dl_info.dli_saddr) |sa| {
+                    const saddr = @intFromPtr(sa);
+                    if (addr >= saddr) sym_off = addr - saddr;
+                }
+            }
+        }
+        if (path_len == 0) {
+            if (memory.maps.findMapByAddress(addr)) |m| {
+                const p = m.pathname();
+                if (p.len > 0) {
+                    const n = @min(p.len, path_buf.len);
+                    @memcpy(path_buf[0..n], p[p.len - n ..]);
+                    path_len = n;
+                }
+                base = m.start;
+            }
+        }
+    }
+
+    const path = path_buf[0..path_len];
+    const mod_name = basenameSlice(path);
+    const mod_off = if (base != 0 and addr >= base) addr - base else 0;
+    const sym_name = sym_buf[0..sym_len];
+
+    var text_buf: [384]u8 = undefined;
+    const text = blk: {
+        if (mod_name.len > 0 and sym_name.len > 0) {
+            if (sym_off > 0) {
+                break :blk std.fmt.bufPrint(&text_buf, "{s}+0x{x} ({s}+0x{x})", .{ mod_name, mod_off, sym_name, sym_off }) catch mod_name;
+            }
+            break :blk std.fmt.bufPrint(&text_buf, "{s}+0x{x} ({s})", .{ mod_name, mod_off, sym_name }) catch mod_name;
+        }
+        if (mod_name.len > 0) {
+            break :blk std.fmt.bufPrint(&text_buf, "{s}+0x{x}", .{ mod_name, mod_off }) catch mod_name;
+        }
+        if (sym_name.len > 0) {
+            break :blk std.fmt.bufPrint(&text_buf, "{s}+0x{x}", .{ sym_name, sym_off }) catch sym_name;
+        }
+        break :blk std.fmt.bufPrint(&text_buf, "0x{x}", .{addr}) catch "0x0";
+    };
+
+    lua.lua_createtable(L, 0, 8);
+    const tbl = lua.lua_gettop(L);
+
+    _ = pushPtrRaw(L, addr);
+    lua.lua_setfield(L, tbl, "addr");
+
+    if (mod_name.len > 0) {
+        lua.lua_pushlstring(L, mod_name.ptr, mod_name.len);
+    } else {
+        lua.lua_pushnil(L);
+    }
+    lua.lua_setfield(L, tbl, "module");
+
+    if (path.len > 0) {
+        lua.lua_pushlstring(L, path.ptr, path.len);
+    } else {
+        lua.lua_pushnil(L);
+    }
+    lua.lua_setfield(L, tbl, "path");
+
+    if (base != 0) {
+        _ = pushPtrRaw(L, base);
+        lua.lua_setfield(L, tbl, "base");
+        lua.lua_pushinteger(L, @intCast(mod_off));
+        lua.lua_setfield(L, tbl, "offset");
+    } else {
+        lua.lua_pushnil(L);
+        lua.lua_setfield(L, tbl, "base");
+        lua.lua_pushinteger(L, 0);
+        lua.lua_setfield(L, tbl, "offset");
+    }
+
+    if (sym_name.len > 0) {
+        lua.lua_pushlstring(L, sym_name.ptr, sym_name.len);
+        lua.lua_setfield(L, tbl, "symbol");
+        lua.lua_pushinteger(L, @intCast(sym_off));
+        lua.lua_setfield(L, tbl, "symbolOffset");
+    } else {
+        lua.lua_pushnil(L);
+        lua.lua_setfield(L, tbl, "symbol");
+        lua.lua_pushinteger(L, 0);
+        lua.lua_setfield(L, tbl, "symbolOffset");
+    }
+
+    lua.lua_pushlstring(L, text.ptr, text.len);
+    lua.lua_setfield(L, tbl, "text");
+
+    _ = lua.luaL_getmetatable(L, RESOLVED_MT_NAME);
+    _ = lua.lua_setmetatable(L, tbl);
+    return 1;
+}
+
+fn sanitizeCodeAddr(raw_pc: usize) usize {
+    if (builtin.cpu.arch == .aarch64 and (@as(u64, raw_pc) >> 48) != 0) {
+        const stripped: usize = @truncate(@as(u64, raw_pc) & 0x0000_ffff_ffff_ffff);
+        if (stripped >= memory.io.pageSize() and memory.io.isMapped(stripped, 4)) {
+            return stripped;
+        }
+    }
+    return raw_pc;
+}
+
+/// 安全沿 FP（帧指针）链收集调用栈返回地址（含 ARM64 PAC 位剥离与页映射校验）
+pub fn walkFramePointerBacktrace(start_lr: usize, start_fp: usize, out_pcs: []usize) usize {
+    var count: usize = 0;
+    const ps = memory.io.pageSize();
+
+    if (start_lr != 0 and out_pcs.len > 0) {
+        const pc0 = sanitizeCodeAddr(start_lr);
+        if (pc0 >= ps and memory.io.isMapped(pc0, 4)) {
+            out_pcs[count] = pc0;
+            count += 1;
+        }
+    }
+
+    var fp = start_fp;
+    while (count < out_pcs.len and fp >= ps and (fp & (@sizeOf(usize) - 1)) == 0) {
+        if (!memory.io.isMapped(fp, 2 * @sizeOf(usize))) break;
+        const frame_ptr: *const [2]usize = @ptrFromInt(fp);
+        const next_fp = frame_ptr[0];
+        const ret_pc = sanitizeCodeAddr(frame_ptr[1]);
+
+        if (ret_pc < ps or !memory.io.isMapped(ret_pc, 4)) break;
+        out_pcs[count] = ret_pc;
+        count += 1;
+
+        if (next_fp <= fp or (next_fp - fp) > 1024 * 1024) break;
+        fp = next_fp;
+    }
+    return count;
+}
+
+/// 将 PC 地址数组转换为包含 ResolvedAddr 表的 Lua 数组压栈
+pub fn pushBacktraceTable(L: ?*lua.lua_State, pcs: []const usize) c_int {
+    lua.lua_createtable(L, @intCast(pcs.len), 0);
+    const arr = lua.lua_gettop(L);
+    for (pcs, 0..) |pc, idx| {
+        _ = pushResolvedAddrTable(L, pc);
+        lua.lua_rawseti(L, arr, @intCast(idx + 1));
+    }
+    return 1;
 }

@@ -52,6 +52,7 @@ pub fn registerIntoTable(L: ?*lua.lua_State, t: c_int) void {
         .{ .name = "retInt", .func = l_ret_int },
         .{ .name = "scan", .func = l_scan },
         .{ .name = "scanAll", .func = l_scan_all },
+        .{ .name = "scanMask", .func = l_scan_mask },
     };
 
     for (funcs) |entry| {
@@ -107,6 +108,7 @@ fn ensurePtrMetatable(L: ?*lua.lua_State) void {
             .{ .name = "retBool", .func = l_ret_bool },
             .{ .name = "retInt", .func = l_ret_int },
             .{ .name = "scan", .func = l_scan },
+            .{ .name = "scanMask", .func = l_scan_mask },
         };
         for (methods) |m| {
             lua.lua_pushcfunction(L, m.func);
@@ -209,6 +211,8 @@ fn ensureModuleMetatable(L: ?*lua.lua_State) void {
             .{ .name = "scan", .func = l_mod_scan },
             .{ .name = "scanAll", .func = l_mod_scan_all },
             .{ .name = "symbol", .func = l_mod_symbol },
+            .{ .name = "exports", .func = l_mod_exports },
+            .{ .name = "imports", .func = l_mod_imports },
             .{ .name = "maps", .func = l_mod_maps },
         };
         for (methods) |m| {
@@ -467,6 +471,87 @@ fn l_mod_maps(L: ?*lua.lua_State) callconv(.c) c_int {
         return 1;
     };
     return pushMapsTable(L, mod_path);
+}
+
+fn readOptionalFilter(L: ?*lua.lua_State, idx: c_int) ?[]const u8 {
+    if (lua.lua_isnoneornil(L, idx)) return null;
+    var flen: usize = 0;
+    const fptr = lua.luaL_checklstring(L, idx, &flen);
+    return if (flen > 0) fptr[0..flen] else null;
+}
+
+fn l_mod_exports(L: ?*lua.lua_State) callconv(.c) c_int {
+    var path_buf: [256]u8 = undefined;
+    const mod_path = getModPathField(L, 1, &path_buf) orelse {
+        lua.lua_createtable(L, 0, 0);
+        return 1;
+    };
+    const filter = readOptionalFilter(L, 2);
+
+    const allocator = std.heap.page_allocator;
+    const items = memory.elf.enumerateExports(allocator, mod_path) catch {
+        lua.lua_createtable(L, 0, 0);
+        return 1;
+    };
+    defer allocator.free(items);
+
+    lua.lua_createtable(L, 0, 0);
+    const arr = lua.lua_gettop(L);
+    var out_idx: lua.lua_Integer = 1;
+    for (items) |it| {
+        const sname = it.name();
+        if (filter) |f| {
+            if (std.mem.indexOf(u8, sname, f) == null) continue;
+        }
+        lua.lua_createtable(L, 0, 3);
+        const row = lua.lua_gettop(L);
+        lua.lua_pushlstring(L, sname.ptr, sname.len);
+        lua.lua_setfield(L, row, "name");
+        _ = helpers.pushPtr(L, it.addr);
+        lua.lua_setfield(L, row, "addr");
+        lua.lua_pushinteger(L, @intCast(it.size));
+        lua.lua_setfield(L, row, "size");
+        lua.lua_rawseti(L, arr, @intCast(out_idx));
+        out_idx += 1;
+    }
+    return 1;
+}
+
+fn l_mod_imports(L: ?*lua.lua_State) callconv(.c) c_int {
+    var path_buf: [256]u8 = undefined;
+    const mod_path = getModPathField(L, 1, &path_buf) orelse {
+        lua.lua_createtable(L, 0, 0);
+        return 1;
+    };
+    const filter = readOptionalFilter(L, 2);
+
+    const allocator = std.heap.page_allocator;
+    const items = memory.elf.enumerateImports(allocator, mod_path) catch {
+        lua.lua_createtable(L, 0, 0);
+        return 1;
+    };
+    defer allocator.free(items);
+
+    lua.lua_createtable(L, 0, 0);
+    const arr = lua.lua_gettop(L);
+    var out_idx: lua.lua_Integer = 1;
+    for (items) |it| {
+        const sname = it.name();
+        if (filter) |f| {
+            if (std.mem.indexOf(u8, sname, f) == null) continue;
+        }
+        lua.lua_createtable(L, 0, 3);
+        const row = lua.lua_gettop(L);
+        lua.lua_pushlstring(L, sname.ptr, sname.len);
+        lua.lua_setfield(L, row, "name");
+        _ = helpers.pushPtr(L, it.got_addr);
+        lua.lua_setfield(L, row, "got");
+        _ = helpers.pushPtr(L, it.target_addr);
+        lua.lua_setfield(L, row, "target");
+        lua.lua_rawseti(L, arr, @intCast(out_idx));
+        out_idx += 1;
+    }
+    return 1;
 }
 
 // ==================== Native 模块查询入口 ====================
@@ -1005,4 +1090,28 @@ fn l_scan_all(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_rawseti(L, tbl, @intCast(idx + 1));
     }
     return 1;
+}
+
+/// Native.scanMask(ptr, size, bytes, mask) / ptr:scanMask(size, bytes, mask)
+fn l_scan_mask(L: ?*lua.lua_State) callconv(.c) c_int {
+    const start = helpers.checkAddr(L, 1) orelse {
+        lua.lua_pushnil(L);
+        return 1;
+    };
+    const size_int = lua.luaL_checkinteger(L, 2);
+    if (size_int <= 0) {
+        lua.lua_pushnil(L);
+        return 1;
+    }
+    var blen: usize = 0;
+    const bptr = lua.luaL_checklstring(L, 3, &blen);
+    var mlen: usize = 0;
+    const mptr = lua.luaL_checklstring(L, 4, &mlen);
+
+    const end = start +% @as(usize, @intCast(size_int));
+    const found = memory.scanner.findHexMaskFirst(start, end, bptr[0..blen], mptr[0..mlen]) orelse {
+        lua.lua_pushnil(L);
+        return 1;
+    };
+    return helpers.pushPtr(L, found);
 }

@@ -53,6 +53,23 @@ pub const DlIterateCallback = *const fn (
 
 pub extern fn dl_iterate_phdr(callback: DlIterateCallback, data: ?*anyopaque) callconv(.c) c_int;
 
+pub const DlInfo = extern struct {
+    dli_fname: ?[*:0]const u8 = null,
+    dli_fbase: ?*anyopaque = null,
+    dli_sname: ?[*:0]const u8 = null,
+    dli_saddr: ?*anyopaque = null,
+};
+pub extern fn dladdr(addr: ?*const anyopaque, info: *DlInfo) callconv(.c) c_int;
+
+pub const SOL_SOCKET: c_int = 1;
+pub const SO_RCVTIMEO: c_int = 20;
+pub const SO_SNDTIMEO: c_int = 21;
+pub const Timeval = extern struct {
+    tv_sec: c_long,
+    tv_usec: c_long,
+};
+pub extern fn setsockopt(sockfd: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) callconv(.c) c_int;
+
 // ==================== 进程 / 时间 / 系统属性 ====================
 pub const CLOCK_MONOTONIC: c_int = 1;
 pub const Timespec = extern struct {
