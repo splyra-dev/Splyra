@@ -142,6 +142,25 @@ pub fn readCString(addr: usize, out_buf: []u8) ?[]const u8 {
     return out_buf[0..i];
 }
 
+/// 高速读取 C 字符串（仅在首字节与跨页边界处用 msync 校验映射，不扫 /proc/self/maps，适合高频 Hook）
+pub fn readCStringFast(addr: usize, out_buf: []u8) ?[]const u8 {
+    const ps = pageSize();
+    if (addr < ps or out_buf.len == 0) return null;
+    if (!isMapped(addr, 1)) return null;
+
+    var i: usize = 0;
+    while (i < out_buf.len) : (i += 1) {
+        const p = addr + i;
+        if (i > 0 and (p & (ps - 1)) == 0) {
+            if (!isMapped(p, 1)) break;
+        }
+        const b = @as(*const u8, @ptrFromInt(p)).*;
+        if (b == 0) break;
+        out_buf[i] = b;
+    }
+    return out_buf[0..i];
+}
+
 /// 写任意内存（先记录原权限 -> 加写权限 -> 写入 -> 若原本可执行则刷 I-Cache -> 恢复原权限）
 pub fn writeBytes(addr: usize, data: []const u8) bool {
     if (addr == 0 or data.len == 0) return false;

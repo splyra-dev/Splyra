@@ -880,7 +880,7 @@ fn l_attach_args_cstr(L: ?*lua.lua_State) callconv(.c) c_int {
         return 1;
     }
     var buf: [512]u8 = undefined;
-    const s = memory.io.readCString(addr, &buf) orelse {
+    const s = memory.io.readCStringFast(addr, &buf) orelse {
         lua.lua_pushnil(L);
         return 1;
     };
@@ -942,7 +942,7 @@ fn l_retval_read_cstr(L: ?*lua.lua_State) callconv(.c) c_int {
         return 1;
     }
     var buf: [512]u8 = undefined;
-    const s = memory.io.readCString(addr, &buf) orelse {
+    const s = memory.io.readCStringFast(addr, &buf) orelse {
         lua.lua_pushnil(L);
         return 1;
     };
