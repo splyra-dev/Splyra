@@ -11,10 +11,17 @@ pub const use_trampoline = builtin.abi == .android and
 
 const Slot = struct {
     in_use: bool = false,
+    target: usize = 0,
     fake_ptr: ?*anyopaque = null,
     backup_ptr: ?*anyopaque = null,
     use_libc_guard: bool = false,
     soft_disabled: bool = true,
+};
+
+pub const SlotInfo = struct {
+    slot: usize,
+    target: usize,
+    enabled: bool,
 };
 
 var g_slots: [MAX_HOOK_SLOTS]Slot = @splat(.{});
@@ -65,6 +72,22 @@ pub fn setSoftDisabled(slot_idx: usize, disabled: bool) void {
 pub fn freeSlot(slot_idx: usize) void {
     if (slot_idx >= MAX_HOOK_SLOTS) return;
     g_slots[slot_idx] = .{};
+}
+
+pub fn setTargetAddr(slot_idx: usize, target: usize) void {
+    if (slot_idx >= MAX_HOOK_SLOTS) return;
+    g_slots[slot_idx].target = target;
+}
+
+pub fn readSlotInfo(slot_idx: usize) ?SlotInfo {
+    if (slot_idx >= MAX_HOOK_SLOTS) return null;
+    const s = g_slots[slot_idx];
+    if (!s.in_use) return null;
+    return .{
+        .slot = slot_idx,
+        .target = s.target,
+        .enabled = !@atomicLoad(bool, &s.soft_disabled, .acquire),
+    };
 }
 
 fn preHookEnter(slot_idx: usize, orig_lr: usize) callconv(.c) PreResult {

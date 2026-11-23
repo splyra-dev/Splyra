@@ -374,6 +374,12 @@ def cmd_repl(args):
             log_info("等待目标进程 REPL 监听就绪...")
             if wait_for_repl(port, timeout_sec=5.0):
                 log_success(f"{pkg} REPL 已连接就绪！")
+                try:
+                    err_status, err_msg = send_lua_eval(port, "return require('Sys').lastError()")
+                    if err_status == 0 and err_msg:
+                        log_warn(f"启动脚本报错: {err_msg}")
+                except Exception:
+                    pass
             else:
                 log_warn("暂未探测到 REPL 响应（可先看 `splyra log`，或进入后直接回车重试）")
 

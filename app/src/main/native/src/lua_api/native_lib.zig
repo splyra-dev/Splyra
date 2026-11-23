@@ -56,6 +56,8 @@ pub fn luaopen_native(L: ?*lua.lua_State) callconv(.c) c_int {
     lua.lua_setfield(L, t_idx, "hook");
     lua.lua_pushcfunction(L, l_attach);
     lua.lua_setfield(L, t_idx, "attach");
+    lua.lua_pushcfunction(L, l_got_hook);
+    lua.lua_setfield(L, t_idx, "gotHook");
     lua.lua_pushcfunction(L, l_call);
     lua.lua_setfield(L, t_idx, "call");
     lua.lua_pushcfunction(L, l_fn);
@@ -68,11 +70,15 @@ pub fn luaopen_native(L: ?*lua.lua_State) callconv(.c) c_int {
     lua.lua_setfield(L, t_idx, "dlopen");
     lua.lua_pushcfunction(L, l_on_load);
     lua.lua_setfield(L, t_idx, "onLoad");
+    lua.lua_pushcfunction(L, l_resolve);
+    lua.lua_setfield(L, t_idx, "resolve");
+    lua.lua_pushcfunction(L, l_hooks);
+    lua.lua_setfield(L, t_idx, "hooks");
 
     // 合并 KittyMemory / ELF / 指针 / 扫描 / 补丁 / Module 能力到 Native 表
     memory_lib.registerIntoTable(L, t_idx);
 
-    // 为 Ptr 和 Module 对象挂载 :hook / :attach / :call / :fn / :hex 方法
+    // 为 Ptr 和 Module 对象挂载 :hook / :attach / :call / :fn / :hex 与 :gotHook 方法
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "hook", l_hook);
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "attach", l_attach);
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "call", l_call);
@@ -80,6 +86,7 @@ pub fn luaopen_native(L: ?*lua.lua_State) callconv(.c) c_int {
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "hex", log_lib.l_hex);
     attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "hook", l_mod_hook);
     attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "attach", l_mod_attach);
+    attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "gotHook", l_mod_got_hook);
     attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "call", l_mod_call);
     attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "fn", l_mod_fn);
     return 1;
@@ -177,16 +184,43 @@ fn l_dlopen(L: ?*lua.lua_State) callconv(.c) c_int {
 
 // ==================== Hook 句柄与防递归转发 ====================
 
+const GotHookEntry = struct {
+    module_buf: [64]u8 = @splat(0),
+    module_len: usize = 0,
+    sym_buf: [64]u8 = @splat(0),
+    sym_len: usize = 0,
+    got_addr: usize = 0,
+    enabled: bool = false,
+};
+
+var g_got_hooks: [64]?GotHookEntry = @splat(null);
+
 const HookHandle = struct {
     target: ?*anyopaque = null,
     entry_ptr: ?*const anyopaque = null,
     slot_idx: ?usize = null,
     ctx_ref: c_int = lua.LUA_NOREF,
     is_attach: bool = false,
+    is_got: bool = false,
+    got_orig: usize = 0,
+    got_entry: usize = 0,
+    got_count: usize = 0,
+    got_slots: [8]usize = @splat(0),
+    got_reg_idx: ?usize = null,
     soft_disabled: bool = false,
     enabled: bool = false,
     unhooked: bool = false,
 };
+
+fn patchGotSlots(slots: []const usize, val: usize) bool {
+    var all_ok = true;
+    for (slots) |slot| {
+        if (!memory.io.writeVal(usize, slot, val)) {
+            all_ok = false;
+        }
+    }
+    return all_ok;
+}
 
 fn slotSetSoftDisabled(is_attach: bool, sid: usize, disabled: bool) void {
     if (is_attach) {
@@ -319,6 +353,27 @@ fn l_hook_unhook(L: ?*lua.lua_State) callconv(.c) c_int {
         return 1;
     }
 
+    if (h.is_got) {
+        if (h.enabled) {
+            if (h.slot_idx) |sid| hook_trampoline.setSoftDisabled(sid, true);
+            _ = patchGotSlots(h.got_slots[0..h.got_count], h.got_orig);
+        }
+        if (h.got_reg_idx) |ri| g_got_hooks[ri] = null;
+        if (h.slot_idx) |sid| {
+            hook_trampoline.freeSlot(sid);
+            h.slot_idx = null;
+        }
+        if (h.ctx_ref != lua.LUA_NOREF) {
+            lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, h.ctx_ref);
+            h.ctx_ref = lua.LUA_NOREF;
+        }
+        h.enabled = false;
+        h.soft_disabled = false;
+        h.unhooked = true;
+        lua.lua_pushboolean(L, 1);
+        return 1;
+    }
+
     if (h.enabled) {
         if (h.slot_idx) |sid| {
             slotSetSoftDisabled(h.is_attach, sid, true);
@@ -373,6 +428,34 @@ fn l_hook_enable(L: ?*lua.lua_State) callconv(.c) c_int {
     }
 
     const want = lua.lua_toboolean(L, 2) != 0;
+    if (h.is_got) {
+        if (want == h.enabled) {
+            lua.lua_pushboolean(L, 1);
+            return 1;
+        }
+        if (!want) {
+            if (h.slot_idx) |sid| hook_trampoline.setSoftDisabled(sid, true);
+            _ = patchGotSlots(h.got_slots[0..h.got_count], h.got_orig);
+            h.enabled = false;
+            if (h.got_reg_idx) |ri| {
+                if (g_got_hooks[ri]) |*e| e.enabled = false;
+            }
+            lua.lua_pushboolean(L, 1);
+            return 1;
+        }
+        if (!patchGotSlots(h.got_slots[0..h.got_count], h.got_entry)) {
+            lua.lua_pushboolean(L, 0);
+            return 1;
+        }
+        if (h.slot_idx) |sid| hook_trampoline.setSoftDisabled(sid, false);
+        h.enabled = true;
+        if (h.got_reg_idx) |ri| {
+            if (g_got_hooks[ri]) |*e| e.enabled = true;
+        }
+        lua.lua_pushboolean(L, 1);
+        return 1;
+    }
+
     if (!want) {
         if (!h.enabled or h.soft_disabled) {
             lua.lua_pushboolean(L, 1);
@@ -699,6 +782,7 @@ fn installHook(
 
     if (will_try_trampoline) {
         if (hook_trampoline.allocSlot(fake_ptr, use_libc_guard)) |sid| {
+            hook_trampoline.setTargetAddr(sid, @intFromPtr(target));
             if (hook_trampoline.getStubPtr(sid)) |stub| {
                 slot_idx = sid;
                 entry_ptr = stub;
@@ -994,6 +1078,47 @@ fn ensureAttachMetatables(L: ?*lua.lua_State) void {
     lua.lua_pop(L, 1);
 }
 
+const AttachControl = struct {
+    active: bool = true,
+    frame: *attach_trampoline.EnterFrame,
+    skip: *bool,
+    skip_ret: *usize,
+};
+
+fn getAttachControl(L: ?*lua.lua_State) ?*AttachControl {
+    const raw = lua.lua_touserdata(L, lua.lua_upvalueindex(1)) orelse return null;
+    const ctrl: *AttachControl = @ptrCast(@alignCast(raw));
+    if (!ctrl.active) return null;
+    return ctrl;
+}
+
+fn l_attach_ctx_skip(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ctrl = getAttachControl(L) orelse {
+        return lua.luaL_error(L, "ctx:skip() is only valid inside onEnter");
+    };
+    const val_idx: c_int = if (lua.lua_istable(L, 1)) 2 else 1;
+    ctrl.skip.* = true;
+    ctrl.skip_ret.* = if (lua.lua_gettop(L) >= val_idx and !lua.lua_isnil(L, val_idx))
+        valueToUsize(L, val_idx)
+    else
+        0;
+    return 0;
+}
+
+fn l_attach_ctx_backtrace(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ctrl = getAttachControl(L) orelse {
+        return lua.luaL_error(L, "ctx:backtrace() is only valid inside onEnter");
+    };
+    const arg_idx: c_int = if (lua.lua_istable(L, 1)) 2 else 1;
+    const req: usize = if (lua.lua_gettop(L) >= arg_idx and !lua.lua_isnil(L, arg_idx))
+        @intCast(@max(1, @min(64, lua.luaL_checkinteger(L, arg_idx))))
+    else
+        16;
+    var pcs: [64]usize = undefined;
+    const count = helpers.walkFramePointerBacktrace(ctrl.frame.orig_lr, ctrl.frame.orig_fp, pcs[0..req]);
+    return helpers.pushBacktraceTable(L, pcs[0..count]);
+}
+
 fn onAttachEnterLua(
     L: ?*lua.lua_State,
     slot_ctx_ref: c_int,
@@ -1001,6 +1126,8 @@ fn onAttachEnterLua(
     has_leave: bool,
     frame: *attach_trampoline.EnterFrame,
     out_inv_ctx_ref: *c_int,
+    out_skip: *bool,
+    out_skip_ret: *usize,
 ) void {
     const top = lua.lua_gettop(L);
     defer lua.lua_settop(L, top);
@@ -1009,15 +1136,34 @@ fn onAttachEnterLua(
 
     // 无论是否有 onEnter，若后续需要 onLeave 先准备好单次调用上下文 ctx
     if (has_leave) {
-        lua.lua_createtable(L, 0, 4);
+        lua.lua_createtable(L, 0, 6);
         lua.lua_pushvalue(L, -1);
         out_inv_ctx_ref.* = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
     } else {
-        lua.lua_createtable(L, 0, 2);
+        lua.lua_createtable(L, 0, 4);
     }
     const inv_ctx_idx = lua.lua_gettop(L);
 
     if (!has_enter) return;
+
+    _ = helpers.pushPtrRaw(L, frame.orig_lr);
+    lua.lua_setfield(L, inv_ctx_idx, "returnAddress");
+
+    var ctrl = AttachControl{
+        .active = true,
+        .frame = frame,
+        .skip = out_skip,
+        .skip_ret = out_skip_ret,
+    };
+    defer ctrl.active = false;
+
+    lua.lua_pushlightuserdata(L, &ctrl);
+    lua.lua_pushcclosure(L, l_attach_ctx_skip, 1);
+    lua.lua_setfield(L, inv_ctx_idx, "skip");
+
+    lua.lua_pushlightuserdata(L, &ctrl);
+    lua.lua_pushcclosure(L, l_attach_ctx_backtrace, 1);
+    lua.lua_setfield(L, inv_ctx_idx, "backtrace");
 
     lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, slot_ctx_ref);
     lua.lua_rawgeti(L, -1, 1); // slot_ctx[1] = onEnter
@@ -1157,6 +1303,7 @@ fn installAttach(
         lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, slot_ctx_ref);
         return lua.luaL_error(L, "Native.attach slot pool full (max %d)", @as(c_int, attach_trampoline.MAX_ATTACH_SLOTS));
     };
+    attach_trampoline.setTargetAddr(sid, @intFromPtr(target));
     const stub = attach_trampoline.getStubPtr(sid) orelse {
         attach_trampoline.freeSlot(sid);
         lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, slot_ctx_ref);
@@ -1198,5 +1345,262 @@ fn installAttach(
 
     _ = lua.luaL_getmetatable(L, HOOK_MT_NAME);
     _ = lua.lua_setmetatable(L, -2);
+    return 1;
+}
+
+// ==================== 单模块 GOT Hook & 地址解析 / 活跃 Hook 枚举 ====================
+
+fn basenameMod(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |idx| {
+        if (idx + 1 < path.len) return path[idx + 1 ..];
+    }
+    return path;
+}
+
+/// Native.gotHook("libtarget.so", "strcmp", sig, fake, [guard_libc])
+fn l_got_hook(L: ?*lua.lua_State) callconv(.c) c_int {
+    var mlen: usize = 0;
+    const mptr = lua.luaL_checklstring(L, 1, &mlen);
+    return installGotHook(L, mptr[0..mlen], 2, 3, 4, 5);
+}
+
+/// mod:gotHook("strcmp", sig, fake, [guard_libc])
+fn l_mod_got_hook(L: ?*lua.lua_State) callconv(.c) c_int {
+    lua.luaL_checktype(L, 1, lua.LUA_TTABLE);
+    lua.lua_getfield(L, 1, "path");
+    var mlen: usize = 0;
+    const mptr = lua.lua_tolstring(L, -1, &mlen);
+    if (mptr == null or mlen == 0) {
+        lua.lua_pop(L, 1);
+        return lua.luaL_error(L, "mod.path missing for mod:gotHook");
+    }
+    var path_buf: [256]u8 = undefined;
+    const copy_len = @min(mlen, path_buf.len);
+    @memcpy(path_buf[0..copy_len], mptr[0..copy_len]);
+    lua.lua_pop(L, 1);
+
+    return installGotHook(L, path_buf[0..copy_len], 2, 3, 4, 5);
+}
+
+fn installGotHook(
+    L: ?*lua.lua_State,
+    mod_query: []const u8,
+    sym_idx: c_int,
+    sig_idx: c_int,
+    fake_idx: c_int,
+    guard_idx: c_int,
+) c_int {
+    var slen: usize = 0;
+    const sptr = lua.luaL_checklstring(L, sym_idx, &slen);
+    const sym_name = sptr[0..slen];
+    _ = lua.luaL_checklstring(L, sig_idx, null);
+    lua.luaL_checktype(L, fake_idx, lua.LUA_TFUNCTION);
+
+    var slots: [8]usize = @splat(0);
+    const slot_count = memory.elf.findGotSlots(mod_query, sym_name, &slots);
+    if (slot_count == 0) {
+        return lua.luaL_error(L, "GOT slot for '%s' not found", @as([*:0]const u8, @ptrCast(sptr)));
+    }
+
+    const orig_addr = @as(*const usize, @ptrFromInt(slots[0])).*;
+    if (orig_addr == 0) {
+        return lua.luaL_error(L, "GOT slot for '%s' is null", @as([*:0]const u8, @ptrCast(sptr)));
+    }
+
+    const use_libc_guard = if (lua.lua_gettop(L) >= guard_idx and !lua.lua_isnil(L, guard_idx))
+        lua.lua_toboolean(L, guard_idx) != 0
+    else
+        isLibcTarget(orig_addr);
+
+    hook_manager.enterLibcBypass();
+    defer hook_manager.leaveLibcBypass();
+
+    lua.lua_getglobal(L, "require");
+    lua.lua_pushstring(L, "ffi");
+    if (lua.lua_pcall(L, 1, 1, 0) != lua.LUA_OK) {
+        return lua.luaL_error(L, "require('ffi') failed: %s", lua.lua_tolstring(L, -1, null));
+    }
+    const ffi_idx = lua.lua_gettop(L);
+
+    lua.lua_createtable(L, 6, 0);
+    const ctx_idx = lua.lua_gettop(L);
+    lua.lua_pushvalue(L, fake_idx);
+    lua.lua_rawseti(L, ctx_idx, 1);
+    lua.lua_pushvalue(L, sig_idx);
+    lua.lua_rawseti(L, ctx_idx, 3);
+    lua.lua_pushvalue(L, ffi_idx);
+    lua.lua_rawseti(L, ctx_idx, 4);
+    lua.lua_pushboolean(L, 0);
+    lua.lua_rawseti(L, ctx_idx, 6);
+
+    const will_try_trampoline = hook_trampoline.use_trampoline;
+    lua.lua_getfield(L, ffi_idx, "cast");
+    lua.lua_pushvalue(L, sig_idx);
+    lua.lua_pushvalue(L, ctx_idx);
+    lua.lua_pushboolean(L, if (use_libc_guard and !will_try_trampoline) 1 else 0);
+    lua.lua_pushcclosure(L, hookProxyWrapper, 2);
+    if (lua.lua_pcall(L, 2, 1, 0) != lua.LUA_OK) {
+        return lua.luaL_error(L, "ffi.cast(sig, fake) failed: %s", lua.lua_tolstring(L, -1, null));
+    }
+    const cdata_idx = lua.lua_gettop(L);
+    lua.lua_pushvalue(L, cdata_idx);
+    lua.lua_rawseti(L, ctx_idx, 5);
+
+    const fake_ptr = helpers.toPtr(L, cdata_idx) orelse {
+        return lua.luaL_error(L, "ffi.cast callback pointer is null");
+    };
+
+    var slot_idx: ?usize = null;
+    var entry_ptr: ?*const anyopaque = fake_ptr;
+    if (will_try_trampoline) {
+        if (hook_trampoline.allocSlot(fake_ptr, use_libc_guard)) |sid| {
+            // 不写入 target，避免与 g_got_hooks 在 Native.hooks() 中重复枚举
+            if (hook_trampoline.getStubPtr(sid)) |stub| {
+                slot_idx = sid;
+                entry_ptr = stub;
+                hook_trampoline.getBackupSlotPtr(sid).* = @ptrFromInt(orig_addr);
+            } else {
+                hook_trampoline.freeSlot(sid);
+            }
+        }
+    }
+
+    lua.lua_getfield(L, ffi_idx, "cast");
+    lua.lua_pushvalue(L, sig_idx);
+    lua.lua_pushlightuserdata(L, @ptrFromInt(orig_addr));
+    if (lua.lua_pcall(L, 2, 1, 0) != lua.LUA_OK) {
+        if (slot_idx) |sid| hook_trampoline.freeSlot(sid);
+        return lua.luaL_error(L, "ffi.cast(sig, orig) failed: %s", lua.lua_tolstring(L, -1, null));
+    }
+    lua.lua_rawseti(L, ctx_idx, 2);
+
+    const entry_addr = @intFromPtr(entry_ptr.?);
+    if (!patchGotSlots(slots[0..slot_count], entry_addr)) {
+        _ = patchGotSlots(slots[0..slot_count], orig_addr);
+        if (slot_idx) |sid| hook_trampoline.freeSlot(sid);
+        return lua.luaL_error(L, "failed to write GOT slot at 0x%lx", @as(c_ulong, @intCast(slots[0])));
+    }
+
+    lua.lua_pushvalue(L, ctx_idx);
+    const ctx_ref = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
+
+    var reg_idx: ?usize = null;
+    for (&g_got_hooks, 0..) |*slot_entry, idx| {
+        if (slot_entry.* == null) {
+            var item = GotHookEntry{ .got_addr = slots[0], .enabled = true };
+            const mod_short = basenameMod(mod_query);
+            const mn = @min(mod_short.len, item.module_buf.len);
+            @memcpy(item.module_buf[0..mn], mod_short[0..mn]);
+            item.module_len = mn;
+            const sn = @min(sym_name.len, item.sym_buf.len);
+            @memcpy(item.sym_buf[0..sn], sym_name[0..sn]);
+            item.sym_len = sn;
+            slot_entry.* = item;
+            reg_idx = idx;
+            break;
+        }
+    }
+
+    const raw_ud = lua.lua_newuserdata(L, @sizeOf(HookHandle)) orelse {
+        _ = patchGotSlots(slots[0..slot_count], orig_addr);
+        if (reg_idx) |ri| g_got_hooks[ri] = null;
+        if (slot_idx) |sid| hook_trampoline.freeSlot(sid);
+        lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, ctx_ref);
+        return lua.luaL_error(L, "out of memory allocating HookHandle");
+    };
+    const handle: *HookHandle = @ptrCast(@alignCast(raw_ud));
+    handle.* = .{
+        .target = @ptrFromInt(slots[0]),
+        .entry_ptr = entry_ptr,
+        .slot_idx = slot_idx,
+        .ctx_ref = ctx_ref,
+        .is_got = true,
+        .got_orig = orig_addr,
+        .got_entry = entry_addr,
+        .got_count = slot_count,
+        .got_slots = slots,
+        .got_reg_idx = reg_idx,
+        .enabled = true,
+        .unhooked = false,
+    };
+
+    if (slot_idx) |sid| hook_trampoline.setSoftDisabled(sid, false);
+
+    _ = lua.luaL_getmetatable(L, HOOK_MT_NAME);
+    _ = lua.lua_setmetatable(L, -2);
+    return 1;
+}
+
+/// Native.resolve(addr) -> { addr, module, path, base, offset, symbol, symbolOffset, text }
+fn l_resolve(L: ?*lua.lua_State) callconv(.c) c_int {
+    const addr = helpers.checkAddr(L, 1) orelse {
+        lua.lua_pushnil(L);
+        return 1;
+    };
+    return helpers.pushResolvedAddrTable(L, addr);
+}
+
+/// Native.hooks() -> 当前活跃 Hook / Attach / GOT 列表
+fn l_hooks(L: ?*lua.lua_State) callconv(.c) c_int {
+    lua.lua_createtable(L, 0, 0);
+    const arr = lua.lua_gettop(L);
+    var out_idx: lua.lua_Integer = 1;
+
+    for (0..hook_trampoline.MAX_HOOK_SLOTS) |i| {
+        if (hook_trampoline.readSlotInfo(i)) |info| {
+            if (info.target == 0) continue;
+            lua.lua_createtable(L, 0, 4);
+            const row = lua.lua_gettop(L);
+            lua.lua_pushstring(L, "hook");
+            lua.lua_setfield(L, row, "type");
+            lua.lua_pushinteger(L, @intCast(info.slot));
+            lua.lua_setfield(L, row, "slot");
+            _ = helpers.pushPtr(L, info.target);
+            lua.lua_setfield(L, row, "target");
+            lua.lua_pushboolean(L, if (info.enabled) 1 else 0);
+            lua.lua_setfield(L, row, "enabled");
+            lua.lua_rawseti(L, arr, @intCast(out_idx));
+            out_idx += 1;
+        }
+    }
+
+    for (0..attach_trampoline.MAX_ATTACH_SLOTS) |i| {
+        if (attach_trampoline.readSlotInfo(i)) |info| {
+            lua.lua_createtable(L, 0, 4);
+            const row = lua.lua_gettop(L);
+            lua.lua_pushstring(L, "attach");
+            lua.lua_setfield(L, row, "type");
+            lua.lua_pushinteger(L, @intCast(info.slot));
+            lua.lua_setfield(L, row, "slot");
+            _ = helpers.pushPtr(L, info.target);
+            lua.lua_setfield(L, row, "target");
+            lua.lua_pushboolean(L, if (info.enabled) 1 else 0);
+            lua.lua_setfield(L, row, "enabled");
+            lua.lua_rawseti(L, arr, @intCast(out_idx));
+            out_idx += 1;
+        }
+    }
+
+    for (g_got_hooks, 0..) |opt_entry, idx| {
+        if (opt_entry) |e| {
+            lua.lua_createtable(L, 0, 6);
+            const row = lua.lua_gettop(L);
+            lua.lua_pushstring(L, "got");
+            lua.lua_setfield(L, row, "type");
+            lua.lua_pushinteger(L, @intCast(idx));
+            lua.lua_setfield(L, row, "slot");
+            _ = helpers.pushPtr(L, e.got_addr);
+            lua.lua_setfield(L, row, "target");
+            lua.lua_pushlstring(L, &e.module_buf, e.module_len);
+            lua.lua_setfield(L, row, "module");
+            lua.lua_pushlstring(L, &e.sym_buf, e.sym_len);
+            lua.lua_setfield(L, row, "symbol");
+            lua.lua_pushboolean(L, if (e.enabled) 1 else 0);
+            lua.lua_setfield(L, row, "enabled");
+            lua.lua_rawseti(L, arr, @intCast(out_idx));
+            out_idx += 1;
+        }
+    }
+
     return 1;
 }

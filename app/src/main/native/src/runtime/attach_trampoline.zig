@@ -17,14 +17,14 @@ pub const EnterFrame = switch (builtin.cpu.arch) {
         orig_lr: usize, // lr (0x48)
         qregs: [8]u128, // q0..q7 (0x50..0xc0)
         orig_sp: usize, // 进入前 sp (0xd0)
-        _pad: usize = 0, // (0xd8) -> 0xe0
+        orig_fp: usize = 0, // x29 调用者栈帧 (0xd8) -> 0xe0
     },
     else => extern struct {
         regs: [6]usize, // rdi, rsi, rdx, rcx, r8, r9 (0x00..0x28)
         rax: usize, // rax (0x30)
         orig_sp: usize, // 进入前 rsp (0x38)
         orig_lr: usize, // [orig_sp] (0x40)
-        _pad: usize = 0, // (0x48)
+        orig_fp: usize = 0, // rbp 调用者栈帧 (0x48)
         xmm: [8]u128, // xmm0..xmm7 (0x50..0xc0) -> 0xd0
     },
 };
@@ -84,6 +84,14 @@ pub fn writeArg(frame: *EnterFrame, idx: usize, val: usize) void {
     @as(*usize, @ptrFromInt(addr)).* = val;
 }
 
+pub fn setReturnInEnterFrame(frame: *EnterFrame, val: usize) void {
+    if (builtin.cpu.arch == .aarch64) {
+        frame.regs[0] = val;
+    } else {
+        frame.rax = val;
+    }
+}
+
 pub const EnterCallbackFn = *const fn (
     L: ?*lua.lua_State,
     slot_ctx_ref: c_int,
@@ -91,6 +99,8 @@ pub const EnterCallbackFn = *const fn (
     has_leave: bool,
     frame: *EnterFrame,
     out_inv_ctx_ref: *c_int,
+    out_skip: *bool,
+    out_skip_ret: *usize,
 ) void;
 
 pub const LeaveCallbackFn = *const fn (
@@ -106,12 +116,19 @@ pub var leave_handler_fn: ?LeaveCallbackFn = null;
 
 const Slot = struct {
     in_use: bool = false,
+    target: usize = 0,
     has_enter: bool = false,
     has_leave: bool = false,
     slot_ctx_ref: c_int = lua.LUA_NOREF,
     backup_ptr: ?*anyopaque = null,
     use_libc_guard: bool = false,
     soft_disabled: bool = true,
+};
+
+pub const SlotInfo = struct {
+    slot: usize,
+    target: usize,
+    enabled: bool,
 };
 
 var g_slots: [MAX_ATTACH_SLOTS]Slot = @splat(.{});
@@ -173,6 +190,22 @@ pub fn freeSlot(slot_idx: usize) void {
     g_slots[slot_idx] = .{};
 }
 
+pub fn setTargetAddr(slot_idx: usize, target: usize) void {
+    if (slot_idx >= MAX_ATTACH_SLOTS) return;
+    g_slots[slot_idx].target = target;
+}
+
+pub fn readSlotInfo(slot_idx: usize) ?SlotInfo {
+    if (slot_idx >= MAX_ATTACH_SLOTS) return null;
+    const s = g_slots[slot_idx];
+    if (!s.in_use) return null;
+    return .{
+        .slot = slot_idx,
+        .target = s.target,
+        .enabled = !@atomicLoad(bool, &s.soft_disabled, .acquire),
+    };
+}
+
 fn attachOnEnter(slot_idx: usize, frame: *EnterFrame) callconv(.c) EnterDecision {
     const s = &g_slots[slot_idx];
     const backup = @intFromPtr(s.backup_ptr);
@@ -183,6 +216,8 @@ fn attachOnEnter(slot_idx: usize, frame: *EnterFrame) callconv(.c) EnterDecision
 
     const can_intercept_leave = s.has_leave and (tl_ret_top < tl_ret_stack.len);
     var inv_ctx_ref: c_int = lua.LUA_NOREF;
+    var skip_orig = false;
+    var skip_ret: usize = 0;
 
     if (s.has_enter) {
         if (enter_handler_fn) |handler| {
@@ -192,10 +227,15 @@ fn attachOnEnter(slot_idx: usize, frame: *EnterFrame) callconv(.c) EnterDecision
                 if (s.use_libc_guard) hook_manager.enterLibcBypass();
                 defer if (s.use_libc_guard) hook_manager.leaveLibcBypass();
 
-                handler(L, s.slot_ctx_ref, s.has_enter, can_intercept_leave, frame, &inv_ctx_ref);
+                handler(L, s.slot_ctx_ref, s.has_enter, can_intercept_leave, frame, &inv_ctx_ref, &skip_orig, &skip_ret);
             }
         }
     }
+
+    const next_target = if (skip_orig) blk: {
+        setReturnInEnterFrame(frame, skip_ret);
+        break :blk @intFromPtr(&commonRetRelay);
+    } else backup;
 
     if (can_intercept_leave) {
         tl_ret_stack[tl_ret_top] = .{
@@ -206,12 +246,16 @@ fn attachOnEnter(slot_idx: usize, frame: *EnterFrame) callconv(.c) EnterDecision
         };
         tl_ret_top += 1;
         return .{
-            .jump_target = backup,
+            .jump_target = next_target,
             .new_lr = @intFromPtr(&commonAttachLeave),
         };
     }
 
-    return .{ .jump_target = backup, .new_lr = frame.orig_lr };
+    return .{ .jump_target = next_target, .new_lr = frame.orig_lr };
+}
+
+fn commonRetRelay() callconv(.naked) void {
+    asm volatile ("ret");
 }
 
 fn attachOnLeave(frame: *LeaveFrame) callconv(.c) usize {
@@ -246,6 +290,7 @@ fn commonAttachEnter() callconv(.naked) void {
             \\ stp q6, q7, [sp, #0xb0]
             \\ add x9, sp, #0xe0
             \\ str x9, [sp, #0xd0]
+            \\ str x29, [sp, #0xd8]
             \\ mov x0, x16
             \\ mov x1, sp
             \\ bl %[enter]
@@ -279,6 +324,7 @@ fn commonAttachEnter() callconv(.naked) void {
             \\ movq %%rax, 0x38(%%rsp)
             \\ movq 0xd8(%%rsp), %%rax
             \\ movq %%rax, 0x40(%%rsp)
+            \\ movq %%rbp, 0x48(%%rsp)
             \\ movups %%xmm0, 0x50(%%rsp)
             \\ movups %%xmm1, 0x60(%%rsp)
             \\ movups %%xmm2, 0x70(%%rsp)

@@ -124,6 +124,11 @@ fn acceptLoop(server: *std.Io.net.Server, io: std.Io, allocator: std.mem.Allocat
 fn handleClient(conn: std.Io.net.Stream, io: std.Io, allocator: std.mem.Allocator) void {
     defer conn.close(io);
 
+    // 设置收发超时，防止半开/异常客户端长时间占用 REPL 循环
+    const tv = bionic.Timeval{ .tv_sec = 5, .tv_usec = 0 };
+    _ = bionic.setsockopt(conn.socket.handle, bionic.SOL_SOCKET, bionic.SO_RCVTIMEO, &tv, @sizeOf(bionic.Timeval));
+    _ = bionic.setsockopt(conn.socket.handle, bionic.SOL_SOCKET, bionic.SO_SNDTIMEO, &tv, @sizeOf(bionic.Timeval));
+
     var rbuf: [4096]u8 = undefined;
     var wbuf: [4096]u8 = undefined;
     var reader = conn.reader(io, &rbuf);

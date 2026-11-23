@@ -91,6 +91,8 @@ pub fn luaopen_sys(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "async", .func = l_async },
         .{ .name = "setTimeout", .func = l_async },
         .{ .name = "onMain", .func = l_on_main },
+        .{ .name = "backtrace", .func = l_backtrace },
+        .{ .name = "lastError", .func = l_last_error },
     };
     for (funcs) |entry| {
         lua.lua_pushcfunction(L, entry.func);
@@ -407,5 +409,25 @@ fn l_on_main(L: ?*lua.lua_State) callconv(.c) c_int {
     }
 
     lua.lua_pushboolean(L, 1);
+    return 1;
+}
+
+fn l_backtrace(L: ?*lua.lua_State) callconv(.c) c_int {
+    const req: usize = if (lua.lua_gettop(L) >= 1 and !lua.lua_isnil(L, 1))
+        @intCast(@max(1, @min(64, lua.luaL_checkinteger(L, 1))))
+    else
+        16;
+    var pcs: [64]usize = undefined;
+    const count = helpers.walkFramePointerBacktrace(0, @frameAddress(), pcs[0..req]);
+    return helpers.pushBacktraceTable(L, pcs[0..count]);
+}
+
+fn l_last_error(L: ?*lua.lua_State) callconv(.c) c_int {
+    const err = lua_engine.getLastInitError();
+    if (err.len == 0) {
+        lua.lua_pushnil(L);
+    } else {
+        lua.lua_pushlstring(L, err.ptr, err.len);
+    }
     return 1;
 }
