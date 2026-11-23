@@ -7,6 +7,9 @@ const log = @import("libs/log.zig");
 const lua_engine = @import("runtime/lua_engine.zig");
 const module_registry = @import("runtime/module_registry.zig");
 const hook_manager = @import("runtime/hook_manager.zig");
+const builtins = @import("lua_api/builtins.zig");
+const log_lib = @import("lua_api/log_lib.zig");
+const sys_lib = @import("lua_api/sys_lib.zig");
 const native_lib = @import("lua_api/native_lib.zig");
 const repl_server = @import("repl/server.zig");
 const memory = @import("memory/mod.zig");
@@ -19,13 +22,16 @@ export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeStartEngine(
     thiz: jni.jobject,
     script_bytes: jni.jbyteArray,
 ) callconv(.c) void {
-    _ = thiz;
+    sys_lib.initJniBridge(env, thiz);
 
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    // 创建全局唯一 LuaJIT 实例、挂载 Native 模块并启动 REPL（无脚本时也允许 REPL 接入）
+    // 创建全局唯一 LuaJIT 实例、注入全局工具与内置模块、启动 REPL
     const L = lua_engine.initStateOnce() orelse return;
+    builtins.register(L);
+    log_lib.register(L);
+    sys_lib.register(L);
     native_lib.register(L);
     repl_server.start();
 
@@ -39,6 +45,16 @@ export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeStartEngine(
 
     const bytes_ptr: [*]const u8 = @ptrCast(elems);
     lua_engine.runStartupScript(L, bytes_ptr[0..@intCast(len)]);
+}
+
+export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeInvokeMainCallback(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    callback_id: jni.jint,
+) callconv(.c) void {
+    _ = env;
+    _ = cls;
+    sys_lib.invokeMainCallback(callback_id);
 }
 
 // ==================== 2. LSPosed Native 入口 ====================

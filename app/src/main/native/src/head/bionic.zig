@@ -52,3 +52,18 @@ pub const DlIterateCallback = *const fn (
 ) callconv(.c) c_int;
 
 pub extern fn dl_iterate_phdr(callback: DlIterateCallback, data: ?*anyopaque) callconv(.c) c_int;
+
+// ==================== 进程 / 时间 / 系统属性 ====================
+pub const CLOCK_MONOTONIC: c_int = 1;
+pub const Timespec = extern struct {
+    tv_sec: c_long,
+    tv_nsec: c_long,
+};
+
+pub extern fn getpid() callconv(.c) c_int;
+pub extern fn getuid() callconv(.c) c_uint;
+pub extern fn gettid() callconv(.c) c_int;
+pub extern fn getenv(name: [*:0]const u8) callconv(.c) ?[*:0]const u8;
+pub extern fn nanosleep(req: *const Timespec, rem: ?*Timespec) callconv(.c) c_int;
+pub extern fn clock_gettime(clk_id: c_int, tp: *Timespec) callconv(.c) c_int;
+pub extern fn __system_property_get(name: [*:0]const u8, value: [*]u8) callconv(.c) c_int;

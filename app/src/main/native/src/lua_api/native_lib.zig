@@ -10,6 +10,7 @@ const hook_trampoline = @import("../runtime/hook_trampoline.zig");
 const memory = @import("../memory/mod.zig");
 const helpers = @import("helpers.zig");
 const memory_lib = @import("memory_lib.zig");
+const log_lib = @import("log_lib.zig");
 
 const TAG: [*:0]const u8 = "ZIG";
 const HOOK_MT_NAME: [*:0]const u8 = "Splyra.NativeHook";
@@ -63,10 +64,11 @@ pub fn luaopen_native(L: ?*lua.lua_State) callconv(.c) c_int {
     // 合并 KittyMemory / ELF / 指针 / 扫描 / 补丁 / Module 能力到 Native 表
     memory_lib.registerIntoTable(L, t_idx);
 
-    // 为 Ptr 和 Module 对象挂载 :hook / :call / :fn 方法
+    // 为 Ptr 和 Module 对象挂载 :hook / :call / :fn / :hex 方法
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "hook", l_hook);
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "call", l_call);
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "fn", l_fn);
+    attachMethodToMetatable(L, helpers.PTR_MT_NAME, "hex", log_lib.l_hex);
     attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "hook", l_mod_hook);
     attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "call", l_mod_call);
     attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "fn", l_mod_fn);

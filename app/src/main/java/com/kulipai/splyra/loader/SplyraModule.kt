@@ -30,6 +30,31 @@ class SplyraModule : XposedModule() {
         private const val TARGET_PACKAGE = "com.ad2001."
 
         private const val DEBUG_LUA_PATH = "/data/local/tmp/a.lua"
+
+        @JvmStatic
+        private external fun nativeInvokeMainCallback(callbackId: Int)
+
+        @JvmStatic
+        fun postMainCallback(callbackId: Int) {
+            val looper = android.os.Looper.getMainLooper()
+            if (looper != null) {
+                android.os.Handler(looper).post { nativeInvokeMainCallback(callbackId) }
+                return
+            }
+            // 若在 onModuleLoaded 极早期 MainLooper 尚未创建，后台等待就绪后再投递主线程执行
+            Thread {
+                var mainLooper = android.os.Looper.getMainLooper()
+                while (mainLooper == null) {
+                    try {
+                        Thread.sleep(10)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                    mainLooper = android.os.Looper.getMainLooper()
+                }
+                android.os.Handler(mainLooper).post { nativeInvokeMainCallback(callbackId) }
+            }.start()
+        }
     }
 
     private external fun nativeStartEngine(scriptBytes: ByteArray)
