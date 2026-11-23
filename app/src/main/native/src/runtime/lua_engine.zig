@@ -1,0 +1,124 @@
+const std = @import("std");
+const lua = @import("../head/luajit.zig");
+const log = @import("../libs/log.zig");
+const sync = @import("../core/sync.zig");
+const hook_manager = @import("hook_manager.zig");
+const repl_eval = @import("../repl/eval.zig");
+
+const TAG: [*:0]const u8 = "ZIG";
+
+var g_lua_lock: sync.RecursiveMutex = .{};
+var g_L: ?*lua.struct_lua_State = null;
+
+pub fn lock() void {
+    g_lua_lock.lock();
+}
+
+pub fn unlock() void {
+    g_lua_lock.unlock();
+}
+
+pub fn getState() ?*lua.lua_State {
+    return g_L;
+}
+
+/// 必须在持有 lock() 时调用；幂等创建全局唯一 LuaJIT 实例并绑定内置 print
+pub fn initStateOnce() ?*lua.lua_State {
+    if (g_L != null) return null;
+
+    const L = lua.luaL_newstate() orelse return null;
+    lua.luaL_openlibs(L);
+    lua.lua_pushcfunction(L, luaPrint);
+    lua.lua_setglobal(L, "print");
+    g_L = L;
+    return L;
+}
+
+/// 在持有 lock() 时加载并执行入口脚本，完成后若存在 onNativeInit() 则触发
+pub fn runStartupScript(L: ?*lua.lua_State, script: []const u8) void {
+    if (script.len == 0) return;
+
+    if (lua.luaL_loadbuffer(L, script.ptr, script.len, "main.lua") != lua.LUA_OK or
+        lua.lua_pcall(L, 0, lua.LUA_MULTRET, 0) != lua.LUA_OK)
+    {
+        var err_len: usize = 0;
+        const err_ptr = lua.lua_tolstring(L, -1, &err_len);
+        const err: []const u8 = if (err_ptr != null) err_ptr[0..err_len] else "unknown error";
+        log.e(TAG, "Lua init error: {s}", .{err});
+        lua.lua_pop(L, 1);
+        return;
+    }
+
+    _ = lua.lua_getglobal(L, "onNativeInit");
+    if (lua.lua_isfunction(L, -1)) {
+        if (lua.lua_pcall(L, 0, 0, 0) != lua.LUA_OK) {
+            var err_len: usize = 0;
+            const err_ptr = lua.lua_tolstring(L, -1, &err_len);
+            const err: []const u8 = if (err_ptr != null) err_ptr[0..err_len] else "unknown error";
+            log.e(TAG, "onNativeInit error: {s}", .{err});
+            lua.lua_pop(L, 1);
+        }
+    } else {
+        lua.lua_pop(L, 1);
+    }
+}
+
+/// 替换 Lua 全局 print()，同时输出到 Android Logcat 与当前线程的 REPL 捕获缓冲区
+fn luaPrint(L: ?*lua.struct_lua_State) callconv(.c) c_int {
+    // print() 内部会调用 __android_log_print / std.Io.Writer，防止在已 Hook libc 函数（如 strcmp/strlen）时无限递归
+    hook_manager.enterLibcBypass();
+    defer hook_manager.leaveLibcBypass();
+
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+
+    const n: usize = @intCast(lua.lua_gettop(L) + 1);
+    _ = lua.lua_getglobal(L, "tostring");
+
+    for (1..n) |i| {
+        lua.lua_pushvalue(L, -1);
+        lua.lua_pushvalue(L, @intCast(i));
+        _ = lua.lua_pcall(L, 1, 1, 0);
+
+        var len: usize = 0;
+        const str = lua.lua_tolstring(L, -1, &len);
+        if (str != null) {
+            writer.writeAll(str[0..len]) catch {
+                lua.lua_pop(L, 1);
+                break;
+            };
+        } else {
+            writer.writeAll("<non-string>") catch {
+                lua.lua_pop(L, 1);
+                break;
+            };
+        }
+        if (i + 1 < n) {
+            writer.writeByte(' ') catch {
+                lua.lua_pop(L, 1);
+                break;
+            };
+        }
+
+        lua.lua_pop(L, 1);
+    }
+
+    lua.lua_pop(L, 1);
+    const msg = writer.buffered();
+    log.d(TAG, "{s}", .{msg});
+    repl_eval.capturePrint(msg);
+    return 0;
+}
+
+test "lua_engine basic evaluation" {
+    const L = lua.luaL_newstate() orelse return error.LuaInitFailed;
+    defer lua.lua_close(L);
+    lua.luaL_openlibs(L);
+
+    const code = "return 1000 + 337";
+    try std.testing.expectEqual(@as(c_int, 0), lua.luaL_loadstring(L, code));
+    try std.testing.expectEqual(@as(c_int, 0), lua.lua_pcall(L, 0, 1, 0));
+
+    const result = lua.lua_tointeger(L, -1);
+    try std.testing.expectEqual(@as(isize, 1337), @as(isize, @intCast(result)));
+}

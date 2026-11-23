@@ -1,0 +1,54 @@
+// ==================== 动态链接 (libdl) ====================
+pub const RTLD_NOLOAD: c_int = 0x00004;
+pub const RTLD_NOW: c_int = if (@sizeOf(usize) == 8) 0x00002 else 0x00000;
+pub const RTLD_DEFAULT: ?*anyopaque = if (@sizeOf(usize) == 8)
+    null
+else
+    @ptrFromInt(0xffffffff);
+
+pub extern fn dlopen(filename: ?[*:0]const u8, flag: c_int) callconv(.c) ?*anyopaque;
+pub extern fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) callconv(.c) ?*anyopaque;
+pub extern fn dlerror() callconv(.c) ?[*:0]const u8;
+
+// ==================== POSIX 线程 (Bionic libc.so) ====================
+pub extern fn pthread_create(
+    thread: *usize,
+    attr: ?*const anyopaque,
+    start_routine: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+    arg: ?*anyopaque,
+) callconv(.c) c_int;
+
+pub extern fn pthread_detach(thread: usize) callconv(.c) c_int;
+
+// ==================== POSIX Socket & File & Memory ====================
+pub const O_RDONLY: c_int = 0;
+pub const MS_ASYNC: c_int = 1;
+
+pub extern fn socket(domain: c_int, sock_type: c_int, protocol: c_int) callconv(.c) c_int;
+pub extern fn bind(sockfd: c_int, addr: *const anyopaque, addrlen: u32) callconv(.c) c_int;
+pub extern fn listen(sockfd: c_int, backlog: c_int) callconv(.c) c_int;
+pub extern fn open(pathname: [*:0]const u8, flags: c_int, ...) callconv(.c) c_int;
+pub extern fn read(fd: c_int, buf: [*]u8, count: usize) callconv(.c) isize;
+pub extern fn close(fd: c_int) callconv(.c) c_int;
+pub extern fn mprotect(addr: *anyopaque, len: usize, prot: c_int) callconv(.c) c_int;
+pub extern fn msync(addr: *anyopaque, len: usize, flags: c_int) callconv(.c) c_int;
+
+// ==================== dl_iterate_phdr ====================
+pub const DlPhdrInfo = extern struct {
+    dlpi_addr: usize,
+    dlpi_name: ?[*:0]const u8,
+    dlpi_phdr: ?*const anyopaque,
+    dlpi_phnum: u16,
+    dlpi_adds: c_ulonglong,
+    dlpi_subs: c_ulonglong,
+    dlpi_tls_modid: usize,
+    dlpi_tls_data: ?*anyopaque,
+};
+
+pub const DlIterateCallback = *const fn (
+    info: *DlPhdrInfo,
+    size: usize,
+    data: ?*anyopaque,
+) callconv(.c) c_int;
+
+pub extern fn dl_iterate_phdr(callback: DlIterateCallback, data: ?*anyopaque) callconv(.c) c_int;

@@ -1,0 +1,99 @@
+const std = @import("std");
+const jni = @import("head/jni.zig");
+const lua = @import("head/luajit.zig");
+const lsp = @import("head/lsposed.zig");
+const log = @import("libs/log.zig");
+
+const lua_engine = @import("runtime/lua_engine.zig");
+const module_registry = @import("runtime/module_registry.zig");
+const hook_manager = @import("runtime/hook_manager.zig");
+const native_lib = @import("lua_api/native_lib.zig");
+const repl_server = @import("repl/server.zig");
+const memory = @import("memory/mod.zig");
+
+const TAG: [*:0]const u8 = "ZIG";
+
+// ==================== 1. JNI 入口（SplyraModule） ====================
+export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeStartEngine(
+    env: [*c]jni.JNIEnv,
+    thiz: jni.jobject,
+    script_bytes: jni.jbyteArray,
+) callconv(.c) void {
+    _ = thiz;
+
+    lua_engine.lock();
+    defer lua_engine.unlock();
+
+    // 创建全局唯一 LuaJIT 实例、挂载 Native 模块并启动 REPL（无脚本时也允许 REPL 接入）
+    const L = lua_engine.initStateOnce() orelse return;
+    native_lib.register(L);
+    repl_server.start();
+
+    if (script_bytes == null) return;
+    const len = env.*.*.GetArrayLength.?(env, script_bytes);
+    if (len <= 0) return;
+
+    const elems = env.*.*.GetByteArrayElements.?(env, script_bytes, null) orelse return;
+    // JNI_ABORT (2)：只读不写回 Java 数组，释放效率最高
+    defer env.*.*.ReleaseByteArrayElements.?(env, script_bytes, elems, 2);
+
+    const bytes_ptr: [*]const u8 = @ptrCast(elems);
+    lua_engine.runStartupScript(L, bytes_ptr[0..@intCast(len)]);
+}
+
+// ==================== 2. LSPosed Native 入口 ====================
+fn on_library_loaded(cname: ?[*:0]const u8, handle: ?*anyopaque) callconv(.c) void {
+    const c_str = cname orelse return;
+    const so_name = std.mem.span(c_str);
+
+    // 无论是否注册 Native.onLoad，先缓存 (so_name, handle) 供 REPL 事后 dlopen 查找
+    module_registry.recordLoadedModule(so_name, handle);
+
+    // 未注册监听器时直接返回，避免无谓抢锁
+    if (!hook_manager.hasOnLoadListeners()) return;
+
+    lua_engine.lock();
+    defer lua_engine.unlock();
+    const L = lua_engine.getState() orelse return;
+    hook_manager.dispatchSoLoaded(L, so_name, handle);
+}
+
+export fn native_init(entries: ?*const lsp.NativeAPIEntries) callconv(.c) lsp.NativeOnModuleLoaded {
+    const e = entries orelse return null;
+    lsp.hook_func = e.hook_func;
+    lsp.unhook_func = e.unhook_func;
+    return on_library_loaded;
+}
+
+// ==================== 3. MainActivity 演示接口 ====================
+export fn Java_com_kulipai_splyra_MainActivity_stringFromZig(
+    env: [*c]jni.JNIEnv,
+    thiz: jni.jobject,
+) callconv(.c) jni.jstring {
+    _ = thiz;
+
+    const L = lua.luaL_newstate();
+    if (L != null) {
+        defer lua.lua_close(L);
+        lua.luaL_openlibs(L);
+
+        const script = "return '🔥 [Zig + LuaJIT] Lua 引擎运行成功! 结果: ' .. (1000 + 337)";
+        if (lua.luaL_loadstring(L, script) == 0 and lua.lua_pcall(L, 0, 1, 0) == 0) {
+            const result_cstr = lua.lua_tolstring(L, -1, null);
+            if (result_cstr != null) {
+                return env.*.*.NewStringUTF.?(env, result_cstr);
+            }
+        }
+    }
+
+    return env.*.*.NewStringUTF.?(env, "Hello from Pure Zig! (LuaJIT init failed)");
+}
+
+// ==================== 4. 聚合全部子模块单元测试 ====================
+test {
+    _ = @import("core/sync.zig");
+    _ = @import("runtime/module_registry.zig");
+    _ = @import("runtime/lua_engine.zig");
+    _ = @import("repl/eval.zig");
+    _ = memory;
+}
