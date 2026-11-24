@@ -4,45 +4,87 @@ const log = @import("../libs/log.zig");
 const lua_engine = @import("../runtime/lua_engine.zig");
 const eval = @import("eval.zig");
 
-const TAG: [*:0]const u8 = "ZIG";
+const TAG: [*:0]const u8 = "Splyra";
 
-/// 默认监听的 Linux 抽象命名空间 Unix Socket 名称（无需 android.permission.INTERNET）
+/// 默认全局兼容抽象命名空间 Unix Socket（仅主进程尝试，防与其它 App 互抢或被抓端口）
 pub const ABSTRACT_SOCK_NAME = "splyra_repl";
-/// 备用 TCP 回环端口（有 INTERNET 权限时同时开启）
-pub const DEFAULT_TCP_PORT: u16 = 27042;
+/// 按进程名隔离的抽象命名空间 Unix Socket 前缀：@splyra_ipc_<processName>
+/// 彻底关闭 TCP 27042 监听，避免 libanogs/ACE 等扫 27042 Frida 默认端口导致闪退
+pub const ABSTRACT_SOCK_PREFIX = "splyra_ipc_";
 /// 单次最大允许接收 2MB Lua 脚本
 const MAX_REQ_BYTES: usize = 2 * 1024 * 1024;
 
 var g_started = std.atomic.Value(bool).init(false);
+var g_proc_buf: [92]u8 = @splat(0);
+var g_proc_len: usize = 0;
+
+pub fn setProcessName(proc: []const u8) void {
+    const n = @min(proc.len, g_proc_buf.len - 1);
+    if (n > 0) @memcpy(g_proc_buf[0..n], proc[0..n]);
+    g_proc_buf[n] = 0;
+    g_proc_len = n;
+}
 
 /// 启动后台 REPL 监听线程（幂等，重复调用安全）
 /// 注：通过 Bionic libc.so 的 pthread_create 创建线程，避免 Zig std.Thread.spawn 在无 link_libc 的 .so 中触发 area_desc UB。
 pub fn start() void {
     if (g_started.swap(true, .acq_rel)) return;
 
-    // 线程 A（主力）：Unix 抽象域套接字 —— 不依赖 INTERNET 权限
-    var unix_tid: usize = 0;
-    const unix_rc = bionic.pthread_create(&unix_tid, null, unixServerThread, null);
-    if (unix_rc == 0) {
-        _ = bionic.pthread_detach(unix_tid);
-    } else {
-        log.e(TAG, "Failed to spawn Unix REPL thread: errno={d}", .{unix_rc});
+    const proc = g_proc_buf[0..g_proc_len];
+
+    // 线程 A：按包名/进程名隔离的抽象域 Unix Socket（@splyra_ipc_<proc>）
+    if (proc.len > 0) {
+        var ipc_tid: usize = 0;
+        const ipc_rc = bionic.pthread_create(&ipc_tid, null, perProcessUnixThread, null);
+        if (ipc_rc == 0) {
+            _ = bionic.pthread_detach(ipc_tid);
+        } else {
+            log.e(TAG, "Failed to spawn per-process Unix REPL thread: errno={d}", .{ipc_rc});
+        }
     }
 
-    // 线程 B（辅助）：TCP 127.0.0.1:27042 —— 无权限时静默跳过
-    var tcp_tid: usize = 0;
-    if (bionic.pthread_create(&tcp_tid, null, tcpServerThread, null) == 0) {
-        _ = bionic.pthread_detach(tcp_tid);
+    // 线程 B：仅主进程尝试绑定兼容全局名 @splyra_repl；子进程不抢占，且失败静默忽略
+    if (std.mem.indexOfScalar(u8, proc, ':') == null) {
+        var unix_tid: usize = 0;
+        if (bionic.pthread_create(&unix_tid, null, legacyUnixThread, null) == 0) {
+            _ = bionic.pthread_detach(unix_tid);
+        }
     }
 }
 
-fn unixServerThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
-    unixServerLoop();
+fn perProcessUnixThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const allocator = std.heap.page_allocator;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+
+    var name_buf: [106]u8 = undefined;
+    const proc = g_proc_buf[0..g_proc_len];
+    const sock_name = std.fmt.bufPrint(&name_buf, "{s}{s}", .{ ABSTRACT_SOCK_PREFIX, proc }) catch return null;
+
+    var server = listenAbstractUnix(sock_name) catch |err| {
+        log.d(TAG, "REPL Unix @{s} skipped: {s}", .{ sock_name, @errorName(err) });
+        return null;
+    };
+    defer server.deinit(io);
+
+    log.i(TAG, "REPL Unix Socket listening on @{s}", .{sock_name});
+    acceptLoop(&server, io, allocator);
     return null;
 }
 
-fn tcpServerThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
-    tcpServerLoop();
+fn legacyUnixThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const allocator = std.heap.page_allocator;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+
+    var server = listenAbstractUnix(ABSTRACT_SOCK_NAME) catch |err| {
+        log.d(TAG, "REPL legacy @{s} skipped ({s})", .{ ABSTRACT_SOCK_NAME, @errorName(err) });
+        return null;
+    };
+    defer server.deinit(io);
+
+    log.i(TAG, "REPL Unix Socket listening on @{s} (No INTERNET permission required)", .{ABSTRACT_SOCK_NAME});
+    acceptLoop(&server, io, allocator);
     return null;
 }
 
@@ -75,37 +117,6 @@ fn listenAbstractUnix(raw_name: []const u8) !std.Io.net.Server {
         },
         .options = if (std.Io.net.Server.AcceptOptions != void) .{ .mode = .stream, .protocol = null },
     };
-}
-
-fn unixServerLoop() void {
-    const allocator = std.heap.page_allocator;
-    var threaded: std.Io.Threaded = .init_single_threaded;
-    const io = threaded.io();
-
-    var server = listenAbstractUnix(ABSTRACT_SOCK_NAME) catch |err| {
-        log.e(TAG, "REPL Unix listen failed: {s}", .{@errorName(err)});
-        return;
-    };
-    defer server.deinit(io);
-
-    log.i(TAG, "REPL Unix Socket listening on @{s} (No INTERNET permission required)", .{ABSTRACT_SOCK_NAME});
-    acceptLoop(&server, io, allocator);
-}
-
-fn tcpServerLoop() void {
-    const allocator = std.heap.page_allocator;
-    var threaded: std.Io.Threaded = .init_single_threaded;
-    const io = threaded.io();
-
-    const addr = std.Io.net.IpAddress{ .ip4 = .loopback(DEFAULT_TCP_PORT) };
-    var server = addr.listen(io, .{ .reuse_address = true }) catch |err| {
-        log.d(TAG, "REPL TCP 127.0.0.1:{d} skipped ({s})", .{ DEFAULT_TCP_PORT, @errorName(err) });
-        return;
-    };
-    defer server.deinit(io);
-
-    log.i(TAG, "REPL TCP listening on 127.0.0.1:{d}", .{DEFAULT_TCP_PORT});
-    acceptLoop(&server, io, allocator);
 }
 
 // 协议格式（与 Python CLI splyra 严格一致）：

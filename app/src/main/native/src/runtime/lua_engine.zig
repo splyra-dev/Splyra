@@ -5,7 +5,7 @@ const sync = @import("../core/sync.zig");
 const hook_manager = @import("hook_manager.zig");
 const repl_eval = @import("../repl/eval.zig");
 
-const TAG: [*:0]const u8 = "ZIG";
+const TAG: [*:0]const u8 = "Splyra";
 
 var g_lua_lock: sync.RecursiveMutex = .{};
 var g_L: ?*lua.struct_lua_State = null;

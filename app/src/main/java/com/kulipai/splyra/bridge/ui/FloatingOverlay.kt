@@ -1,38 +1,51 @@
 package com.kulipai.splyra.bridge.ui
 
 import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.content.MutableContextWrapper
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import java.io.File
+import java.lang.ref.WeakReference
 import kotlin.math.abs
 
 /**
  * 单个可定制三态悬浮窗实例（BALL 图标球 <-> MINI 标题条 <-> EXPANDED 面板）。
- * - 零权限挂载在目标 Activity DecorView 上，随 onActivityResumed 自动迁移；
- * - 支持吸边动画、闲置半透明缩边、长按隐身、右下角拖拽缩放、自定义球体 View；
- * - 支持双按音量键急救重载置顶（rescue）。
+ *
+ * 挂载模式（均无需 SYSTEM_ALERT_WINDOW 权限）：
+ * - decor（默认）：挂载在目标 Activity DecorView 顶层，零额外窗口、全量采用标准框架控件、
+ *   严格禁用所有子控件焦点抢占，并适配 SurfaceView 透明区域以防横屏/拖拽被裁剪；
+ * - window（可选）：使用应用内子窗口 TYPE_APPLICATION_PANEL + FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL，
+ *   尺寸严格包裹悬浮球/面板，完全隔离于目标 DecorView 与 Activity.dispatchTouchEvent 之外。
  */
 internal class FloatingOverlay(
     val id: String,
-    ctx: Context,
+    initialActivity: Activity,
     var theme: UiTheme,
     var titleText: String,
     var iconSpec: String,
@@ -45,33 +58,79 @@ internal class FloatingOverlay(
     var autoDimDelayMs: Long,
     var resizable: Boolean,
     initialExpanded: Boolean,
+    mountModeStr: String?,
 ) {
     enum class Mode { BALL, MINI, EXPANDED }
+    enum class MountMode { WINDOW, DECOR }
+
+    val uiContext: MutableContextWrapper = MutableContextWrapper(initialActivity)
+    private var mountMode: MountMode = if (mountModeStr?.equals("window", ignoreCase = true) == true) {
+        MountMode.WINDOW
+    } else {
+        MountMode.DECOR
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // 占满 DecorView 但不拦截空白区域点击的轻量宿主容器
-    val hostContainer: FrameLayout = FrameLayout(ctx).apply {
+    private var attachedActivityRef: WeakReference<Activity>? = null
+    private var wmAttached = false
+    private var pendingWindowAttach = false
+    private var wmActivityRef: WeakReference<Activity>? = null
+    private var activeEditRef: WeakReference<EditText>? = null
+    private val unlockedFocusAncestors = ArrayList<ViewGroup>()
+    private var snapAnim: ValueAnimator? = null
+    private var tuckAnim: ValueAnimator? = null
+
+    private val baseWmFlags =
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+
+    @SuppressLint("RtlHardcoded")
+    private val wmParams = WindowManager.LayoutParams(
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+        baseWmFlags,
+        PixelFormat.TRANSLUCENT,
+    ).apply {
+        gravity = Gravity.TOP or Gravity.LEFT
+    }
+
+    val hostContainer: FrameLayout = FrameLayout(uiContext).apply {
         layoutParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
         )
-        elevation = dp(ctx, 24f).toFloat()
+        elevation = if (mountMode == MountMode.DECOR) dp(uiContext, 24f).toFloat() else 0f
         clipChildren = false
         clipToPadding = false
+        // 在 DECOR 模式下清除 PFLAG_SKIP_DRAW：View.onDraw 仍为空实现（零绘制开销），
+        // 但可让 ViewRootImpl.gatherTransparentRegion 在悬浮窗可见时屏蔽 SurfaceView 的旧透明区域裁剪
+        setWillNotDraw(mountMode != MountMode.DECOR)
+        OverlayWidgets.makeNonFocusable(this)
     }
 
-    val ballContainer: FrameLayout = FrameLayout(ctx)
-    val panelContainer: LinearLayout = LinearLayout(ctx).apply {
+    val ballContainer: FrameLayout = FrameLayout(uiContext).apply {
+        OverlayWidgets.makeNonFocusable(this)
+    }
+
+    val panelContainer: LinearLayout = LinearLayout(uiContext).apply {
         orientation = LinearLayout.VERTICAL
-        elevation = dp(ctx, 18f).toFloat()
+        elevation = dp(uiContext, 18f).toFloat()
         alpha = panelAlpha.coerceIn(0.25f, 1.0f)
+        OverlayWidgets.makeNonFocusable(this)
     }
 
-    val tabHost: FrameLayout = FrameLayout(ctx)
-    val bodyContainer: FrameLayout = FrameLayout(ctx)
-    private val bodyScroll: ScrollView = OverlayWidgets.createScroll(ctx)
-    val defaultContent: LinearLayout = OverlayWidgets.createColumn(ctx)
+    val tabHost: FrameLayout = FrameLayout(uiContext).apply {
+        OverlayWidgets.makeNonFocusable(this)
+    }
+    val bodyContainer: FrameLayout = FrameLayout(uiContext).apply {
+        OverlayWidgets.makeNonFocusable(this)
+    }
+    private val bodyScroll: ScrollView = OverlayWidgets.createScroll(uiContext)
+    val defaultContent: LinearLayout = OverlayWidgets.createColumn(uiContext)
 
     private val titleTv: TextView
     private val miniBtn: TextView
@@ -81,13 +140,17 @@ internal class FloatingOverlay(
 
     private val tabContents = ArrayList<Pair<String, LinearLayout>>()
     private var activeTabIndex = 0
-    private var hasCustomBall = false
 
     @Volatile
     var mode: Mode = if (initialExpanded) Mode.EXPANDED else Mode.BALL
         private set
+
     @Volatile
     var hidden: Boolean = false
+        private set
+
+    @Volatile
+    var closed: Boolean = false
         private set
 
     // 相对屏幕宽高比例（跨 Activity、横竖屏自适应）
@@ -101,31 +164,48 @@ internal class FloatingOverlay(
 
     private val dimRunnable = Runnable {
         if (mode == Mode.BALL && !hidden && autoDimDelayMs > 0L) {
-            ballContainer.animate().alpha(autoDimAlpha.coerceIn(0.15f, 1f)).setDuration(260).start()
-            val pw = hostContainer.width
-            if (snapEdge && pw > 0) {
-                val bw = ballContainer.width.coerceAtLeast(dp(ballContainer.context, 48f))
-                val tuck = bw * 0.35f
-                val onLeft = ballContainer.x + bw / 2f < pw / 2f
-                val targetX = if (onLeft) -tuck else (pw - bw + tuck)
-                ObjectAnimator.ofFloat(ballContainer, View.X, targetX).setDuration(260).start()
+            val targetAlpha = autoDimAlpha.coerceIn(0.15f, 1f)
+            val (pw, _) = parentBounds()
+            val bw = ballWidthPx()
+            val tuck = (bw * 0.35f).toInt()
+            if (mountMode == MountMode.WINDOW && wmAttached) {
+                hostContainer.animate().alpha(targetAlpha).setDuration(260).start()
+                if (snapEdge && pw > 0) {
+                    val onLeft = (wmParams.x + bw / 2) < pw / 2
+                    val targetX = if (onLeft) -tuck else (pw - bw + tuck)
+                    tuckAnim?.cancel()
+                    tuckAnim = ValueAnimator.ofInt(wmParams.x, targetX).apply {
+                        duration = 260
+                        addUpdateListener {
+                            wmParams.x = it.animatedValue as Int
+                            updateWindowLayoutSafe()
+                        }
+                        start()
+                    }
+                }
+            } else {
+                ballContainer.animate().alpha(targetAlpha).setDuration(260).start()
+                if (snapEdge && pw > 0) {
+                    val onLeft = ballContainer.x + bw / 2f < pw / 2f
+                    val targetX = if (onLeft) -tuck.toFloat() else (pw - bw + tuck).toFloat()
+                    ObjectAnimator.ofFloat(ballContainer, View.X, targetX).setDuration(260).start()
+                }
             }
         }
     }
 
     init {
-        val c = ctx
-        // 1. 构造默认悬浮球
+        val c = uiContext
         buildDefaultBall(c)
         attachBallDragGesture(c)
         hostContainer.addView(ballContainer)
 
-        // 2. 构造面板外壳
         panelContainer.background = roundedDrawable(c, theme.panelBg, theme.radiusDp, 1f, theme.border)
 
         val header = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            OverlayWidgets.makeNonFocusable(this)
             background = topRoundedDrawable(c, theme.headerBg, theme.radiusDp)
             setPadding(dp(c, 12f), dp(c, 8f), dp(c, 8f), dp(c, 8f))
             layoutParams = LinearLayout.LayoutParams(
@@ -139,6 +219,8 @@ internal class FloatingOverlay(
             setTextColor(theme.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(typeface, Typeface.BOLD)
+            isFocusable = false
+            isFocusableInTouchMode = false
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         header.addView(titleTv)
@@ -159,11 +241,9 @@ internal class FloatingOverlay(
         attachHeaderDragGesture(c, header)
         panelContainer.addView(header)
 
-        // 分页栏容器（默认隐藏，当存在 >= 2 个 Tab 时显示）
         tabHost.visibility = View.GONE
         panelContainer.addView(tabHost)
 
-        // 主内容区（可滚动）
         val p = dp(c, 12f)
         defaultContent.setPadding(p, dp(c, 10f), p, dp(c, 12f))
         OverlayWidgets.applySpacing(defaultContent, 8f)
@@ -183,13 +263,14 @@ internal class FloatingOverlay(
         )
         panelContainer.addView(bodyContainer, bodyLp)
 
-        // 右下角缩放抓手
         resizeHandle = TextView(c).apply {
             text = "◢"
             setTextColor(theme.textSecondary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             gravity = Gravity.END or Gravity.BOTTOM
             setPadding(dp(c, 10f), dp(c, 2f), dp(c, 6f), dp(c, 4f))
+            isFocusable = false
+            isFocusableInTouchMode = false
             visibility = if (resizable) View.VISIBLE else View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -206,13 +287,23 @@ internal class FloatingOverlay(
         )
         hostContainer.addView(panelContainer)
 
+        // 点击空白外部区域时自动收回输入框焦点与 FLAG_NOT_FOCUSABLE
+        hostContainer.setOnTouchListener { _, ev ->
+            if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                setInputEditing(null, false)
+            }
+            false
+        }
+
         hostContainer.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
-            val w = r - l
-            val h = b - t
-            if (w > 0 && h > 0 && (w != lastParentWidth || h != lastParentHeight)) {
-                lastParentWidth = w
-                lastParentHeight = h
-                applyStoredPositions()
+            if (mountMode == MountMode.DECOR) {
+                val w = r - l
+                val h = b - t
+                if (w > 0 && h > 0 && (w != lastParentWidth || h != lastParentHeight)) {
+                    lastParentWidth = w
+                    lastParentHeight = h
+                    hostContainer.post { applyModeVisibility() }
+                }
             }
         }
 
@@ -232,7 +323,13 @@ internal class FloatingOverlay(
             }
             background = roundedDrawable(ctx, Color.TRANSPARENT, 8f)
             isClickable = true
-            setOnClickListener { onClick() }
+            isFocusable = false
+            isFocusableInTouchMode = false
+            setOnClickListener {
+                UiBridge.markFocusShield(1200L)
+                setInputEditing(null, false)
+                onClick()
+            }
         }
     }
 
@@ -243,7 +340,6 @@ internal class FloatingOverlay(
         ballContainer.background = roundedDrawable(ctx, theme.ballBg, 99f, 1.5f, theme.border)
         ballContainer.elevation = dp(ctx, 16f).toFloat()
 
-        // 优先加载 Base64 / 本地图片图标
         val bmp = when {
             !iconBase64.isNullOrBlank() -> try {
                 val clean = iconBase64!!.substringAfter(",")
@@ -266,6 +362,7 @@ internal class FloatingOverlay(
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 val pad = dp(ctx, 6f)
                 setPadding(pad, pad, pad, pad)
+                isFocusable = false
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -279,6 +376,7 @@ internal class FloatingOverlay(
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, if (iconSpec.length <= 2) 20f else 13f)
                 setTypeface(typeface, Typeface.BOLD)
                 gravity = Gravity.CENTER
+                isFocusable = false
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -289,8 +387,7 @@ internal class FloatingOverlay(
     }
 
     fun prepareCustomBallContainer(): LinearLayout {
-        hasCustomBall = true
-        val c = ballContainer.context
+        val c = uiContext
         ballContainer.removeAllViews()
         ballContainer.layoutParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -309,10 +406,9 @@ internal class FloatingOverlay(
     }
 
     fun createTab(title: String): LinearLayout {
-        val c = hostContainer.context
-        val col = OverlayWidgets.createColumn(c).apply {
-            val p = dp(c, 12f)
-            setPadding(p, dp(c, 8f), p, dp(c, 12f))
+        val col = OverlayWidgets.createColumn(uiContext).apply {
+            val p = dp(uiContext, 12f)
+            setPadding(p, dp(uiContext, 8f), p, dp(uiContext, 12f))
         }
         OverlayWidgets.applySpacing(col, 8f)
         tabContents.add(title to col)
@@ -321,25 +417,149 @@ internal class FloatingOverlay(
 
     fun finalizeTabs() {
         if (tabContents.isEmpty()) return
-        val c = hostContainer.context
         tabHost.removeAllViews()
-        if (tabContents.size >= 1) {
-            val bar = OverlayWidgets.createTabBar(c, tabContents.map { it.first }, theme) { idx ->
-                switchTab(idx)
-            }
-            tabHost.addView(bar)
-            tabHost.visibility = View.VISIBLE
-            switchTab(activeTabIndex.coerceIn(0, tabContents.lastIndex))
+        val bar = OverlayWidgets.createTabBar(uiContext, tabContents.map { it.first }, theme) { idx ->
+            switchTab(idx)
         }
+        tabHost.addView(bar)
+        tabHost.visibility = View.VISIBLE
+        switchTab(activeTabIndex.coerceIn(0, tabContents.lastIndex))
     }
 
     private fun switchTab(idx: Int) {
         if (idx !in tabContents.indices) return
+        setInputEditing(null, false)
         activeTabIndex = idx
         bodyScroll.removeAllViews()
         val target = tabContents[idx].second
         (target.parent as? ViewGroup)?.removeView(target)
         bodyScroll.addView(target)
+    }
+
+    private fun parentBounds(): Pair<Int, Int> {
+        val act = attachedActivityRef?.get()
+        val decor = act?.window?.decorView
+        if (decor != null && decor.width > 0 && decor.height > 0) {
+            return decor.width to decor.height
+        }
+        if (mountMode == MountMode.DECOR && hostContainer.width > 0 && hostContainer.height > 0) {
+            return hostContainer.width to hostContainer.height
+        }
+        val dm = uiContext.resources.displayMetrics
+        return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+    }
+
+    private fun ballWidthPx(): Int {
+        val measured = ballContainer.width
+        if (measured > 0) return measured
+        return ballContainer.layoutParams?.width?.takeIf { it > 0 } ?: dp(uiContext, 48f)
+    }
+
+    private fun ballHeightPx(): Int {
+        val measured = ballContainer.height
+        if (measured > 0) return measured
+        return ballContainer.layoutParams?.height?.takeIf { it > 0 } ?: dp(uiContext, 48f)
+    }
+
+    private fun clampCoord(v: Float, minVal: Float, maxVal: Float): Float {
+        return if (maxVal <= minVal) minVal else v.coerceIn(minVal, maxVal)
+    }
+
+    private fun effectivePanelWidthPx(pw: Int): Int {
+        val desired = dp(uiContext, panelWidthDp)
+        val maxW = (pw - dp(uiContext, 16f)).coerceAtLeast(dp(uiContext, 180f))
+        return desired.coerceAtMost(maxW)
+    }
+
+    private fun effectivePanelHeightPx(ph: Int): Int {
+        val desired = dp(uiContext, panelHeightDp)
+        val maxH = (ph - dp(uiContext, 48f)).coerceAtLeast(dp(uiContext, 160f))
+        return desired.coerceAtMost(maxH)
+    }
+
+    private fun restoreUnlockedFocusAncestors() {
+        for (vg in unlockedFocusAncestors) {
+            vg.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        }
+        unlockedFocusAncestors.clear()
+        hostContainer.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+    }
+
+    private fun unlockFocusAncestors(target: View) {
+        restoreUnlockedFocusAncestors()
+        var cur: View? = target.parent as? View
+        while (cur != null) {
+            if (cur is ViewGroup) {
+                cur.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+                unlockedFocusAncestors.add(cur)
+                if (cur === hostContainer) break
+            }
+            cur = cur.parent as? View
+        }
+        hostContainer.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+    }
+
+    fun setInputEditing(target: EditText?, editing: Boolean) {
+        if (editing && target != null) {
+            val existing = activeEditRef?.get()
+            if (existing != null && existing !== target) {
+                existing.clearFocus()
+                existing.isFocusable = false
+                existing.isFocusableInTouchMode = false
+            }
+
+            UiBridge.markFocusShield(5000L)
+            UiBridge.setInputFocusActive(true)
+            activeEditRef = WeakReference(target)
+            unlockFocusAncestors(target)
+            target.isFocusable = true
+            target.isFocusableInTouchMode = true
+            target.isCursorVisible = true
+
+            if (mountMode == MountMode.WINDOW && wmAttached) {
+                wmParams.flags = (baseWmFlags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) or
+                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                wmParams.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+                updateWindowLayoutSafe()
+            }
+
+            target.requestFocus()
+            val showIme = Runnable {
+                if (activeEditRef?.get() !== target || !target.isAttachedToWindow) return@Runnable
+                if (!target.isFocused) {
+                    target.requestFocus()
+                }
+                val imm = target.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                val shown = imm?.showSoftInput(target, 0) ?: false
+                if (!shown && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    target.windowInsetsController?.show(WindowInsets.Type.ime())
+                }
+            }
+            target.post(showIme)
+            if (mountMode == MountMode.WINDOW) {
+                target.postDelayed(showIme, 80L)
+            }
+        } else {
+            val prev = activeEditRef?.get() ?: target
+            activeEditRef = null
+            if (prev != null) {
+                val imm = prev.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(prev.windowToken, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && prev.isFocused) {
+                    prev.windowInsetsController?.hide(WindowInsets.Type.ime())
+                }
+                prev.clearFocus()
+                prev.isFocusable = false
+                prev.isFocusableInTouchMode = false
+            }
+            restoreUnlockedFocusAncestors()
+            if (mountMode == MountMode.WINDOW && wmAttached) {
+                wmParams.flags = baseWmFlags
+                updateWindowLayoutSafe()
+            }
+            UiBridge.setInputFocusActive(false)
+            UiBridge.markFocusShield(800L)
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -360,13 +580,19 @@ internal class FloatingOverlay(
         }
 
         ballContainer.setOnTouchListener { v, ev ->
+            UiBridge.markFocusShield(1200L)
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     cancelDim()
                     downRawX = ev.rawX
                     downRawY = ev.rawY
-                    startX = v.x
-                    startY = v.y
+                    if (mountMode == MountMode.WINDOW && wmAttached) {
+                        startX = wmParams.x.toFloat()
+                        startY = wmParams.y.toFloat()
+                    } else {
+                        startX = v.x
+                        startY = v.y
+                    }
                     dragging = false
                     longPressed = false
                     mainHandler.postDelayed(longPressRunnable, 650L)
@@ -380,12 +606,19 @@ internal class FloatingOverlay(
                         mainHandler.removeCallbacks(longPressRunnable)
                     }
                     if (dragging) {
-                        val pw = hostContainer.width.coerceAtLeast(1)
-                        val ph = hostContainer.height.coerceAtLeast(1)
-                        val nx = (startX + dx).coerceIn(0f, (pw - v.width).coerceAtLeast(0).toFloat())
-                        val ny = (startY + dy).coerceIn(dp(ctx, 24f).toFloat(), (ph - v.height).coerceAtLeast(0).toFloat())
-                        v.x = nx
-                        v.y = ny
+                        val (pw, ph) = parentBounds()
+                        val bw = ballWidthPx()
+                        val bh = ballHeightPx()
+                        val nx = clampCoord(startX + dx, 0f, (pw - bw).toFloat())
+                        val ny = clampCoord(startY + dy, dp(ctx, 16f).toFloat(), (ph - bh).toFloat())
+                        if (mountMode == MountMode.WINDOW && wmAttached) {
+                            wmParams.x = nx.toInt()
+                            wmParams.y = ny.toInt()
+                            updateWindowLayoutSafe()
+                        } else {
+                            v.x = nx
+                            v.y = ny
+                        }
                     }
                     true
                 }
@@ -395,16 +628,34 @@ internal class FloatingOverlay(
                     if (!dragging) {
                         setMode(Mode.EXPANDED)
                     } else {
-                        val pw = hostContainer.width.coerceAtLeast(1)
-                        val ph = hostContainer.height.coerceAtLeast(1)
-                        var finalX = v.x
-                        if (snapEdge) {
-                            val pad = dp(ctx, 6f).toFloat()
-                            finalX = if (v.x + v.width / 2f < pw / 2f) pad else (pw - v.width - pad).coerceAtLeast(0f)
-                            ObjectAnimator.ofFloat(v, View.X, finalX).setDuration(180).start()
+                        val (pw, ph) = parentBounds()
+                        val bw = ballWidthPx()
+                        val pad = dp(ctx, 6f)
+                        if (mountMode == MountMode.WINDOW && wmAttached) {
+                            var finalX = wmParams.x
+                            if (snapEdge) {
+                                finalX = if (wmParams.x + bw / 2 < pw / 2) pad else (pw - bw - pad).coerceAtLeast(0)
+                                snapAnim?.cancel()
+                                snapAnim = ValueAnimator.ofInt(wmParams.x, finalX).apply {
+                                    duration = 180
+                                    addUpdateListener {
+                                        wmParams.x = it.animatedValue as Int
+                                        updateWindowLayoutSafe()
+                                    }
+                                    start()
+                                }
+                            }
+                            ballRx = (finalX.toFloat() / pw).coerceIn(0f, 0.98f)
+                            ballRy = (wmParams.y.toFloat() / ph).coerceIn(0.02f, 0.95f)
+                        } else {
+                            var finalX = v.x
+                            if (snapEdge) {
+                                finalX = if (v.x + bw / 2f < pw / 2f) pad.toFloat() else (pw - bw - pad).coerceAtLeast(0).toFloat()
+                                ObjectAnimator.ofFloat(v, View.X, finalX).setDuration(180).start()
+                            }
+                            ballRx = (finalX / pw).coerceIn(0f, 0.98f)
+                            ballRy = (v.y / ph).coerceIn(0.02f, 0.95f)
                         }
-                        ballRx = (finalX / pw).coerceIn(0f, 0.98f)
-                        ballRy = (v.y / ph).coerceIn(0.02f, 0.95f)
                         scheduleDim()
                     }
                     true
@@ -422,21 +673,34 @@ internal class FloatingOverlay(
         var startY = 0f
 
         header.setOnTouchListener { _, ev ->
+            UiBridge.markFocusShield(1200L)
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = ev.rawX
                     downRawY = ev.rawY
-                    startX = panelContainer.x
-                    startY = panelContainer.y
+                    if (mountMode == MountMode.WINDOW && wmAttached) {
+                        startX = wmParams.x.toFloat()
+                        startY = wmParams.y.toFloat()
+                    } else {
+                        startX = panelContainer.x
+                        startY = panelContainer.y
+                    }
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val pw = hostContainer.width.coerceAtLeast(1)
-                    val ph = hostContainer.height.coerceAtLeast(1)
-                    val nx = (startX + (ev.rawX - downRawX)).coerceIn(0f, (pw - panelContainer.width).coerceAtLeast(0).toFloat())
-                    val ny = (startY + (ev.rawY - downRawY)).coerceIn(dp(ctx, 20f).toFloat(), (ph - panelContainer.height).coerceAtLeast(0).toFloat())
-                    panelContainer.x = nx
-                    panelContainer.y = ny
+                    val (pw, ph) = parentBounds()
+                    val panW = panelContainer.width.takeIf { it > 0 } ?: effectivePanelWidthPx(pw)
+                    val panH = panelContainer.height.takeIf { it > 0 } ?: dp(ctx, 48f)
+                    val nx = clampCoord(startX + (ev.rawX - downRawX), 0f, (pw - panW).toFloat())
+                    val ny = clampCoord(startY + (ev.rawY - downRawY), dp(ctx, 16f).toFloat(), (ph - panH).toFloat())
+                    if (mountMode == MountMode.WINDOW && wmAttached) {
+                        wmParams.x = nx.toInt()
+                        wmParams.y = ny.toInt()
+                        updateWindowLayoutSafe()
+                    } else {
+                        panelContainer.x = nx
+                        panelContainer.y = ny
+                    }
                     panelRx = (nx / pw).coerceIn(0f, 0.95f)
                     panelRy = (ny / ph).coerceIn(0.02f, 0.95f)
                     true
@@ -456,23 +720,33 @@ internal class FloatingOverlay(
         val minH = dp(ctx, 180f)
 
         handle.setOnTouchListener { _, ev ->
+            UiBridge.markFocusShield(1200L)
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = ev.rawX
                     downY = ev.rawY
-                    startW = panelContainer.width
-                    startH = panelContainer.height
+                    startW = panelContainer.width.coerceAtLeast(minW)
+                    startH = panelContainer.height.coerceAtLeast(minH)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val pw = hostContainer.width.coerceAtLeast(minW)
-                    val ph = hostContainer.height.coerceAtLeast(minH)
-                    val nw = (startW + (ev.rawX - downX).toInt()).coerceIn(minW, pw - dp(ctx, 12f))
-                    val nh = (startH + (ev.rawY - downY).toInt()).coerceIn(minH, ph - dp(ctx, 40f))
+                    val (pw, ph) = parentBounds()
+                    val safeMinW = minW.coerceAtMost(pw.coerceAtLeast(1))
+                    val safeMinH = minH.coerceAtMost(ph.coerceAtLeast(1))
+                    val nw = (startW + (ev.rawX - downX).toInt()).coerceIn(safeMinW, (pw - dp(ctx, 12f)).coerceAtLeast(safeMinW))
+                    val nh = (startH + (ev.rawY - downY).toInt()).coerceIn(safeMinH, (ph - dp(ctx, 40f)).coerceAtLeast(safeMinH))
                     val lp = panelContainer.layoutParams
                     lp.width = nw
                     lp.height = nh
                     panelContainer.layoutParams = lp
+                    val density = ctx.resources.displayMetrics.density.coerceAtLeast(1f)
+                    panelWidthDp = nw / density
+                    panelHeightDp = nh / density
+                    if (mountMode == MountMode.WINDOW && wmAttached && mode == Mode.EXPANDED) {
+                        wmParams.width = nw
+                        wmParams.height = nh
+                        updateWindowLayoutSafe()
+                    }
                     true
                 }
                 else -> false
@@ -481,29 +755,44 @@ internal class FloatingOverlay(
     }
 
     fun setMode(newMode: Mode) {
+        UiBridge.markFocusShield(1200L)
+        if (newMode != Mode.EXPANDED) {
+            setInputEditing(null, false)
+        }
         mode = newMode
         hidden = false
         applyModeVisibility()
     }
 
     fun hideWithHint() {
+        setInputEditing(null, false)
         hidden = true
         applyModeVisibility()
         UiBridge.toast("悬浮窗已隐藏，快速连按两下音量键可重新呼出")
     }
 
     private fun applyModeVisibility() {
-        cancelDim()
+        cancelDim(reposition = false)
         if (hidden) {
             hostContainer.visibility = View.GONE
+            if (mountMode == MountMode.WINDOW && wmAttached) {
+                wmParams.width = 0
+                wmParams.height = 0
+                updateWindowLayoutSafe()
+            }
             return
         }
         hostContainer.visibility = View.VISIBLE
+        hostContainer.alpha = 1f
         when (mode) {
             Mode.BALL -> {
                 ballContainer.visibility = View.VISIBLE
                 panelContainer.visibility = View.GONE
                 ballContainer.alpha = 1f
+                if (mountMode == MountMode.WINDOW) {
+                    wmParams.width = WindowManager.LayoutParams.WRAP_CONTENT
+                    wmParams.height = WindowManager.LayoutParams.WRAP_CONTENT
+                }
                 scheduleDim()
             }
             Mode.MINI -> {
@@ -511,9 +800,16 @@ internal class FloatingOverlay(
                 panelContainer.visibility = View.VISIBLE
                 tabHost.visibility = View.GONE
                 bodyContainer.visibility = View.GONE
+                val (pw, _) = parentBounds()
+                val panW = effectivePanelWidthPx(pw)
                 val lp = panelContainer.layoutParams
+                lp.width = panW
                 lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
                 panelContainer.layoutParams = lp
+                if (mountMode == MountMode.WINDOW) {
+                    wmParams.width = panW
+                    wmParams.height = WindowManager.LayoutParams.WRAP_CONTENT
+                }
                 miniBtn.text = "+"
             }
             Mode.EXPANDED -> {
@@ -521,10 +817,17 @@ internal class FloatingOverlay(
                 panelContainer.visibility = View.VISIBLE
                 if (tabContents.isNotEmpty()) tabHost.visibility = View.VISIBLE
                 bodyContainer.visibility = View.VISIBLE
+                val (pw, ph) = parentBounds()
+                val panW = effectivePanelWidthPx(pw)
+                val panH = effectivePanelHeightPx(ph)
                 val lp = panelContainer.layoutParams
-                lp.width = dp(panelContainer.context, panelWidthDp)
-                lp.height = dp(panelContainer.context, panelHeightDp)
+                lp.width = panW
+                lp.height = panH
                 panelContainer.layoutParams = lp
+                if (mountMode == MountMode.WINDOW) {
+                    wmParams.width = panW
+                    wmParams.height = panH
+                }
                 miniBtn.text = "—"
             }
         }
@@ -532,19 +835,57 @@ internal class FloatingOverlay(
     }
 
     private fun applyStoredPositions() {
-        val pw = hostContainer.width
-        val ph = hostContainer.height
+        val (pw, ph) = parentBounds()
         if (pw <= 0 || ph <= 0) return
 
-        val bw = ballContainer.width.coerceAtLeast(dp(ballContainer.context, 48f))
-        val bh = ballContainer.height.coerceAtLeast(dp(ballContainer.context, 48f))
-        ballContainer.x = (pw * ballRx).coerceIn(0f, (pw - bw).coerceAtLeast(0).toFloat())
-        ballContainer.y = (ph * ballRy).coerceIn(dp(ballContainer.context, 24f).toFloat(), (ph - bh).coerceAtLeast(0).toFloat())
+        val bw = ballWidthPx()
+        val bh = ballHeightPx()
+        val minY = dp(uiContext, 16f).toFloat()
+        val bx = clampCoord(pw * ballRx, 0f, (pw - bw).toFloat())
+        val by = clampCoord(ph * ballRy, minY, (ph - bh).toFloat())
 
-        val panW = panelContainer.width.coerceAtLeast(dp(panelContainer.context, panelWidthDp))
-        val panH = panelContainer.height.coerceAtLeast(dp(panelContainer.context, 80f))
-        panelContainer.x = (pw * panelRx).coerceIn(0f, (pw - panW).coerceAtLeast(0).toFloat())
-        panelContainer.y = (ph * panelRy).coerceIn(dp(panelContainer.context, 24f).toFloat(), (ph - panH).coerceAtLeast(0).toFloat())
+        val panW = effectivePanelWidthPx(pw)
+        val panH = if (mode == Mode.MINI) {
+            panelContainer.height.takeIf { it > 0 } ?: dp(uiContext, 48f)
+        } else {
+            effectivePanelHeightPx(ph)
+        }
+        val px = clampCoord(pw * panelRx, 0f, (pw - panW).toFloat())
+        val py = clampCoord(ph * panelRy, minY, (ph - panH).toFloat())
+
+        if (mountMode == MountMode.WINDOW) {
+            ballContainer.x = 0f
+            ballContainer.y = 0f
+            panelContainer.x = 0f
+            panelContainer.y = 0f
+            if (!hidden) {
+                if (mode == Mode.BALL) {
+                    wmParams.x = bx.toInt()
+                    wmParams.y = by.toInt()
+                } else {
+                    wmParams.x = px.toInt()
+                    wmParams.y = py.toInt()
+                }
+                if (wmAttached) updateWindowLayoutSafe()
+            }
+        } else {
+            ballContainer.x = bx
+            ballContainer.y = by
+            panelContainer.x = px
+            panelContainer.y = py
+        }
+    }
+
+    private fun updateWindowLayoutSafe() {
+        if (!wmAttached) return
+        val act = wmActivityRef?.get() ?: return
+        if (act.isFinishing || act.isDestroyed) return
+        try {
+            if (hostContainer.isAttachedToWindow) {
+                act.windowManager.updateViewLayout(hostContainer, wmParams)
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun scheduleDim() {
@@ -554,11 +895,15 @@ internal class FloatingOverlay(
         }
     }
 
-    private fun cancelDim() {
+    private fun cancelDim(reposition: Boolean = true) {
         mainHandler.removeCallbacks(dimRunnable)
+        snapAnim?.cancel()
+        tuckAnim?.cancel()
+        hostContainer.animate().cancel()
+        hostContainer.alpha = 1f
         ballContainer.animate().cancel()
         ballContainer.alpha = 1f
-        if (hostContainer.width > 0 && mode == Mode.BALL) {
+        if (reposition && mode == Mode.BALL) {
             applyStoredPositions()
         }
     }
@@ -574,15 +919,34 @@ internal class FloatingOverlay(
         applyModeVisibility()
     }
 
-    fun attachToActivity(activity: Activity) {
-        if (activity.isFinishing || activity.isDestroyed) return
-        val decor = activity.window?.decorView as? ViewGroup ?: return
-        val curParent = hostContainer.parent as? ViewGroup
-        if (curParent === decor) {
-            hostContainer.bringToFront()
-            return
+    private fun detachWindowOnly() {
+        pendingWindowAttach = false
+        val prevAct = wmActivityRef?.get()
+        wmActivityRef = null
+        if (wmAttached) {
+            wmAttached = false
+            if (prevAct != null) {
+                try {
+                    if (hostContainer.isAttachedToWindow) {
+                        prevAct.windowManager.removeViewImmediate(hostContainer)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
         }
-        curParent?.removeView(hostContainer)
+        (hostContainer.parent as? ViewGroup)?.removeView(hostContainer)
+    }
+
+    private fun attachDecorFallback(activity: Activity) {
+        detachWindowOnly()
+        mountMode = MountMode.DECOR
+        hostContainer.setWillNotDraw(false)
+        hostContainer.elevation = dp(uiContext, 24f).toFloat()
+        hostContainer.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        val decor = activity.window?.decorView as? ViewGroup ?: return
         decor.addView(
             hostContainer,
             ViewGroup.LayoutParams(
@@ -591,18 +955,77 @@ internal class FloatingOverlay(
             ),
         )
         hostContainer.bringToFront()
+        applyModeVisibility()
         hostContainer.post { applyStoredPositions() }
     }
 
-    /**
-     * 急救重载：强制取消隐藏、剥离旧父级并置顶重挂到当前 Activity DecorView、回正坐标并弹跳提示
-     */
-    fun rescue(activity: Activity) {
-        hidden = false
-        cancelDim()
-        // 强制重新挂载到 DecorView 最顶层，避免被目标 App 后续 addView 的全屏图层/WebView/Surface 压住
-        (hostContainer.parent as? ViewGroup)?.removeView(hostContainer)
+    private fun attachWindowNow(activity: Activity) {
+        pendingWindowAttach = false
+        if (closed || activity.isFinishing || activity.isDestroyed) return
+        if (attachedActivityRef?.get() !== activity) return
+        val decor = activity.window?.decorView ?: return
+        val token = decor.windowToken
+        if (token == null) {
+            if (!pendingWindowAttach) {
+                pendingWindowAttach = true
+                decor.post { attachWindowNow(activity) }
+            }
+            return
+        }
+
+        if (wmAttached && wmActivityRef?.get() === activity && hostContainer.isAttachedToWindow) {
+            applyStoredPositions()
+            return
+        }
+
+        detachWindowOnly()
+        hostContainer.setWillNotDraw(true)
+        hostContainer.elevation = 0f
+        applyModeVisibility()
+        wmParams.token = token
+        wmParams.flags = baseWmFlags
+        hostContainer.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+
+        try {
+            activity.windowManager.addView(hostContainer, wmParams)
+            wmAttached = true
+            wmActivityRef = WeakReference(activity)
+            applyModeVisibility()
+        } catch (t: Throwable) {
+            Log.w("Splyra", "window addView failed, fallback to decor: $t")
+            attachDecorFallback(activity)
+        }
+    }
+
+    fun attachToActivity(activity: Activity) {
+        if (closed || activity.isFinishing || activity.isDestroyed) return
+        uiContext.baseContext = activity
+        attachedActivityRef = WeakReference(activity)
+
+        if (mountMode == MountMode.WINDOW) {
+            attachWindowNow(activity)
+            return
+        }
+
         val decor = activity.window?.decorView as? ViewGroup ?: return
+        val curParent = hostContainer.parent as? ViewGroup
+        if (curParent === decor) {
+            hostContainer.setWillNotDraw(false)
+            hostContainer.bringToFront()
+            hostContainer.requestLayout()
+            hostContainer.post { applyStoredPositions() }
+            return
+        }
+        detachWindowOnly()
+        hostContainer.setWillNotDraw(false)
+        hostContainer.elevation = dp(uiContext, 24f).toFloat()
+        hostContainer.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
         decor.addView(
             hostContainer,
             ViewGroup.LayoutParams(
@@ -611,11 +1034,64 @@ internal class FloatingOverlay(
             ),
         )
         hostContainer.bringToFront()
+        applyModeVisibility()
+        hostContainer.post { applyStoredPositions() }
+    }
+
+    fun onActivityDestroyed(activity: Activity) {
+        if (wmActivityRef?.get() === activity) {
+            detachWindowOnly()
+        } else {
+            val decor = activity.window?.decorView as? ViewGroup
+            if (decor != null && hostContainer.parent === decor) {
+                decor.removeView(hostContainer)
+            }
+        }
+        if (uiContext.baseContext === activity) {
+            uiContext.baseContext = activity.applicationContext
+        }
+    }
+
+    /**
+     * 急救重载：强制取消隐藏、清除输入焦点、剥离旧窗口/父级并置顶重挂到当前 Activity、回正坐标并弹跳提示
+     */
+    fun rescue(activity: Activity) {
+        if (closed || activity.isFinishing || activity.isDestroyed) return
+        UiBridge.markFocusShield(1800L)
+        setInputEditing(null, false)
+        hidden = false
+        cancelDim(reposition = false)
+        uiContext.baseContext = activity
+        attachedActivityRef = WeakReference(activity)
+
+        detachWindowOnly()
+
         ballRx = ballRx.coerceIn(0.02f, 0.85f)
         ballRy = ballRy.coerceIn(0.08f, 0.82f)
         panelRx = panelRx.coerceIn(0.03f, 0.70f)
         panelRy = panelRy.coerceIn(0.06f, 0.70f)
-        applyModeVisibility()
+
+        if (mountMode == MountMode.WINDOW) {
+            attachWindowNow(activity)
+        } else {
+            val decor = activity.window?.decorView as? ViewGroup ?: return
+            hostContainer.setWillNotDraw(false)
+            hostContainer.elevation = dp(uiContext, 24f).toFloat()
+            hostContainer.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            decor.addView(
+                hostContainer,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            hostContainer.bringToFront()
+            applyModeVisibility()
+        }
+
         hostContainer.post {
             applyStoredPositions()
             val target = if (mode == Mode.BALL) ballContainer else panelContainer
@@ -625,13 +1101,16 @@ internal class FloatingOverlay(
         }
     }
 
-    @Volatile
-    var closed: Boolean = false
-        private set
-
     fun detach() {
         closed = true
-        cancelDim()
-        (hostContainer.parent as? ViewGroup)?.removeView(hostContainer)
+        setInputEditing(null, false)
+        cancelDim(reposition = false)
+        detachWindowOnly()
+        attachedActivityRef?.get()?.let { act ->
+            if (uiContext.baseContext === act) {
+                uiContext.baseContext = act.applicationContext
+            }
+        }
+        attachedActivityRef = null
     }
 }

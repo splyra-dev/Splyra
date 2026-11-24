@@ -9,7 +9,7 @@ const helpers = @import("helpers.zig");
 
 var g_tag_buf: [64]u8 = blk: {
     var b: [64]u8 = @splat(0);
-    @memcpy(b[0..3], "ZIG");
+    @memcpy(b[0..6], "Splyra");
     break :blk b;
 };
 
@@ -35,6 +35,8 @@ pub fn luaopen_log(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "e", .func = l_log_level(log.PRIO_ERROR) },
         .{ .name = "setTag", .func = l_set_tag },
         .{ .name = "getTag", .func = l_get_tag },
+        .{ .name = "getFile", .func = l_get_file },
+        .{ .name = "setFile", .func = l_set_file },
         .{ .name = "dump", .func = l_log_dump },
         .{ .name = "hex", .func = l_hex },
         .{ .name = "hexdump", .func = l_hex },
@@ -104,6 +106,38 @@ fn l_set_tag(L: ?*lua.lua_State) callconv(.c) c_int {
 fn l_get_tag(L: ?*lua.lua_State) callconv(.c) c_int {
     const span = std.mem.sliceTo(&g_tag_buf, 0);
     lua.lua_pushlstring(L, span.ptr, span.len);
+    return 1;
+}
+
+fn l_get_file(L: ?*lua.lua_State) callconv(.c) c_int {
+    var path_buf: [512]u8 = undefined;
+    const path = log.getFileSinkPath(&path_buf);
+    if (path.len == 0) {
+        lua.lua_pushnil(L);
+    } else {
+        lua.lua_pushlstring(L, path.ptr, path.len);
+    }
+    return 1;
+}
+
+fn l_set_file(L: ?*lua.lua_State) callconv(.c) c_int {
+    hook_manager.enterLibcBypass();
+    defer hook_manager.leaveLibcBypass();
+
+    if (lua.lua_gettop(L) == 0 or lua.lua_isnil(L, 1) or
+        (lua.lua_type(L, 1) == lua.LUA_TBOOLEAN and lua.lua_toboolean(L, 1) == 0))
+    {
+        lua.lua_pushboolean(L, if (log.setFileSink(null)) 1 else 0);
+        return 1;
+    }
+
+    var len: usize = 0;
+    const ptr = lua.luaL_checklstring(L, 1, &len);
+    const ok = if (ptr == null or len == 0)
+        log.setFileSink(null)
+    else
+        log.setFileSink(ptr[0..len]);
+    lua.lua_pushboolean(L, if (ok) 1 else 0);
     return 1;
 }
 

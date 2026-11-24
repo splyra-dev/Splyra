@@ -837,10 +837,18 @@ fn l_patch_bytes(L: ?*lua.lua_State) callconv(.c) c_int {
     };
     var len: usize = 0;
     const ptr = lua.luaL_checklstring(L, 2, &len);
-    const p = memory.patch.MemoryPatch.createWithBytes(addr, ptr[0..len]) orelse {
+    const auto_apply = if (lua.lua_gettop(L) >= 3 and !lua.lua_isnil(L, 3))
+        lua.lua_toboolean(L, 3) != 0
+    else
+        true;
+    var p = memory.patch.MemoryPatch.createWithBytes(addr, ptr[0..len]) orelse {
         lua.lua_pushnil(L);
         return 1;
     };
+    if (auto_apply and !p.modify()) {
+        lua.lua_pushnil(L);
+        return 1;
+    }
     return pushPatchUserdata(L, p);
 }
 
@@ -851,10 +859,18 @@ fn l_patch_hex(L: ?*lua.lua_State) callconv(.c) c_int {
     };
     var len: usize = 0;
     const ptr = lua.luaL_checklstring(L, 2, &len);
-    const p = memory.patch.MemoryPatch.createWithHex(addr, ptr[0..len]) orelse {
+    const auto_apply = if (lua.lua_gettop(L) >= 3 and !lua.lua_isnil(L, 3))
+        lua.lua_toboolean(L, 3) != 0
+    else
+        true;
+    var p = memory.patch.MemoryPatch.createWithHex(addr, ptr[0..len]) orelse {
         lua.lua_pushnil(L);
         return 1;
     };
+    if (auto_apply and !p.modify()) {
+        lua.lua_pushnil(L);
+        return 1;
+    }
     return pushPatchUserdata(L, p);
 }
 

@@ -2,7 +2,7 @@ const std = @import("std");
 const lua = @import("../head/luajit.zig");
 const log = @import("../libs/log.zig");
 
-const TAG: [*:0]const u8 = "ZIG";
+const TAG: [*:0]const u8 = "Splyra";
 
 const OnLoadListener = struct {
     pattern: [128]u8 = undefined,

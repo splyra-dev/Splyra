@@ -28,7 +28,6 @@ class SplyraModule : XposedModule() {
 
     companion object {
         private const val TAG = "Splyra"
-        private const val TARGET_PACKAGE = "com.ad2001."
 
         private const val DEBUG_LUA_PATH = "/data/local/tmp/a.lua"
 
@@ -66,7 +65,7 @@ class SplyraModule : XposedModule() {
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         super.onModuleLoaded(param)
         Log.d(TAG, "onModuleLoaded ${param.processName}")
-        if (!param.processName.startsWith(TARGET_PACKAGE)) return
+
         try {
 
             System.loadLibrary("splyra")
@@ -81,7 +80,12 @@ class SplyraModule : XposedModule() {
             } catch (_: Exception) {
                 Log.d(TAG, "DEBUG MODE>>")
 
-                read(DEBUG_LUA_PATH)
+                val pkgDebugPath = "/data/local/tmp/splyra_$mainPkg.lua"
+                if (File(pkgDebugPath).exists()) {
+                    read(pkgDebugPath)
+                } else {
+                    read(DEBUG_LUA_PATH)
+                }
             }
 
             nativeStartEngine(scriptBytes, param.processName)

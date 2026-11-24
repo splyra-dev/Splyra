@@ -6,12 +6,14 @@ import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.Bundle
+import android.os.Process
 import android.util.Log
 import androidx.annotation.Keep
 import dalvik.system.DexClassLoader
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
+import java.io.File
 import java.lang.ref.WeakReference
 import java.lang.reflect.Array as JArray
 import java.lang.reflect.Constructor
@@ -20,6 +22,10 @@ import java.lang.reflect.Field
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -28,7 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 @Keep
 object JavaBridge {
-    private const val TAG = "SplyraJava"
+    private const val TAG = "Splyra"
 
     @Volatile
     private var appClassLoader: ClassLoader? = null
@@ -40,11 +46,16 @@ object JavaBridge {
     private var topActivityRef: WeakReference<Activity>? = null
 
     private val lifecycleHooked = AtomicBoolean(false)
+    private val logFileInitialized = AtomicBoolean(false)
+    private const val MAX_LOG_FILES = 30
 
     @Volatile
     private var packageReady = false
 
     // ==================== 供 Kotlin 回调进 Zig / Lua 的 JNI 原语 ====================
+    @JvmStatic
+    external fun nativeInitLogFile(path: String, tzOffsetSec: Int): Boolean
+
     @JvmStatic
     external fun nativeInvokeHook(hookId: Long, chain: ChainContext): Any?
 
@@ -176,6 +187,7 @@ object JavaBridge {
     }
 
     internal fun ensureActivityLifecycleTracker(app: Application) {
+        initSessionLogFileAsync(app)
         if (cachedApplication === app) return
         cachedApplication = app
         if (appClassLoader == null) {
@@ -215,6 +227,85 @@ object JavaBridge {
             })
         } catch (t: Throwable) {
             Log.w(TAG, "registerActivityLifecycleCallbacks failed: $t")
+        }
+    }
+
+    private fun resolveLogDir(app: Application): File? {
+        val candidates = ArrayList<File>(4)
+        try {
+            @Suppress("DEPRECATION")
+            app.externalMediaDirs?.forEach { base ->
+                if (base != null) candidates.add(File(base, "splyra_logs"))
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            app.getExternalFilesDir("splyra_logs")?.let { candidates.add(it) }
+        } catch (_: Throwable) {
+        }
+        try {
+            candidates.add(File(app.filesDir, "splyra_logs"))
+        } catch (_: Throwable) {
+        }
+
+        for (dir in candidates) {
+            try {
+                if (!dir.exists()) dir.mkdirs()
+                if (dir.isDirectory && dir.canWrite()) {
+                    try {
+                        val nomedia = File(dir, ".nomedia")
+                        if (!nomedia.exists()) nomedia.createNewFile()
+                    } catch (_: Throwable) {
+                    }
+                    return dir
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    private fun currentSubprocTag(): String {
+        val procName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Application.getProcessName()
+        } else {
+            ""
+        }
+        val idx = procName.indexOf(':')
+        if (idx < 0 || idx + 1 >= procName.length) return ""
+        val sanitized = procName.substring(idx + 1).replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return if (sanitized.isNotEmpty()) "_$sanitized" else ""
+    }
+
+    private fun initSessionLogFileAsync(app: Application) {
+        if (!logFileInitialized.compareAndSet(false, true)) return
+        if (app.packageName == "android") return
+
+        Thread({
+            try {
+                val dir = resolveLogDir(app) ?: return@Thread
+                val existing = dir.listFiles { f -> f.isFile && f.name.endsWith(".log") }
+                if (existing != null && existing.size >= MAX_LOG_FILES) {
+                    existing.sortBy { it.lastModified() }
+                    val removeCount = existing.size - (MAX_LOG_FILES - 1)
+                    for (i in 0 until removeCount) {
+                        try {
+                            existing[i].delete()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val subproc = currentSubprocTag()
+                val logFile = File(dir, "${stamp}${subproc}_pid${Process.myPid()}.log")
+                val tzOffsetSec = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000
+                nativeInitLogFile(logFile.absolutePath, tzOffsetSec)
+            } catch (_: Throwable) {
+            }
+        }, "splyra-log-init").apply {
+            isDaemon = true
+            start()
         }
     }
 

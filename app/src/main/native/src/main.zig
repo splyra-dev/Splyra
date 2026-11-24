@@ -17,7 +17,7 @@ const ui_lib = @import("lua_api/ui_lib.zig");
 const repl_server = @import("repl/server.zig");
 const memory = @import("memory/mod.zig");
 
-const TAG: [*:0]const u8 = "ZIG";
+const TAG: [*:0]const u8 = "Splyra";
 
 // ==================== 1. JNI 入口（SplyraModule） ====================
 export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeStartEngine(
@@ -32,7 +32,9 @@ export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeStartEngine(
     if (process_name != null) {
         if (env.*.*.GetStringUTFChars.?(env, process_name, null)) |c_proc| {
             defer env.*.*.ReleaseStringUTFChars.?(env, process_name, c_proc);
-            sys_lib.setProcessNameFallback(std.mem.span(@as([*:0]const u8, @ptrCast(c_proc))));
+            const proc_slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_proc)));
+            sys_lib.setProcessNameFallback(proc_slice);
+            repl_server.setProcessName(proc_slice);
         }
     }
 
@@ -60,6 +62,25 @@ export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeStartEngine(
 
     const bytes_ptr: [*]const u8 = @ptrCast(elems);
     lua_engine.runStartupScript(L, bytes_ptr[0..@intCast(len)]);
+}
+
+export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeInitLogFile(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    jpath: jni.jstring,
+    tz_offset_sec: jni.jint,
+) callconv(.c) jni.jboolean {
+    _ = cls;
+    if (jpath == null) return 0;
+    const c_path = env.*.*.GetStringUTFChars.?(env, jpath, null) orelse return 0;
+    defer env.*.*.ReleaseStringUTFChars.?(env, jpath, c_path);
+
+    const path_slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_path)));
+    if (log.initAutoFileSink(path_slice, @intCast(tz_offset_sec))) {
+        log.i(TAG, "Session log file: {s}", .{path_slice});
+        return 1;
+    }
+    return 0;
 }
 
 export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeInvokeMainCallback(

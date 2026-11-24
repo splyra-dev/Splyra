@@ -1,5 +1,6 @@
 // ==================== 动态链接 (libdl) ====================
 pub const RTLD_NOLOAD: c_int = 0x00004;
+pub const RTLD_LAZY: c_int = 0x00001;
 pub const RTLD_NOW: c_int = if (@sizeOf(usize) == 8) 0x00002 else 0x00000;
 pub const RTLD_DEFAULT: ?*anyopaque = if (@sizeOf(usize) == 8)
     null

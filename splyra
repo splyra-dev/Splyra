@@ -18,8 +18,12 @@ from collections import deque
 MODULE_PKG = "com.kulipai.splyra"
 RECEIVER = f"{MODULE_PKG}/.cli.CliReceiver"
 DEFAULT_REMOTE_LUA = "/data/local/tmp/a.lua"
-DEFAULT_LOG_TAGS = ["Splyra", "ZIG"]
+DEFAULT_LOG_TAGS = ["Splyra"]
 DEFAULT_REPL_PORT = 27042
+
+
+def default_remote_path(pkg=None):
+    return f"/data/local/tmp/splyra_{pkg}.lua" if pkg else DEFAULT_REMOTE_LUA
 
 
 class Color:
@@ -141,17 +145,25 @@ def _send_once(port, lua_code):
         return status, body.decode("utf-8", errors="replace")
 
 
-def send_lua_eval(port, lua_code):
-    """先尝试 localabstract:splyra_repl (免 INTERNET 权限)，不通时自动回退到 TCP 端口"""
+def discover_ipc_sockets():
+    out, _ = run_cmd("adb shell \"grep -o '@splyra_ipc_[^ ]*' /proc/net/unix 2>/dev/null | head -n 5\"")
+    if not out:
+        return []
+    return [line.strip().lstrip("@") for line in out.splitlines() if line.strip()]
+
+
+def send_lua_eval(port, lua_code, remote=None):
+    """通过 Unix 抽象域 Socket 发送 Lua 求值（不再使用 TCP 27042 以避开反 Frida 端口扫描）"""
     try:
         return _send_once(port, lua_code)
     except (ConnectionError, OSError):
-        if setup_adb_forward(port, f"tcp:{port}"):
-            try:
-                return _send_once(port, lua_code)
-            finally:
-                # 恢复默认 localabstract 映射，方便下次连接无网络权限进程
-                setup_adb_forward(port, "localabstract:splyra_repl")
+        candidates = [remote] if remote else [f"localabstract:{s}" for s in discover_ipc_sockets()]
+        for cand in candidates:
+            if cand and setup_adb_forward(port, cand):
+                try:
+                    return _send_once(port, lua_code)
+                except (ConnectionError, OSError):
+                    continue
         raise
 
 
@@ -203,7 +215,8 @@ def cmd_push(args):
     if not os.path.exists(src):
         log_error(f"本地脚本不存在: {src}")
         return False
-    dst = args.dest or DEFAULT_REMOTE_LUA
+    pkg = resolve_package(getattr(args, "package", None))
+    dst = getattr(args, "dest", None) or default_remote_path(pkg)
     log_info(f"推送脚本: {src} -> {dst}")
     run_cmd(f"adb push {src} {dst}")
     run_cmd(f"adb shell chmod 777 {dst}")
@@ -302,7 +315,9 @@ def cmd_run(args):
 def cmd_eval(args):
     """单次向目标进程发送一段 Lua 代码或本地文件立即执行"""
     port = args.port
-    if not setup_adb_forward(port):
+    pkg = resolve_package(getattr(args, "package", None))
+    remote = f"localabstract:splyra_ipc_{pkg}" if pkg else "localabstract:splyra_repl"
+    if not setup_adb_forward(port, remote):
         return
 
     if args.file:
@@ -319,7 +334,7 @@ def cmd_eval(args):
         return
 
     try:
-        status, output = send_lua_eval(port, code)
+        status, output = send_lua_eval(port, code, remote=remote if pkg else None)
         if status == 0:
             if output:
                 print(output)
@@ -328,16 +343,16 @@ def cmd_eval(args):
         else:
             log_error(f"Lua 执行出错:\n{output}")
     except ConnectionRefusedError:
-        log_error(f"连接 127.0.0.1:{port} 被拒绝！请确认目标进程已启动，且 Zig REPL 服务已开启。")
+        log_error(f"连接 127.0.0.1:{port} ({remote}) 被拒绝！请确认目标进程已启动，且 Zig REPL 服务已开启。")
     except Exception as e:
         log_error(f"通信失败: {e}")
 
 
-def wait_for_repl(port, timeout_sec=5.0):
+def wait_for_repl(port, timeout_sec=5.0, remote=None):
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         try:
-            status, _ = send_lua_eval(port, "return true")
+            status, _ = send_lua_eval(port, "return true", remote=remote)
             if status == 0:
                 return True
         except Exception:
@@ -349,22 +364,23 @@ def wait_for_repl(port, timeout_sec=5.0):
 def cmd_repl(args):
     """类似 Frida CLI 的交互式 Lua 终端（支持同时 -p 启动目标、-s/-l 推脚本，并实时输出后台日志）"""
     port = args.port
-    if not setup_adb_forward(port):
-        return
-
     script = getattr(args, "script", None)
     package = getattr(args, "package", None)
+    pkg = resolve_package(package) if package else None
+    remote = f"localabstract:splyra_ipc_{pkg}" if pkg else "localabstract:splyra_repl"
+    if not setup_adb_forward(port, remote):
+        return
+
     cleared_during_launch = False
     if script:
         if not cmd_push(args):
             return
-    elif package and not getattr(args, "reload", False):
-        # 未传 -l/-s 脚本时清理上次遗留的全局调试脚本，避免在新目标 App 里误执行旧脚本
-        dst = getattr(args, "dest", None) or DEFAULT_REMOTE_LUA
-        run_cmd(f"adb shell rm -f {dst}", capture=True)
+    elif pkg and not getattr(args, "reload", False):
+        # 未传 -l/-s 脚本时写入空脚本占位，避免误执行全局 /data/local/tmp/a.lua 且不覆盖其他包脚本
+        dst = getattr(args, "dest", None) or default_remote_path(pkg)
+        run_cmd(f'adb shell ": > {dst} && chmod 777 {dst}"', capture=True)
 
-    if package:
-        pkg = resolve_package(package)
+    if pkg:
         if getattr(args, "reload", False):
             cmd_reload(args)
         else:
@@ -376,10 +392,10 @@ def cmd_repl(args):
             log_info(f"正在拉起目标应用: {pkg}")
             run_cmd(f"adb shell monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
             log_info("等待目标进程 REPL 监听就绪...")
-            if wait_for_repl(port, timeout_sec=5.0):
+            if wait_for_repl(port, timeout_sec=5.0, remote=remote):
                 log_success(f"{pkg} REPL 已连接就绪！")
                 try:
-                    err_status, err_msg = send_lua_eval(port, "return require('Sys').lastError()")
+                    err_status, err_msg = send_lua_eval(port, "return require('Sys').lastError()", remote=remote)
                     if err_status == 0 and err_msg and err_msg.strip() != "nil":
                         log_warn(f"启动脚本报错: {err_msg}")
                 except Exception:
@@ -465,7 +481,7 @@ def cmd_repl(args):
                 with io_lock:
                     print(
                         "  .file <path>   读取本地 .lua 文件并在目标进程立刻执行\n"
-                        "  .log [n]       显示最近 n 条 ZIG/Splyra 日志（默认 30 条）\n"
+                        "  .log [n]       显示最近 n 条 Splyra 日志（默认 30 条）\n"
                         "  .reload [pkg]  触发 API 102 热重载\n"
                         "  .exit          退出交互终端\n"
                         "  其它任何输入    直接发送给目标进程 LuaJIT 执行 (如: Native.VERSION)"
@@ -505,7 +521,7 @@ def cmd_repl(args):
                 continue
 
             try:
-                status, output = send_lua_eval(port, cmd)
+                status, output = send_lua_eval(port, cmd, remote=remote if pkg else None)
                 with io_lock:
                     if status == 0:
                         if output:
@@ -515,9 +531,9 @@ def cmd_repl(args):
             except (ConnectionRefusedError, ConnectionResetError):
                 with io_lock:
                     log_error(
-                        f"无法连接目标 REPL 服务 (127.0.0.1:{port} -> @splyra_repl)。\n"
+                        f"无法连接目标 REPL 服务 (127.0.0.1:{port} -> {remote})。\n"
                         "    可能原因：1) 目标 App 尚未打开或不在 LSPosed 作用域内；"
-                        "2) Zig REPL 服务未启动（请用 `splyra log` 查看 ZIG 日志）。"
+                        "2) native REPL 服务未启动（请用 `splyra log` 查看 Splyra 日志）。"
                     )
             except Exception as e:
                 with io_lock:
@@ -541,13 +557,13 @@ def main():
         description=f"{Color.BOLD}Splyra CLI{Color.RESET} - Android Native + LuaJIT 动态 Hook & 交互式调试工具",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""常用示例:
-  splyra -p 0x9 -s a.lua        推送 a.lua，重启 0x9 并监听 Splyra/ZIG 日志
-  splyra -p 0x9 -s a.lua -r     推送 a.lua，使用 API 102 热重载 (不杀 App)
-  splyra -e "return 1 + 1"      向运行中的目标进程直接发送一行 Lua 代码执行
-  splyra repl                   进入类似 Frida 的交互式 Lua 终端
+  splyra -p 0x9 -s a.lua        推送到 splyra_<pkg>.lua，重启 0x9 并监听 Splyra 日志
+  splyra -p 0x9 -s a.lua -r     推送脚本并使用 API 102 热重载 (不杀 App)
+  splyra eval -p 0x9 "return 1 + 1"  按进程 IPC 套接字向目标发送一行 Lua 代码执行
+  splyra repl -p 0x9            进入按包隔离的交互式 Lua 终端 (@splyra_ipc_<pkg>)
   splyra info                   查看框架信息、API 版本、作用域与运行中进程
   splyra scope add com.xxx.app  申请添加目标包到作用域
-  splyra log                    实时监听 Splyra 与 ZIG 日志
+  splyra log                    实时监听 Splyra 日志
 """,
     )
 
@@ -555,12 +571,12 @@ def main():
     parser.add_argument("-s", "-l", "--script", "--lua", help="本地 Lua 脚本路径")
     parser.add_argument("-r", "--reload", action="store_true", help="使用 API 102 热重载模式")
     parser.add_argument("-e", "--eval", dest="top_eval", help="直接发送一段 Lua 代码在目标进程运行")
-    parser.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help=f"REPL Socket 端口 (默认: {DEFAULT_REPL_PORT})")
-    parser.add_argument("--dest", help=f"推送路径 (默认: {DEFAULT_REMOTE_LUA})")
+    parser.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help=f"REPL 本地转发端口 (默认: {DEFAULT_REPL_PORT})")
+    parser.add_argument("--dest", help=f"推送路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua，无包名时为 {DEFAULT_REMOTE_LUA})")
     parser.add_argument("--no-log", action="store_true", help="启动后不自动追踪日志")
     parser.add_argument("--no-clear", action="store_true", help="启动时不清空旧 logcat")
     parser.add_argument("-c", "--clear", action="store_true", help="清空 logcat")
-    parser.add_argument("-t", "--tag", help="自定义日志过滤 Tag (逗号分隔，默认: Splyra,ZIG)")
+    parser.add_argument("-t", "--tag", help="自定义日志过滤 Tag (逗号分隔，默认: Splyra)")
 
     subparsers = parser.add_subparsers(dest="subcommand", help="子命令")
 
@@ -584,7 +600,8 @@ def main():
 
     p_push = subparsers.add_parser("push", help="仅推送本地脚本到手机端")
     p_push.add_argument("script", help="本地 Lua 脚本路径")
-    p_push.add_argument("--dest", help=f"手机端目标路径 (默认: {DEFAULT_REMOTE_LUA})")
+    p_push.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名（用于默认路径 /data/local/tmp/splyra_<pkg>.lua）")
+    p_push.add_argument("--dest", help=f"手机端目标路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua，无包名时为 {DEFAULT_REMOTE_LUA})")
 
     p_log = subparsers.add_parser("log", help="监听日志输出")
     p_log.add_argument("-c", "--clear", action="store_true", help="清空历史日志")
@@ -592,14 +609,15 @@ def main():
 
     p_eval = subparsers.add_parser("eval", help="单次执行 Lua 代码或文件")
     p_eval.add_argument("code", nargs="?", help="Lua 代码字符串")
+    p_eval.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名")
     p_eval.add_argument("-f", "--file", help="本地 Lua 文件路径")
-    p_eval.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help="REPL 端口")
+    p_eval.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help="REPL 本地转发端口")
 
     p_repl = subparsers.add_parser("repl", help="进入类似 Frida 的交互式 Lua 终端")
     p_repl.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名 (支持别名，自动拉起)")
     p_repl.add_argument("-s", "-l", "--script", "--lua", default=argparse.SUPPRESS, help="进入 REPL 前先推送 Lua 脚本")
     p_repl.add_argument("-r", "--reload", action="store_true", default=argparse.SUPPRESS, help="使用 API 102 热重载模式")
-    p_repl.add_argument("--dest", default=argparse.SUPPRESS, help=f"脚本推送路径 (默认: {DEFAULT_REMOTE_LUA})")
+    p_repl.add_argument("--dest", default=argparse.SUPPRESS, help=f"脚本推送路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua，无包名时为 {DEFAULT_REMOTE_LUA})")
     p_repl.add_argument("--no-log", action="store_true", default=argparse.SUPPRESS, help="关闭 REPL 实时后台日志输出")
     p_repl.add_argument("--no-clear", action="store_true", default=argparse.SUPPRESS, help="启动时不清空旧 logcat")
     p_repl.add_argument("-t", "--tag", default=argparse.SUPPRESS, help="日志 Tag (逗号分隔)")

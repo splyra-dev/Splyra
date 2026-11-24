@@ -289,18 +289,31 @@ pub fn init(lib_name_opt: ?[]const u8) bool {
     if (is_self) {
         dl_handle = bionic.dlopen(null, bionic.RTLD_NOW);
     } else {
-        if (memory.elf.findModule(lib_name)) |m| {
-            state.mod_base = m.load_bias;
-            state.mod_end = m.end;
-        }
-        const c_lib: [*:0]const u8 = @ptrCast(state.lib_name_buf[0..copy_len :0]);
-        dl_handle = bionic.dlopen(c_lib, bionic.RTLD_NOLOAD | bionic.RTLD_NOW);
+        // 先检查 /proc/self/maps：目标 .so 尚未加载时直接返回 false，绝不无谓调用 dlopen 抢 linker 锁
+        const mod_info = memory.elf.findModule(lib_name) orelse {
+            state.reset();
+            return false;
+        };
+        state.mod_base = mod_info.load_bias;
+        state.mod_end = mod_info.end;
     }
 
     state.domain_get = assignFn(*const fn () callconv(.c) ?*anyopaque, lib_name, dl_handle, "il2cpp_domain_get");
     state.domain_get_assemblies = assignFn(*const fn (*anyopaque, *usize) callconv(.c) ?[*]?*anyopaque, lib_name, dl_handle, "il2cpp_domain_get_assemblies");
     state.assembly_get_image = assignFn(*const fn (*anyopaque) callconv(.c) ?*anyopaque, lib_name, dl_handle, "il2cpp_assembly_get_image");
     state.image_get_name = assignFn(*const fn (*anyopaque) callconv(.c) ?[*:0]const u8, lib_name, dl_handle, "il2cpp_image_get_name");
+
+    // 若内存 ELF 解析缺失核心符号，再使用 RTLD_NOLOAD | RTLD_LAZY 兜底
+    if (!is_self and (state.domain_get == null or state.domain_get_assemblies == null or state.assembly_get_image == null or state.image_get_name == null)) {
+        const c_lib: [*:0]const u8 = @ptrCast(state.lib_name_buf[0..copy_len :0]);
+        dl_handle = bionic.dlopen(c_lib, bionic.RTLD_NOLOAD | bionic.RTLD_LAZY);
+        if (dl_handle != null) {
+            if (state.domain_get == null) state.domain_get = assignFn(*const fn () callconv(.c) ?*anyopaque, lib_name, dl_handle, "il2cpp_domain_get");
+            if (state.domain_get_assemblies == null) state.domain_get_assemblies = assignFn(*const fn (*anyopaque, *usize) callconv(.c) ?[*]?*anyopaque, lib_name, dl_handle, "il2cpp_domain_get_assemblies");
+            if (state.assembly_get_image == null) state.assembly_get_image = assignFn(*const fn (*anyopaque) callconv(.c) ?*anyopaque, lib_name, dl_handle, "il2cpp_assembly_get_image");
+            if (state.image_get_name == null) state.image_get_name = assignFn(*const fn (*anyopaque) callconv(.c) ?[*:0]const u8, lib_name, dl_handle, "il2cpp_image_get_name");
+        }
+    }
 
     // 核心最小集合校验
     if (state.domain_get == null or state.domain_get_assemblies == null or state.assembly_get_image == null or state.image_get_name == null) {
@@ -371,10 +384,16 @@ pub fn init(lib_name_opt: ?[]const u8) bool {
     state.gc_collect = assignFn(*const fn (c_int) callconv(.c) void, lib_name, dl_handle, "il2cpp_gc_collect");
     state.array_length = assignFn(*const fn (*anyopaque) callconv(.c) u32, lib_name, dl_handle, "il2cpp_array_length");
 
-    // 确认 Domain 真正已初始化（Unity 初始化早期可能尚未创建 RootDomain）
-    const dom = state.domain_get.?();
-    if (dom == null) {
+    // 确认 Domain 与程序集已真正初始化（Unity 初始化早期可能尚未创建 RootDomain 或尚未挂载程序集）
+    const dom = state.domain_get.?() orelse {
         log.d(TAG, "il2cpp_domain_get() returned null (runtime not ready yet)", .{});
+        state.reset();
+        return false;
+    };
+    var asm_count: usize = 0;
+    const asms = state.domain_get_assemblies.?(dom, &asm_count);
+    if (asms == null or asm_count == 0) {
+        log.d(TAG, "il2cpp_domain_get_assemblies() not populated yet", .{});
         state.reset();
         return false;
     }

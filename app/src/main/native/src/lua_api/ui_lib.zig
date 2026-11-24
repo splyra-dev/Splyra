@@ -5,7 +5,7 @@ const log = @import("../libs/log.zig");
 const repl_eval = @import("../repl/eval.zig");
 const helpers = @import("helpers.zig");
 
-const TAG: [*:0]const u8 = "ZIG";
+const TAG: [*:0]const u8 = "Splyra";
 
 /// 注册 require("Ui") 模块
 pub fn register(L: ?*lua.lua_State) void {
@@ -512,7 +512,8 @@ const LUA_UI_SCRIPT =
     \\function Ui.Switch(title, stateOrBool, onChange)
     \\    local bridge = getBridge()
     \\    local st = isState(stateOrBool) and stateOrBool or nil
-    \\    local initVal = st and (not not st:get()) or (not not stateOrBool)
+    \\    local initVal
+    \\    if st then initVal = not not st:get() else initVal = not not stateOrBool end
     \\    local v
     \\    local cb = function(checked)
     \\        if st then st:set(not not checked) end
@@ -608,7 +609,17 @@ const LUA_UI_SCRIPT =
     \\-- ==================== 逆向专用高阶组件 ====================
     \\
     \\function Ui.HookSwitch(title, target, persistKey)
-    \\    local st = Ui.state(false, persistKey)
+    \\    local initialOn = false
+    \\    if type(target) == "table" or type(target) == "userdata" then
+    \\        if type(target.isEnabled) == "function" then
+    \\            local ok, res = pcall(function() return target:isEnabled() end)
+    \\            if ok then initialOn = not not res end
+    \\        elseif type(target.isApplied) == "function" then
+    \\            local ok, res = pcall(function() return target:isApplied() end)
+    \\            if ok then initialOn = not not res end
+    \\        end
+    \\    end
+    \\    local st = Ui.state(initialOn, persistKey)
     \\    local function applyTarget(enabled)
     \\        if target == nil then return end
     \\        local ok, err = pcall(function()
@@ -618,7 +629,7 @@ const LUA_UI_SCRIPT =
     \\                if target.modify and target.restore then
     \\                    if enabled then target:modify() else target:restore() end
     \\                elseif target.enable and type(target.enable) == "function" and target.disable == nil then
-    \\                    -- Java HookHandle: enable(bool)
+    \\                    -- 统一 HookHandle (Native / Java / Il2Cpp): enable(bool)
     \\                    target:enable(enabled)
     \\                elseif target.enable and target.disable then
     \\                    if enabled then target.enable() else target.disable() end
@@ -631,8 +642,8 @@ const LUA_UI_SCRIPT =
     \\            Log.e("[Ui.HookSwitch]", tostring(title), "failed:", tostring(err))
     \\        end
     \\    end
-    \\    if st:get() then
-    \\        applyTarget(true)
+    \\    if st:get() ~= initialOn then
+    \\        applyTarget(st:get())
     \\    end
     \\    local w = Ui.Switch(title, st, function(checked)
     \\        applyTarget(checked)
@@ -968,12 +979,24 @@ const LUA_UI_SCRIPT =
     \\function OverlayMT:resizable(b) self._opts.resizable = not not b; return self end
     \\function OverlayMT:expanded(b) self._opts.expanded = (b == nil) and true or not not b; return self end
     \\OverlayMT.startExpanded = OverlayMT.expanded
+    \\function OverlayMT:mountMode(modeStr) self._opts.mountMode = tostring(modeStr or "decor"); return self end
     \\
     \\function OverlayMT:_mountNow()
     \\    if self._closed then return false end
     \\    local okBridge, bridge = pcall(getBridge)
     \\    if not okBridge or not bridge then
     \\        Log.e("[Ui.Overlay] UiBridge unavailable:", tostring(bridge))
+    \\        return false
+    \\    end
+    \\
+    \\    if not Ui._bridgeOverride and bridge.hasTopActivity and not bridge.hasTopActivity() then
+    \\        if not self._waitingActivity then
+    \\            self._waitingActivity = true
+    \\            bridge.whenActivityReady(function()
+    \\                self._waitingActivity = false
+    \\                self:_mountNow()
+    \\            end)
+    \\        end
     \\        return false
     \\    end
     \\
@@ -995,16 +1018,20 @@ const LUA_UI_SCRIPT =
     \\            o.autoDimAlpha,
     \\            o.autoDimDelay,
     \\            o.resizable,
-    \\            o.expanded
+    \\            o.expanded,
+    \\            o.mountMode
     \\        )
     \\    end)
     \\    if not okCreate then
     \\        local msg = tostring(ovOrErr)
-    \\        if msg:find("No Android Context", 1, true) and self._retries < 40 then
-    \\            self._retries = self._retries + 1
-    \\            Sys.setTimeout(150, function()
-    \\                Sys.onMain(function() self:_mountNow() end)
-    \\            end)
+    \\        if msg:find("No Activity", 1, true) and bridge.whenActivityReady then
+    \\            if not self._waitingActivity then
+    \\                self._waitingActivity = true
+    \\                bridge.whenActivityReady(function()
+    \\                    self._waitingActivity = false
+    \\                    self:_mountNow()
+    \\                end)
+    \\            end
     \\            return false
     \\        end
     \\        Log.e("[Ui.Overlay] createOverlay failed:", msg)
@@ -1105,6 +1132,7 @@ const LUA_UI_SCRIPT =
     \\            autoDimDelay = 3000,
     \\            resizable = true,
     \\            expanded = false,
+    \\            mountMode = "decor",
     \\        },
     \\    }, OverlayMT)
     \\
@@ -1145,6 +1173,10 @@ const LUA_UI_SCRIPT =
     \\
     \\function Ui.setVolumeRescue(enabled)
     \\    pcall(function() getBridge().setVolumeRescue(not not enabled) end)
+    \\end
+    \\
+    \\function Ui.setAntiFocus(enabled)
+    \\    pcall(function() getBridge().setAntiFocus(not not enabled) end)
     \\end
     \\
     \\function Ui.close(id)

@@ -13,7 +13,7 @@ const helpers = @import("helpers.zig");
 const memory_lib = @import("memory_lib.zig");
 const log_lib = @import("log_lib.zig");
 
-const TAG: [*:0]const u8 = "ZIG";
+const TAG: [*:0]const u8 = "Splyra";
 const HOOK_MT_NAME: [*:0]const u8 = "Splyra.NativeHook";
 const ATTACH_ARGS_MT_NAME: [*:0]const u8 = "Splyra.AttachArgs";
 const ATTACH_RETVAL_MT_NAME: [*:0]const u8 = "Splyra.AttachRetval";

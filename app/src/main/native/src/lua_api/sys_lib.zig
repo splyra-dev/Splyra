@@ -9,7 +9,7 @@ const lua_engine = @import("../runtime/lua_engine.zig");
 const memory = @import("../memory/mod.zig");
 const helpers = @import("helpers.zig");
 
-const TAG: [*:0]const u8 = "ZIG";
+const TAG: [*:0]const u8 = "Splyra";
 const is_android = builtin.abi == .android or builtin.abi == .androideabi;
 
 var g_jvm: [*c]jni.JavaVM = null;

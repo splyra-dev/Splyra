@@ -1,6 +1,7 @@
 package com.kulipai.splyra.bridge.ui
 
 import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -9,10 +10,11 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -21,18 +23,33 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import com.kulipai.splyra.bridge.LuaFunctionRef
+import java.util.Collections
 import java.util.Locale
+import java.util.WeakHashMap
 import kotlin.math.roundToInt
 
 /**
  * 纯原生 Android View 手绘现代暗夜/毛玻璃风基础控件工厂与链式属性修改器。
- * 不依赖任何 AppCompat / Material 主题属性，可在任意游戏/原生 App 进程内稳定渲染。
+ * 不依赖任何 AppCompat / Material 主题属性，且全部控件均使用 BootClassLoader
+ * 原生 android.widget.* 类（无自定义 View 子类），可在任意游戏/原生 App 进程内稳定渲染。
  */
 internal object OverlayWidgets {
+
+    private val switchControllers = Collections.synchronizedMap(WeakHashMap<View, SwitchRowController>())
+    private val sliderControllers = Collections.synchronizedMap(WeakHashMap<View, SliderRowController>())
+
+    fun makeNonFocusable(v: View) {
+        v.isFocusable = false
+        v.isFocusableInTouchMode = false
+        if (v is ViewGroup) {
+            v.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        }
+    }
 
     fun createColumn(ctx: Context): LinearLayout {
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
+            makeNonFocusable(this)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -44,6 +61,7 @@ internal object OverlayWidgets {
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            makeNonFocusable(this)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -55,6 +73,7 @@ internal object OverlayWidgets {
         return ScrollView(ctx).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = true
+            makeNonFocusable(this)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -65,6 +84,7 @@ internal object OverlayWidgets {
     fun createCard(ctx: Context, theme: UiTheme): LinearLayout {
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
+            makeNonFocusable(this)
             background = roundedDrawable(ctx, theme.cardBg, 12f, 1f, theme.border)
             val p = dp(ctx, 10f)
             setPadding(p, p, p, p)
@@ -77,6 +97,7 @@ internal object OverlayWidgets {
 
     fun createSlot(ctx: Context): FrameLayout {
         return FrameLayout(ctx).apply {
+            makeNonFocusable(this)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -89,6 +110,8 @@ internal object OverlayWidgets {
             this.text = text
             setTextColor(theme.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            isFocusable = false
+            isFocusableInTouchMode = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -112,12 +135,14 @@ internal object OverlayWidgets {
             setPadding(dp(ctx, 14f), dp(ctx, 9f), dp(ctx, 14f), dp(ctx, 9f))
             isClickable = true
             isFocusable = false
+            isFocusableInTouchMode = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
         btn.setOnTouchListener { v, event ->
+            UiBridge.markFocusShield(1200L)
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> v.alpha = 0.72f
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.alpha = 1f
@@ -126,6 +151,7 @@ internal object OverlayWidgets {
         }
         if (onClick != null) {
             btn.setOnClickListener {
+                UiBridge.clearSafeInputFocus(it)
                 UiBridge.invokeLuaSafe(onClick, "onClick", emptyArray())
             }
         }
@@ -138,8 +164,10 @@ internal object OverlayWidgets {
         initialChecked: Boolean,
         theme: UiTheme,
         onChange: LuaFunctionRef?,
-    ): SwitchRowView {
-        return SwitchRowView(ctx, title, initialChecked, theme, onChange)
+    ): LinearLayout {
+        val ctrl = SwitchRowController(ctx, title, initialChecked, theme, onChange)
+        switchControllers[ctrl.root] = ctrl
+        return ctrl.root
     }
 
     fun createSliderRow(
@@ -151,10 +179,13 @@ internal object OverlayWidgets {
         stepVal: Float,
         theme: UiTheme,
         onChange: LuaFunctionRef?,
-    ): SliderRowView {
-        return SliderRowView(ctx, title, initialValue, minVal, maxVal, stepVal, theme, onChange)
+    ): LinearLayout {
+        val ctrl = SliderRowController(ctx, title, initialValue, minVal, maxVal, stepVal, theme, onChange)
+        sliderControllers[ctrl.root] = ctrl
+        return ctrl.root
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     fun createInput(
         ctx: Context,
         hint: String,
@@ -171,16 +202,34 @@ internal object OverlayWidgets {
             background = roundedDrawable(ctx, theme.inputBg, 8f, 1f, theme.border)
             setPadding(dp(ctx, 10f), dp(ctx, 8f), dp(ctx, 10f), dp(ctx, 8f))
             isSingleLine = true
-            isFocusable = true
-            isFocusableInTouchMode = true
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            // 默认绝不抢占焦点，仅当用户触摸/点击输入框时解锁祖先链路并请求输入焦点与软键盘
+            isFocusable = false
+            isFocusableInTouchMode = false
+            isClickable = true
+            isLongClickable = true
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
+            setOnTouchListener { _, ev ->
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                    UiBridge.requestSafeInputFocus(this)
+                }
+                false
+            }
             setOnClickListener {
-                requestFocus()
-                val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+                UiBridge.requestSafeInputFocus(this)
+            }
+            setOnEditorActionListener { _, actionId, event ->
+                if (actionId == EditorInfo.IME_ACTION_DONE ||
+                    (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+                ) {
+                    UiBridge.clearSafeInputFocus(this)
+                    true
+                } else {
+                    false
+                }
             }
             if (onChange != null) {
                 addTextChangedListener(object : TextWatcher {
@@ -197,6 +246,8 @@ internal object OverlayWidgets {
     fun createDivider(ctx: Context, theme: UiTheme): View {
         return View(ctx).apply {
             setBackgroundColor(theme.divider)
+            isFocusable = false
+            isFocusableInTouchMode = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(ctx, 1f).coerceAtLeast(1),
@@ -210,6 +261,8 @@ internal object OverlayWidgets {
     fun createSpacer(ctx: Context, sizeDp: Float): View {
         val px = dp(ctx, sizeDp)
         return View(ctx).apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
             layoutParams = LinearLayout.LayoutParams(px, px)
         }
     }
@@ -219,8 +272,28 @@ internal object OverlayWidgets {
         titles: List<String>,
         theme: UiTheme,
         onSelect: (Int) -> Unit,
-    ): TabBarView {
-        return TabBarView(ctx, titles, theme, onSelect)
+    ): HorizontalScrollView {
+        return TabBarController(ctx, titles, theme, onSelect).root
+    }
+
+    fun updateTitleText(v: View, text: String): Boolean {
+        switchControllers[v]?.let {
+            it.titleView.text = text
+            return true
+        }
+        sliderControllers[v]?.let {
+            it.titleView.text = text
+            return true
+        }
+        return false
+    }
+
+    fun updateSwitch(v: View, checked: Boolean) {
+        switchControllers[v]?.setCheckedFromState(checked)
+    }
+
+    fun updateSlider(v: View, value: Float) {
+        sliderControllers[v]?.setValueFromState(value)
     }
 
     // ==================== 通用链式修饰符 ====================
@@ -289,21 +362,29 @@ internal object OverlayWidgets {
 
     fun applyTextColor(v: View, colorHex: String) {
         val color = parseColorOrNull(colorHex) ?: return
-        if (v is TextView) v.setTextColor(color)
-        else if (v is SwitchRowView) v.titleView.setTextColor(color)
-        else if (v is SliderRowView) v.titleView.setTextColor(color)
+        when {
+            v is TextView -> v.setTextColor(color)
+            else -> {
+                switchControllers[v]?.titleView?.setTextColor(color)
+                sliderControllers[v]?.titleView?.setTextColor(color)
+            }
+        }
     }
 
     fun applyTextSize(v: View, sp: Float) {
-        if (v is TextView) v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
-        else if (v is SwitchRowView) v.titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+        when {
+            v is TextView -> v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+            else -> {
+                switchControllers[v]?.titleView?.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+                sliderControllers[v]?.titleView?.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+            }
+        }
     }
 
     fun applyBold(v: View, bold: Boolean) {
-        val tv = when (v) {
-            is TextView -> v
-            is SwitchRowView -> v.titleView
-            else -> null
+        val tv = when {
+            v is TextView -> v
+            else -> switchControllers[v]?.titleView ?: sliderControllers[v]?.titleView
         } ?: return
         tv.setTypeface(null, if (bold) Typeface.BOLD else Typeface.NORMAL)
     }
@@ -327,15 +408,15 @@ internal object OverlayWidgets {
 }
 
 /**
- * 自绘现代圆角胶囊开关行（标题 + 平滑动画 Toggle），完全脱离宿主主题影响
+ * 自绘现代圆角胶囊开关行控制器（包装标准 LinearLayout，不向宿主控件树暴露自定义 View 子类）
  */
-internal class SwitchRowView(
+internal class SwitchRowController(
     ctx: Context,
     title: String,
     initialChecked: Boolean,
     private val theme: UiTheme,
     private val onChange: LuaFunctionRef?,
-) : LinearLayout(ctx) {
+) {
 
     val titleView: TextView
     private val track: FrameLayout
@@ -348,25 +429,33 @@ internal class SwitchRowView(
     private val thumbSize = dp(ctx, 18f)
     private val thumbPad = dp(ctx, 3f)
 
-    init {
-        orientation = HORIZONTAL
+    val root: LinearLayout = LinearLayout(ctx).apply {
+        orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
+        OverlayWidgets.makeNonFocusable(this)
         val pv = dp(ctx, 6f)
         setPadding(dp(ctx, 2f), pv, dp(ctx, 2f), pv)
-        layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
 
+    init {
         titleView = TextView(ctx).apply {
             text = title
             setTextColor(theme.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            isFocusable = false
+            isFocusableInTouchMode = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        addView(titleView)
+        root.addView(titleView)
 
         track = FrameLayout(ctx).apply {
-            layoutParams = LayoutParams(trackW, trackH)
+            OverlayWidgets.makeNonFocusable(this)
+            layoutParams = LinearLayout.LayoutParams(trackW, trackH)
         }
         thumb = View(ctx).apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
             background = roundedDrawable(ctx, Color.WHITE, 99f)
             layoutParams = FrameLayout.LayoutParams(thumbSize, thumbSize).apply {
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
@@ -374,12 +463,14 @@ internal class SwitchRowView(
             }
         }
         track.addView(thumb)
-        addView(track)
+        root.addView(track)
 
         updateVisual(animate = false)
 
-        isClickable = true
-        setOnClickListener {
+        root.isClickable = true
+        root.setOnClickListener {
+            UiBridge.markFocusShield(1200L)
+            UiBridge.clearSafeInputFocus(it)
             setChecked(!checked, notify = true, animate = true)
         }
     }
@@ -404,7 +495,7 @@ internal class SwitchRowView(
 
     private fun updateVisual(animate: Boolean) {
         val trackColor = if (checked) theme.accent else theme.switchOffTrack
-        track.background = roundedDrawable(context, trackColor, 99f)
+        track.background = roundedDrawable(root.context, trackColor, 99f)
         val targetX = if (checked) (trackW - thumbSize - thumbPad * 2).toFloat() else 0f
         if (animate) {
             ValueAnimator.ofFloat(thumb.translationX, targetX).apply {
@@ -419,9 +510,9 @@ internal class SwitchRowView(
 }
 
 /**
- * 滑块数值行（标题 + 实时数值读数 + 步进映射 SeekBar）
+ * 滑块数值行控制器（包装标准 LinearLayout + 原生 SeekBar）
  */
-internal class SliderRowView(
+internal class SliderRowController(
     ctx: Context,
     title: String,
     initialValue: Float,
@@ -430,7 +521,7 @@ internal class SliderRowView(
     private val stepVal: Float,
     theme: UiTheme,
     private val onChange: LuaFunctionRef?,
-) : LinearLayout(ctx) {
+) {
 
     val titleView: TextView
     private val valueView: TextView
@@ -438,11 +529,14 @@ internal class SliderRowView(
     private val totalSteps: Int
     private var suppressCallback = false
 
-    init {
-        orientation = VERTICAL
+    val root: LinearLayout = LinearLayout(ctx).apply {
+        orientation = LinearLayout.VERTICAL
+        OverlayWidgets.makeNonFocusable(this)
         setPadding(dp(ctx, 2f), dp(ctx, 4f), dp(ctx, 2f), dp(ctx, 4f))
-        layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
 
+    init {
         val range = (maxVal - minVal).coerceAtLeast(0.0001f)
         totalSteps = if (stepVal > 0f) {
             (range / stepVal).roundToInt().coerceIn(1, 10000)
@@ -451,32 +545,39 @@ internal class SliderRowView(
         }
 
         val topRow = LinearLayout(ctx).apply {
-            orientation = HORIZONTAL
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            OverlayWidgets.makeNonFocusable(this)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         titleView = TextView(ctx).apply {
             text = title
             setTextColor(theme.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            isFocusable = false
+            isFocusableInTouchMode = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         valueView = TextView(ctx).apply {
             setTextColor(theme.accent)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(typeface, Typeface.BOLD)
+            isFocusable = false
+            isFocusableInTouchMode = false
         }
         topRow.addView(titleView)
         topRow.addView(valueView)
-        addView(topRow)
+        root.addView(topRow)
 
         seekBar = SeekBar(ctx).apply {
             max = totalSteps
-            layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(ctx, 2f)
             }
         }
-        addView(seekBar)
+        root.addView(seekBar)
 
         setValueFromState(initialValue)
 
@@ -531,26 +632,31 @@ internal class SliderRowView(
 }
 
 /**
- * 水平可滚动现代胶囊分页栏
+ * 水平可滚动现代胶囊分页栏控制器（包装标准 HorizontalScrollView）
  */
-internal class TabBarView(
+internal class TabBarController(
     ctx: Context,
     titles: List<String>,
     private val theme: UiTheme,
     private val onSelect: (Int) -> Unit,
-) : HorizontalScrollView(ctx) {
+) {
 
     private val buttons = ArrayList<TextView>()
     private var selectedIndex = 0
 
-    init {
+    val root: HorizontalScrollView = HorizontalScrollView(ctx).apply {
         isHorizontalScrollBarEnabled = false
+        OverlayWidgets.makeNonFocusable(this)
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
         )
+    }
+
+    init {
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
+            OverlayWidgets.makeNonFocusable(this)
             setPadding(dp(ctx, 10f), dp(ctx, 6f), dp(ctx, 10f), dp(ctx, 6f))
         }
         titles.forEachIndexed { idx, label ->
@@ -560,18 +666,24 @@ internal class TabBarView(
                 setTypeface(typeface, Typeface.BOLD)
                 setPadding(dp(ctx, 12f), dp(ctx, 6f), dp(ctx, 12f), dp(ctx, 6f))
                 isClickable = true
+                isFocusable = false
+                isFocusableInTouchMode = false
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 ).apply {
                     rightMargin = dp(ctx, 6f)
                 }
-                setOnClickListener { select(idx) }
+                setOnClickListener {
+                    UiBridge.markFocusShield(1200L)
+                    UiBridge.clearSafeInputFocus(this)
+                    select(idx)
+                }
             }
             buttons.add(tv)
             row.addView(tv)
         }
-        addView(row)
+        root.addView(row)
         refreshStyles()
     }
 
@@ -583,10 +695,11 @@ internal class TabBarView(
     }
 
     private fun refreshStyles() {
+        val ctx = root.context
         buttons.forEachIndexed { i, tv ->
             val active = (i == selectedIndex)
             tv.background = roundedDrawable(
-                context,
+                ctx,
                 if (active) theme.accent else theme.cardBg,
                 99f,
                 if (active) 0f else 1f,

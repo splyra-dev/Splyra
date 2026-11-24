@@ -6,7 +6,7 @@ const il2cpp = @import("../il2cpp/mod.zig");
 const memory = @import("../memory/mod.zig");
 const helpers = @import("helpers.zig");
 
-const TAG: [*:0]const u8 = "IL2CPP";
+const TAG: [*:0]const u8 = "Splyra";
 
 fn returnKindStr(k: il2cpp.api.MethodReturnKind) []const u8 {
     return switch (k) {
@@ -1324,17 +1324,13 @@ const LUA_IL2CPP_OO_SCRIPT =
     \\        hex = is_thumb and "7047" or "1eff2fe1"
     \\        if is_thumb then va = va:sub(1) end
     \\    end
-    \\    local p = Native.patchHex(va, hex)
-    \\    if p then p:modify() end
-    \\    return p
+    \\    return Native.patchHex(va, hex, true)
     \\end
     \\
-    \\--- 按十六进制机器码直接打补丁并立即生效
-    \\function MethodMT:patchHex(hex)
+    \\--- 按十六进制机器码直接打补丁（默认立即生效，传 autoApply = false 可延迟 :modify()）
+    \\function MethodMT:patchHex(hex, autoApply)
     \\    local va = self:_checkVa()
-    \\    local p = Native.patchHex(va, hex)
-    \\    if p then p:modify() end
-    \\    return p
+    \\    return Native.patchHex(va, hex, autoApply)
     \\end
     \\
     \\--- 无 .text 侵入动态篡改返回值 / 回调替换（支持 bool/int/float/double/string/nil 或 callback(args, ctx)）
@@ -1418,25 +1414,63 @@ const LUA_IL2CPP_OO_SCRIPT =
     \\        return fake_fn(orig_cb, ...)
     \\    end)
     \\    local fake_ptr = Native.ptr(cb_cdata)
-    \\    local slot = Il2Cpp._patchVTable(self.class.ptr, self.ptr, old_va, fake_ptr)
+    \\    local owner_cls = self.class
+    \\    local m_ptr = self.ptr
+    \\    local slot = Il2Cpp._patchVTable(owner_cls.ptr, m_ptr, old_va, fake_ptr)
     \\    if not slot then
     \\        cb_cdata:free()
     \\        return nil, "matching vtable slot not found on class"
     \\    end
-    \\    return {
+    \\    local handle = {
     \\        slot = slot,
     \\        orig = orig_cb,
     \\        _cdata = cb_cdata,
-    \\        unhook = function(h)
-    \\            if h.slot and old_va then
-    \\                Il2Cpp._patchVTable(self.class.ptr, self.ptr, fake_ptr, old_va)
-    \\            end
-    \\            if h._cdata then
-    \\                h._cdata:free()
-    \\                h._cdata = nil
-    \\            end
-    \\        end,
+    \\        _enabled = true,
+    \\        _unhooked = false,
     \\    }
+    \\    handle.isEnabled = function()
+    \\        return (not handle._unhooked) and handle._enabled
+    \\    end
+    \\    handle.isUnhooked = function()
+    \\        return handle._unhooked
+    \\    end
+    \\    handle.enable = function(self_or_val, maybe_val)
+    \\        local val
+    \\        if self_or_val == handle then val = maybe_val else val = self_or_val end
+    \\        if val == nil then
+    \\            return handle.isEnabled()
+    \\        end
+    \\        if handle._unhooked then return false end
+    \\        local want = not not val
+    \\        if want == handle._enabled then return true end
+    \\        if want then
+    \\            local patched = Il2Cpp._patchVTable(owner_cls.ptr, m_ptr, old_va, fake_ptr)
+    \\            if not patched then return false end
+    \\            handle.slot = patched
+    \\            handle._enabled = true
+    \\            return true
+    \\        else
+    \\            if old_va then
+    \\                Il2Cpp._patchVTable(owner_cls.ptr, m_ptr, fake_ptr, old_va)
+    \\            end
+    \\            handle._enabled = false
+    \\            return true
+    \\        end
+    \\    end
+    \\    handle.unhook = function()
+    \\        if handle._unhooked then return false end
+    \\        if handle._enabled and handle.slot and old_va then
+    \\            Il2Cpp._patchVTable(owner_cls.ptr, m_ptr, fake_ptr, old_va)
+    \\        end
+    \\        handle._enabled = false
+    \\        handle._unhooked = true
+    \\        if handle._cdata then
+    \\            handle._cdata:free()
+    \\            handle._cdata = nil
+    \\        end
+    \\        return true
+    \\    end
+    \\    return handle
     \\end
     \\
     \\--- 静态推导返回值所有可能（bool / Enum 全枚举项；其他类型提示配合 :observe() 采样）
@@ -1488,9 +1522,9 @@ const LUA_IL2CPP_OO_SCRIPT =
     \\            end
     \\            if should_log then
     \\                if ctx._this then
-    \\                    Log.i(string.format("[IL2CPP] %s.%s(this=%s) => %s", cname, mname, tostring(ctx._this), key))
+    \\                    Log.i(string.format("[Il2Cpp] %s.%s(this=%s) => %s", cname, mname, tostring(ctx._this), key))
     \\                else
-    \\                    Log.i(string.format("[IL2CPP] %s.%s() => %s", cname, mname, key))
+    \\                    Log.i(string.format("[Il2Cpp] %s.%s() => %s", cname, mname, key))
     \\                end
     \\            end
     \\            if type(opts.onValue) == "function" then
@@ -1499,7 +1533,7 @@ const LUA_IL2CPP_OO_SCRIPT =
     \\        end,
     \\    })
     \\
-    \\    return {
+    \\    local obs = {
     \\        hook = hook,
     \\        values = function()
     \\            local copy = {}
@@ -1511,10 +1545,22 @@ const LUA_IL2CPP_OO_SCRIPT =
     \\            for k, c in pairs(counts) do copy[k] = c end
     \\            return copy
     \\        end,
+    \\        isEnabled = function()
+    \\            return hook:isEnabled()
+    \\        end,
+    \\        isUnhooked = function()
+    \\            return hook:isUnhooked()
+    \\        end,
     \\        unhook = function()
     \\            return hook:unhook()
     \\        end,
     \\    }
+    \\    obs.enable = function(self_or_val, maybe_val)
+    \\        local val
+    \\        if self_or_val == obs then val = maybe_val else val = self_or_val end
+    \\        return hook:enable(val)
+    \\    end
+    \\    return obs
     \\end
     \\
     \\function MethodMT:trace(opts)
@@ -1650,14 +1696,44 @@ const LUA_IL2CPP_OO_SCRIPT =
     \\            end
     \\        end
     \\    end
-    \\    return {
-    \\        handles = handles,
-    \\        unhook = function()
-    \\            for _, item in ipairs(handles) do
-    \\                item.handle:unhook()
-    \\            end
-    \\        end,
-    \\    }
+    \\    local group_unhooked = false
+    \\    local th = { handles = handles }
+    \\    th.isEnabled = function()
+    \\        if group_unhooked then return false end
+    \\        for _, item in ipairs(handles) do
+    \\            if item.handle:isEnabled() then return true end
+    \\        end
+    \\        return false
+    \\    end
+    \\    th.isUnhooked = function()
+    \\        if group_unhooked then return true end
+    \\        for _, item in ipairs(handles) do
+    \\            if not item.handle:isUnhooked() then return false end
+    \\        end
+    \\        return #handles > 0
+    \\    end
+    \\    th.enable = function(self_or_val, maybe_val)
+    \\        local val
+    \\        if self_or_val == th then val = maybe_val else val = self_or_val end
+    \\        if val == nil then return th.isEnabled() end
+    \\        if group_unhooked then return false end
+    \\        local want = not not val
+    \\        local allOk = (#handles > 0)
+    \\        for _, item in ipairs(handles) do
+    \\            if not item.handle:enable(want) then allOk = false end
+    \\        end
+    \\        return allOk
+    \\    end
+    \\    th.unhook = function()
+    \\        if group_unhooked then return false end
+    \\        local any = false
+    \\        for _, item in ipairs(handles) do
+    \\            if item.handle:unhook() then any = true end
+    \\        end
+    \\        group_unhooked = true
+    \\        return any
+    \\    end
+    \\    return th
     \\end
     \\
     \\-- -------- Object --------
@@ -1783,37 +1859,41 @@ const LUA_IL2CPP_OO_SCRIPT =
     \\    return out
     \\end
     \\
-    \\--- 自动等待 libil2cpp.so 与 RootDomain 初始化完成后再执行回调
+    \\--- 自动等待 libil2cpp.so 与 RootDomain 初始化完成后再执行回调（锁外定时轮询，绝不阻塞主线程/REPL/其他入口）
     \\function Il2Cpp.perform(fn, opts_or_lib)
     \\    assert(type(fn) == "function", "Il2Cpp.perform requires a callback function")
     \\    local lib_name = nil
     \\    local timeout_ms = 30000
+    \\    local interval_ms = 80
     \\    if type(opts_or_lib) == "string" then
     \\        lib_name = opts_or_lib
     \\    elseif type(opts_or_lib) == "table" then
     \\        lib_name = opts_or_lib.lib
-    \\        if opts_or_lib.timeoutMs then timeout_ms = opts_or_lib.timeoutMs end
+    \\        if opts_or_lib.timeoutMs then timeout_ms = tonumber(opts_or_lib.timeoutMs) or timeout_ms end
+    \\        if opts_or_lib.intervalMs then interval_ms = math.max(10, tonumber(opts_or_lib.intervalMs) or interval_ms) end
     \\    end
     \\
     \\    if Il2Cpp.init(lib_name) then
     \\        return fn()
     \\    end
     \\
-    \\    Sys.async(function()
-    \\        local elapsed = 0
-    \\        while elapsed < timeout_ms do
-    \\            if Il2Cpp.init(lib_name) then
-    \\                local ok, err = xpcall(fn, debug.traceback)
-    \\                if not ok then
-    \\                    Log.e("Il2Cpp.perform error:", err)
-    \\                end
-    \\                return
+    \\    local elapsed = 0
+    \\    local function poll()
+    \\        if Il2Cpp.init(lib_name) then
+    \\            local ok, err = xpcall(fn, debug.traceback)
+    \\            if not ok then
+    \\                Log.e("Il2Cpp.perform error:", err)
     \\            end
-    \\            Sys.sleep(50)
-    \\            elapsed = elapsed + 50
+    \\            return
     \\        end
-    \\        Log.w("Il2Cpp.perform timed out waiting for", lib_name or "libil2cpp.so")
-    \\    end)
+    \\        elapsed = elapsed + interval_ms
+    \\        if elapsed < timeout_ms then
+    \\            Sys.setTimeout(interval_ms, poll)
+    \\        else
+    \\            Log.w("Il2Cpp.perform timed out waiting for", lib_name or "libil2cpp.so")
+    \\        end
+    \\    end
+    \\    Sys.setTimeout(interval_ms, poll)
     \\end
     \\
     \\return Il2Cpp

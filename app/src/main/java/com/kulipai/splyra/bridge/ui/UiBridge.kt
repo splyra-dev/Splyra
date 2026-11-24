@@ -11,9 +11,8 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
-import android.widget.FrameLayout
-import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.Keep
@@ -22,25 +21,41 @@ import com.kulipai.splyra.bridge.JavaHooker
 import com.kulipai.splyra.bridge.LuaFunctionRef
 import io.github.libxposed.api.XposedInterface
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Splyra 悬浮窗管理器（通过 Java.use("com.kulipai.splyra.bridge.ui.UiBridge") 供 require("Ui") 调用）。
- * - 零权限跨 Activity DecorView 自动跟屏
+ * - 零权限默认采用 "decor" 模式（全量原生控件、无自定义 View 子类、全控件禁用焦点抢占），可选 "window" 子窗口模式
+ * - 自动绑定当前活跃 Activity（MutableContextWrapper），绝不使用 Application Context 构造 View
+ * - 可选开启抗焦点检测保护盾（antiFocus，默认关闭），按需拦截 onWindowFocusChanged / hasWindowFocus
  * - 按 ID 热替换（REPL 改完脚本秒刷 UI，保留原展开状态与位置）
  * - 连按两下音量键急救重载置顶（防止卡在其他图层无法点击）
  */
 @Keep
 object UiBridge {
-    private const val TAG = "SplyraUi"
+    private const val TAG = "Splyra"
     private const val PREF_NAME = "splyra_ui_state"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val overlays = ConcurrentHashMap<String, FloatingOverlay>()
+    private val pendingReadyCallbacks = CopyOnWriteArrayList<LuaFunctionRef>()
+
     private val volumeHookInstalled = AtomicBoolean(false)
+    private val baseFocusHooksInstalled = AtomicBoolean(false)
+    private val hookedFocusChangedClasses = ConcurrentHashMap<Class<*>, Boolean>()
 
     @Volatile
     private var volumeRescueEnabled = true
+
+    @Volatile
+    private var antiFocusEnabled = false
+
+    @Volatile
+    private var focusShieldUntilMs = 0L
+
+    @Volatile
+    private var inputFocusActive = false
 
     @Volatile
     private var lastVolKeyCode = 0
@@ -58,11 +73,137 @@ object UiBridge {
         }
     }
 
-    private fun resolveContext(): Context {
+    private fun resolveActiveActivity(): Activity {
+        return JavaBridge.getTopActivity()
+            ?: throw IllegalStateException("No Activity available yet (waiting for onActivityResumed)")
+    }
+
+    private fun resolveWidgetContext(): Context {
         return JavaBridge.getTopActivity()
             ?: JavaBridge.getApplication()
-            ?: throw IllegalStateException("No Android Context available yet (wait for onApplicationCreate or Activity resume)")
+            ?: throw IllegalStateException("No Android Context available yet")
     }
+
+    // ==================== 抗焦点检测保护盾（antiFocus） ====================
+
+    internal fun markFocusShield(durationMs: Long = 1200L) {
+        val until = SystemClock.uptimeMillis() + durationMs.coerceAtLeast(200L)
+        if (until > focusShieldUntilMs) {
+            focusShieldUntilMs = until
+        }
+    }
+
+    internal fun setInputFocusActive(active: Boolean) {
+        inputFocusActive = active
+    }
+
+    internal fun isWithinFocusShield(): Boolean {
+        return inputFocusActive || SystemClock.uptimeMillis() <= focusShieldUntilMs
+    }
+
+    private fun ensureBaseFocusHooks() {
+        if (!baseFocusHooksInstalled.compareAndSet(false, true)) return
+        val xp = JavaHooker.xposed ?: return
+        try {
+            val mHasFocus = Activity::class.java.getDeclaredMethod("hasWindowFocus")
+            xp.hook(mHasFocus)
+                .setPriority(XposedInterface.PRIORITY_HIGHEST)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val orig = chain.proceed()
+                    if (orig == false && antiFocusEnabled && overlays.isNotEmpty() && isWithinFocusShield()) {
+                        val act = chain.thisObject as? Activity
+                        if (act != null && !act.isFinishing && !act.isDestroyed) {
+                            return@intercept true
+                        }
+                    }
+                    orig
+                }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Hook Activity.hasWindowFocus failed: $t")
+        }
+    }
+
+    private fun ensureActivityFocusChangedHook(activity: Activity) {
+        if (!antiFocusEnabled) return
+        ensureBaseFocusHooks()
+        val xp = JavaHooker.xposed ?: return
+
+        // 找到具体声明 onWindowFocusChanged(boolean) 的最派生类，保证重写且未调 super 的宿主同样被保护
+        var cls: Class<*>? = activity.javaClass
+        while (cls != null) {
+            val targetMethod = try {
+                cls.getDeclaredMethod("onWindowFocusChanged", java.lang.Boolean.TYPE)
+            } catch (_: NoSuchMethodException) {
+                null
+            }
+            if (targetMethod != null) {
+                if (hookedFocusChangedClasses.putIfAbsent(cls, true) == null) {
+                    try {
+                        xp.hook(targetMethod)
+                            .setPriority(XposedInterface.PRIORITY_HIGHEST)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept { chain ->
+                                val hasFocus = chain.getArg(0) as? Boolean ?: true
+                                if (antiFocusEnabled && !hasFocus && overlays.isNotEmpty() && isWithinFocusShield()) {
+                                    val act = chain.thisObject as? Activity
+                                    if (act != null && !act.isFinishing && !act.isDestroyed) {
+                                        return@intercept null
+                                    }
+                                }
+                                chain.proceed()
+                            }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Hook ${cls.name}.onWindowFocusChanged failed: $t")
+                    }
+                }
+                break
+            }
+            if (cls == Activity::class.java) break
+            cls = cls.superclass
+        }
+    }
+
+    private fun findOverlayForView(view: View?): FloatingOverlay? {
+        var cur: View? = view
+        while (cur != null) {
+            for (ov in overlays.values) {
+                if (ov.hostContainer === cur) return ov
+            }
+            cur = cur.parent as? View
+        }
+        return null
+    }
+
+    internal fun requestSafeInputFocus(et: EditText) {
+        val ov = findOverlayForView(et)
+        if (ov != null) {
+            ov.setInputEditing(et, true)
+        } else {
+            markFocusShield(5000L)
+            var cur: View? = et.parent as? View
+            while (cur != null) {
+                if (cur is ViewGroup) {
+                    cur.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+                }
+                cur = cur.parent as? View
+            }
+            et.isFocusable = true
+            et.isFocusableInTouchMode = true
+            et.requestFocus()
+            et.post {
+                val imm = et.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(et, 0)
+            }
+        }
+    }
+
+    internal fun clearSafeInputFocus(anyView: View) {
+        val ov = findOverlayForView(anyView)
+        ov?.setInputEditing(anyView as? EditText, false)
+    }
+
+    // ==================== 双击音量键急救重载 ====================
 
     private fun ensureVolumeRescueHook() {
         if (!volumeHookInstalled.compareAndSet(false, true)) return
@@ -101,6 +242,7 @@ object UiBridge {
 
     private fun rescueAllOnMain(act: Activity) {
         if (overlays.isEmpty()) return
+        markFocusShield(1800L)
         for (ov in overlays.values) {
             try {
                 ov.rescue(act)
@@ -115,8 +257,19 @@ object UiBridge {
 
     @JvmStatic
     fun onActivityResumed(activity: Activity) {
-        if (overlays.isEmpty()) return
         mainHandler.post {
+            if (activity.isFinishing || activity.isDestroyed) return@post
+            if (pendingReadyCallbacks.isNotEmpty()) {
+                val batch = pendingReadyCallbacks.toList()
+                pendingReadyCallbacks.clear()
+                for (fn in batch) {
+                    invokeLuaSafe(fn, "onActivityReady", emptyArray())
+                }
+            }
+            if (overlays.isEmpty()) return@post
+            if (antiFocusEnabled) {
+                ensureActivityFocusChangedHook(activity)
+            }
             for (ov in overlays.values) {
                 try {
                     ov.attachToActivity(activity)
@@ -129,10 +282,10 @@ object UiBridge {
 
     @JvmStatic
     fun onActivityDestroyed(activity: Activity) {
-        val decor = activity.window?.decorView as? ViewGroup ?: return
         for (ov in overlays.values) {
-            if (ov.hostContainer.parent === decor) {
-                decor.removeView(ov.hostContainer)
+            try {
+                ov.onActivityDestroyed(activity)
+            } catch (_: Throwable) {
             }
         }
     }
@@ -145,8 +298,33 @@ object UiBridge {
     }
 
     @JvmStatic
+    fun hasTopActivity(): Boolean {
+        val act = JavaBridge.getTopActivity()
+        return act != null && !act.isFinishing && !act.isDestroyed
+    }
+
+    @JvmStatic
+    fun whenActivityReady(fn: LuaFunctionRef) {
+        if (hasTopActivity()) {
+            mainHandler.post { invokeLuaSafe(fn, "onActivityReady", emptyArray()) }
+        } else {
+            pendingReadyCallbacks.add(fn)
+        }
+    }
+
+    @JvmStatic
     fun setVolumeRescue(enabled: Boolean) {
         volumeRescueEnabled = enabled
+    }
+
+    @JvmStatic
+    fun setAntiFocus(enabled: Boolean) {
+        antiFocusEnabled = enabled
+        if (enabled) {
+            JavaBridge.getTopActivity()?.let { act ->
+                mainHandler.post { ensureActivityFocusChangedHook(act) }
+            }
+        }
     }
 
     @JvmStatic
@@ -175,9 +353,15 @@ object UiBridge {
         autoDimDelayMs: Long,
         resizable: Boolean,
         startExpanded: Boolean,
+        mountModeStr: String?,
     ): Any {
-        ensureVolumeRescueHook()
-        val ctx = resolveContext()
+        if (volumeRescueEnabled) {
+            ensureVolumeRescueHook()
+        }
+        val act = resolveActiveActivity()
+        if (antiFocusEnabled) {
+            ensureActivityFocusChangedHook(act)
+        }
         val baseTheme = UiTheme.preset(themeName)
         val finalTheme = baseTheme.withOverrides(
             accentHex = accentHex,
@@ -187,7 +371,7 @@ object UiBridge {
 
         val ov = FloatingOverlay(
             id = id,
-            ctx = ctx,
+            initialActivity = act,
             theme = finalTheme,
             titleText = title.ifEmpty { "Splyra" },
             iconSpec = iconSpec ?: "⚡",
@@ -200,6 +384,7 @@ object UiBridge {
             autoDimDelayMs = autoDimDelayMs,
             resizable = resizable,
             initialExpanded = startExpanded,
+            mountModeStr = mountModeStr,
         )
 
         val prev = overlays.put(id, ov)
@@ -258,12 +443,17 @@ object UiBridge {
     fun closeAllOverlays() {
         val list = overlays.values.toList()
         overlays.clear()
+        pendingReadyCallbacks.clear()
         mainHandler.post {
             for (ov in list) ov.detach()
         }
     }
 
     // ==================== 控件工厂与异步安全更新 ====================
+
+    private fun ctxOf(ovObj: Any?): Context {
+        return (ovObj as? FloatingOverlay)?.uiContext ?: resolveWidgetContext()
+    }
 
     private fun themeOf(ovObj: Any?): UiTheme {
         return (ovObj as? FloatingOverlay)?.theme ?: UiTheme.preset("dark")
@@ -281,31 +471,31 @@ object UiBridge {
     }
 
     @JvmStatic
-    fun createColumn(ovObj: Any?): ViewGroup = OverlayWidgets.createColumn(resolveContext())
+    fun createColumn(ovObj: Any?): ViewGroup = OverlayWidgets.createColumn(ctxOf(ovObj))
 
     @JvmStatic
-    fun createRow(ovObj: Any?): ViewGroup = OverlayWidgets.createRow(resolveContext())
+    fun createRow(ovObj: Any?): ViewGroup = OverlayWidgets.createRow(ctxOf(ovObj))
 
     @JvmStatic
-    fun createScroll(ovObj: Any?): ViewGroup = OverlayWidgets.createScroll(resolveContext())
+    fun createScroll(ovObj: Any?): ViewGroup = OverlayWidgets.createScroll(ctxOf(ovObj))
 
     @JvmStatic
-    fun createCard(ovObj: Any?): ViewGroup = OverlayWidgets.createCard(resolveContext(), themeOf(ovObj))
+    fun createCard(ovObj: Any?): ViewGroup = OverlayWidgets.createCard(ctxOf(ovObj), themeOf(ovObj))
 
     @JvmStatic
-    fun createSlot(ovObj: Any?): ViewGroup = OverlayWidgets.createSlot(resolveContext())
+    fun createSlot(ovObj: Any?): ViewGroup = OverlayWidgets.createSlot(ctxOf(ovObj))
 
     @JvmStatic
-    fun createText(ovObj: Any?, text: String): View = OverlayWidgets.createText(resolveContext(), text, themeOf(ovObj))
+    fun createText(ovObj: Any?, text: String): View = OverlayWidgets.createText(ctxOf(ovObj), text, themeOf(ovObj))
 
     @JvmStatic
     fun createButton(ovObj: Any?, text: String, onClick: LuaFunctionRef?): View {
-        return OverlayWidgets.createButton(resolveContext(), text, themeOf(ovObj), onClick)
+        return OverlayWidgets.createButton(ctxOf(ovObj), text, themeOf(ovObj), onClick)
     }
 
     @JvmStatic
     fun createSwitch(ovObj: Any?, title: String, checked: Boolean, onChange: LuaFunctionRef?): View {
-        return OverlayWidgets.createSwitchRow(resolveContext(), title, checked, themeOf(ovObj), onChange)
+        return OverlayWidgets.createSwitchRow(ctxOf(ovObj), title, checked, themeOf(ovObj), onChange)
     }
 
     @JvmStatic
@@ -319,7 +509,7 @@ object UiBridge {
         onChange: LuaFunctionRef?,
     ): View {
         return OverlayWidgets.createSliderRow(
-            resolveContext(),
+            ctxOf(ovObj),
             title,
             value.toFloat(),
             minVal.toFloat(),
@@ -332,23 +522,22 @@ object UiBridge {
 
     @JvmStatic
     fun createInput(ovObj: Any?, hint: String, initialText: String, onChange: LuaFunctionRef?): View {
-        return OverlayWidgets.createInput(resolveContext(), hint, initialText, themeOf(ovObj), onChange)
+        return OverlayWidgets.createInput(ctxOf(ovObj), hint, initialText, themeOf(ovObj), onChange)
     }
 
     @JvmStatic
-    fun createDivider(ovObj: Any?): View = OverlayWidgets.createDivider(resolveContext(), themeOf(ovObj))
+    fun createDivider(ovObj: Any?): View = OverlayWidgets.createDivider(ctxOf(ovObj), themeOf(ovObj))
 
     @JvmStatic
-    fun createSpacer(ovObj: Any?, sizeDp: Double): View = OverlayWidgets.createSpacer(resolveContext(), sizeDp.toFloat())
+    fun createSpacer(ovObj: Any?, sizeDp: Double): View = OverlayWidgets.createSpacer(ctxOf(ovObj), sizeDp.toFloat())
 
     @JvmStatic
     fun updateText(v: View, text: String) {
         val task = Runnable {
+            if (OverlayWidgets.updateTitleText(v, text)) return@Runnable
             when (v) {
                 is EditText -> if (v.text.toString() != text) v.setText(text)
                 is TextView -> v.text = text
-                is SwitchRowView -> v.titleView.text = text
-                is SliderRowView -> v.titleView.text = text
             }
         }
         if (isMainThread()) task.run() else mainHandler.post(task)
@@ -361,15 +550,13 @@ object UiBridge {
 
     @JvmStatic
     fun updateSwitch(v: View, checked: Boolean) {
-        if (v !is SwitchRowView) return
-        val task = Runnable { v.setCheckedFromState(checked) }
+        val task = Runnable { OverlayWidgets.updateSwitch(v, checked) }
         if (isMainThread()) task.run() else mainHandler.post(task)
     }
 
     @JvmStatic
     fun updateSlider(v: View, value: Double) {
-        if (v !is SliderRowView) return
-        val task = Runnable { v.setValueFromState(value.toFloat()) }
+        val task = Runnable { OverlayWidgets.updateSlider(v, value.toFloat()) }
         if (isMainThread()) task.run() else mainHandler.post(task)
     }
 
@@ -447,7 +634,13 @@ object UiBridge {
     @JvmStatic
     fun applyOnClick(v: View, fn: LuaFunctionRef) {
         v.isClickable = true
-        v.setOnClickListener { invokeLuaSafe(fn, "onClick", emptyArray()) }
+        v.isFocusable = false
+        v.isFocusableInTouchMode = false
+        v.setOnClickListener {
+            markFocusShield(1200L)
+            clearSafeInputFocus(it)
+            invokeLuaSafe(fn, "onClick", emptyArray())
+        }
     }
 
     // ==================== 定时轮询器（供 LogView / 数值锁定） ====================
@@ -487,6 +680,7 @@ object UiBridge {
     @JvmStatic
     fun toast(msg: String) {
         mainHandler.post {
+            markFocusShield(1500L)
             val ctx = JavaBridge.getTopActivity() ?: JavaBridge.getApplication() ?: return@post
             try {
                 Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()

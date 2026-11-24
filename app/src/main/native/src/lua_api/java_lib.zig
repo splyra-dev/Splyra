@@ -6,7 +6,7 @@ const log = @import("../libs/log.zig");
 const lua_engine = @import("../runtime/lua_engine.zig");
 const helpers = @import("helpers.zig");
 
-const TAG: [*:0]const u8 = "ZIG";
+const TAG: [*:0]const u8 = "Splyra";
 const JAVA_REF_MT_NAME: [*:0]const u8 = "Splyra.JavaRef";
 const JNI_VERSION_1_6: jni.jint = 0x00010006;
 
@@ -1639,10 +1639,28 @@ const LUA_JAVA_OO_SCRIPT =
     \\-- -------- HookHandle --------
     \\HookHandleMT.__index = HookHandleMT
     \\
+    \\function HookHandleMT:enable(val)
+    \\    if val == nil then
+    \\        return (not self._unhooked) and (self._state.enabled == true)
+    \\    end
+    \\    if self._unhooked then return false end
+    \\    self._state.enabled = not not val
+    \\    return true
+    \\end
+    \\
+    \\function HookHandleMT:isEnabled()
+    \\    return (not self._unhooked) and (self._state.enabled == true)
+    \\end
+    \\
+    \\function HookHandleMT:isUnhooked()
+    \\    return self._unhooked == true
+    \\end
+    \\
     \\function HookHandleMT:unhook()
     \\    if self._unhooked then return false end
     \\    Java._unhook(self._ref, self._cbRef)
     \\    self._cbRef = nil
+    \\    self._state.enabled = false
     \\    self._unhooked = true
     \\    return true
     \\end
@@ -1650,7 +1668,14 @@ const LUA_JAVA_OO_SCRIPT =
     \\function HookHandleMT:replace(fn_or_opts)
     \\    assert(not self._unhooked, "HookHandle already unhooked")
     \\    local fn = (type(fn_or_opts) == "function") and fn_or_opts or self._wrapOpts(fn_or_opts)
-    \\    local newHandle, newRef = Java._replaceHook(self._ref, fn, self._cbRef)
+    \\    local state = self._state
+    \\    local gated = function(chain)
+    \\        if not state.enabled then
+    \\            return chain:proceed()
+    \\        end
+    \\        return fn(chain)
+    \\    end
+    \\    local newHandle, newRef = Java._replaceHook(self._ref, gated, self._cbRef)
     \\    self._ref = newHandle
     \\    self._cbRef = newRef
     \\    return self
@@ -1837,6 +1862,63 @@ const LUA_JAVA_OO_SCRIPT =
     \\    return execs[1]
     \\end
     \\
+    \\local function installSingleHook(execRef, cb, prio, excMode, hookId)
+    \\    local state = { enabled = true }
+    \\    local gated = function(chain)
+    \\        if not state.enabled then
+    \\            return chain:proceed()
+    \\        end
+    \\        return cb(chain)
+    \\    end
+    \\    local handleRef, cbRef = Java._hookExec(execRef, gated, prio, excMode, hookId)
+    \\    return setmetatable({
+    \\        _ref = handleRef,
+    \\        _cbRef = cbRef,
+    \\        _state = state,
+    \\        _unhooked = false,
+    \\        _wrapOpts = function(o) return (makeHookCallback(o)) end,
+    \\    }, HookHandleMT)
+    \\end
+    \\
+    \\local function makeMultiHookHandle(handles)
+    \\    local obj = { handles = handles }
+    \\    obj.enable = function(self_or_val, maybe_val)
+    \\        local val
+    \\        if self_or_val == obj then val = maybe_val else val = self_or_val end
+    \\        if val == nil then
+    \\            for _, h in ipairs(handles) do
+    \\                if h:isEnabled() then return true end
+    \\            end
+    \\            return false
+    \\        end
+    \\        local allOk = (#handles > 0)
+    \\        for _, h in ipairs(handles) do
+    \\            if not h:enable(val) then allOk = false end
+    \\        end
+    \\        return allOk
+    \\    end
+    \\    obj.isEnabled = function()
+    \\        for _, h in ipairs(handles) do
+    \\            if h:isEnabled() then return true end
+    \\        end
+    \\        return false
+    \\    end
+    \\    obj.isUnhooked = function()
+    \\        for _, h in ipairs(handles) do
+    \\            if not h:isUnhooked() then return false end
+    \\        end
+    \\        return true
+    \\    end
+    \\    obj.unhook = function()
+    \\        local any = false
+    \\        for _, h in ipairs(handles) do
+    \\            if h:unhook() then any = true end
+    \\        end
+    \\        return any
+    \\    end
+    \\    return obj
+    \\end
+    \\
     \\function MethodMT:hook(fn_or_opts, opts)
     \\    local execRef = self:_singleExec()
     \\    local cb, prio, excMode, hookId = makeHookCallback(fn_or_opts)
@@ -1845,12 +1927,7 @@ const LUA_JAVA_OO_SCRIPT =
     \\        if opts.exceptionMode ~= nil then excMode = opts.exceptionMode end
     \\        if opts.id ~= nil then hookId = opts.id end
     \\    end
-    \\    local handleRef, cbRef = Java._hookExec(execRef, cb, prio, excMode, hookId)
-    \\    return setmetatable({
-    \\        _ref = handleRef,
-    \\        _cbRef = cbRef,
-    \\        _wrapOpts = function(o) return (makeHookCallback(o)) end,
-    \\    }, HookHandleMT)
+    \\    return installSingleHook(execRef, cb, prio, excMode, hookId)
     \\end
     \\
     \\function MethodMT:hookAll(fn_or_opts, opts)
@@ -1862,18 +1939,9 @@ const LUA_JAVA_OO_SCRIPT =
     \\    end
     \\    local handles = {}
     \\    for _, execRef in ipairs(self._execs) do
-    \\        local handleRef, cbRef = Java._hookExec(execRef, cb, prio, excMode, hookId)
-    \\        handles[#handles + 1] = setmetatable({
-    \\            _ref = handleRef,
-    \\            _cbRef = cbRef,
-    \\        }, HookHandleMT)
+    \\        handles[#handles + 1] = installSingleHook(execRef, cb, prio, excMode, hookId)
     \\    end
-    \\    return {
-    \\        handles = handles,
-    \\        unhook = function()
-    \\            for _, h in ipairs(handles) do h:unhook() end
-    \\        end,
-    \\    }
+    \\    return makeMultiHookHandle(handles)
     \\end
     \\
     \\function MethodMT:replaceReturn(val, opts)
@@ -2057,12 +2125,7 @@ const LUA_JAVA_OO_SCRIPT =
     \\        local ok, h = pcall(function() return m:hook(name_or_fn) end)
     \\        if ok and h then handles[#handles + 1] = h end
     \\    end
-    \\    return {
-    \\        handles = handles,
-    \\        unhook = function()
-    \\            for _, h in ipairs(handles) do h:unhook() end
-    \\        end,
-    \\    }
+    \\    return makeMultiHookHandle(handles)
     \\end
     \\
     \\function ClassMT:array(len_or_tbl)
