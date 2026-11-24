@@ -19,3 +19,7 @@ local.properties
 __pycache__/
 *.pyc
 .idea/deploymentTargetSelector.xml
+
+debug.lua
+
+doc/
