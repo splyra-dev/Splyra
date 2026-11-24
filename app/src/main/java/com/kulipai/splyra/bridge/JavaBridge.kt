@@ -1,0 +1,781 @@
+package com.kulipai.splyra.bridge
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Application
+import android.content.pm.ApplicationInfo
+import android.os.Build
+import android.os.Bundle
+import android.util.Log
+import androidx.annotation.Keep
+import dalvik.system.DexClassLoader
+import io.github.libxposed.api.XposedInterface
+import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface
+import java.lang.ref.WeakReference
+import java.lang.reflect.Array as JArray
+import java.lang.reflect.Constructor
+import java.lang.reflect.Executable
+import java.lang.reflect.Field
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Splyra Java Bridge（被 Zig JNI 层直接调用）：
+ * 负责 ClassLoader 管理、反射重载体适配、API 102 Hook、动态代理与 Application/Activity 自动追踪。
+ */
+@Keep
+object JavaBridge {
+    private const val TAG = "SplyraJava"
+
+    @Volatile
+    private var appClassLoader: ClassLoader? = null
+
+    @Volatile
+    private var cachedApplication: Application? = null
+
+    @Volatile
+    private var topActivityRef: WeakReference<Activity>? = null
+
+    private val lifecycleHooked = AtomicBoolean(false)
+
+    @Volatile
+    private var packageReady = false
+
+    // ==================== 供 Kotlin 回调进 Zig / Lua 的 JNI 原语 ====================
+    @JvmStatic
+    external fun nativeInvokeHook(hookId: Long, chain: ChainContext): Any?
+
+    @JvmStatic
+    external fun nativeInvokeProxy(callbackId: Long, methodName: String, args: Array<Any?>?): Any?
+
+    @JvmStatic
+    external fun nativeReleaseCallback(callbackId: Long)
+
+    @JvmStatic
+    external fun nativeOnPackageLoaded(
+        pkgName: String,
+        isFirstPackage: Boolean,
+        defaultClassLoader: ClassLoader?,
+        appInfo: ApplicationInfo?,
+    )
+
+    @JvmStatic
+    external fun nativeOnPackageReady(
+        pkgName: String,
+        isFirstPackage: Boolean,
+        classLoader: ClassLoader,
+        defaultClassLoader: ClassLoader?,
+        appInfo: ApplicationInfo?,
+        appComponentFactory: Any?,
+    )
+
+    @JvmStatic
+    external fun nativeOnSystemServerStarting(classLoader: ClassLoader)
+
+    @JvmStatic
+    external fun nativeOnApplicationCreate(app: Application)
+
+    // ==================== 生命周期接入 ====================
+
+    @JvmStatic
+    fun attachModule(module: XposedModule) {
+        JavaHooker.xposed = module
+        appClassLoader = Thread.currentThread().contextClassLoader ?: module.javaClass.classLoader
+        hookApplicationLifecycleViaXposed(module)
+    }
+
+    @JvmStatic
+    fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
+        val defaultCl = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            param.defaultClassLoader
+        } else {
+            null
+        }
+        if (param.isFirstPackage && defaultCl != null) {
+            appClassLoader = defaultCl
+        }
+        try {
+            nativeOnPackageLoaded(param.packageName, param.isFirstPackage, defaultCl, param.applicationInfo)
+        } catch (_: UnsatisfiedLinkError) {
+        }
+    }
+
+    @JvmStatic
+    fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
+        val loader = param.classLoader
+        val defaultCl = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            param.defaultClassLoader
+        } else {
+            null
+        }
+        val factory: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            param.appComponentFactory
+        } else {
+            null
+        }
+        if (param.isFirstPackage) {
+            appClassLoader = loader
+            packageReady = true
+        }
+        tryResolveApplicationFallback()?.let { ensureActivityLifecycleTracker(it) }
+        try {
+            nativeOnPackageReady(
+                param.packageName,
+                param.isFirstPackage,
+                loader,
+                defaultCl,
+                param.applicationInfo,
+                factory,
+            )
+        } catch (_: UnsatisfiedLinkError) {
+        }
+    }
+
+    @JvmStatic
+    fun onSystemServerStarting(param: XposedModuleInterface.SystemServerStartingParam) {
+        appClassLoader = param.classLoader
+        packageReady = true
+        try {
+            nativeOnSystemServerStarting(param.classLoader)
+        } catch (_: UnsatisfiedLinkError) {
+        }
+    }
+
+    @JvmStatic
+    fun isPackageReady(): Boolean {
+        return packageReady || cachedApplication != null
+    }
+
+    private fun hookApplicationLifecycleViaXposed(xp: XposedInterface) {
+        if (!lifecycleHooked.compareAndSet(false, true)) return
+        try {
+            val callAppCreate = Application::class.java.getDeclaredMethod("onCreate")
+            xp.hook(callAppCreate)
+                .setPriority(XposedInterface.PRIORITY_HIGHEST)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val app = chain.thisObject as? Application
+                    if (app != null) {
+                        ensureActivityLifecycleTracker(app)
+                    }
+                    val res = chain.proceed()
+                    if (app != null) {
+                        try {
+                            nativeOnApplicationCreate(app)
+                        } catch (_: UnsatisfiedLinkError) {
+                        }
+                    }
+                    res
+                }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Hook Application.onCreate fallback failed: $t")
+        }
+    }
+
+    internal fun ensureActivityLifecycleTracker(app: Application) {
+        if (cachedApplication === app) return
+        cachedApplication = app
+        if (appClassLoader == null) {
+            appClassLoader = app.classLoader
+        }
+        try {
+            app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                    if (topActivityRef?.get() == null) {
+                        topActivityRef = WeakReference(activity)
+                    }
+                }
+
+                override fun onActivityStarted(activity: Activity) {}
+
+                override fun onActivityResumed(activity: Activity) {
+                    topActivityRef = WeakReference(activity)
+                    try {
+                        com.kulipai.splyra.bridge.ui.UiBridge.onActivityResumed(activity)
+                    } catch (_: Throwable) {
+                    }
+                }
+
+                override fun onActivityPaused(activity: Activity) {}
+                override fun onActivityStopped(activity: Activity) {}
+                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+
+                override fun onActivityDestroyed(activity: Activity) {
+                    if (topActivityRef?.get() === activity) {
+                        topActivityRef = null
+                    }
+                    try {
+                        com.kulipai.splyra.bridge.ui.UiBridge.onActivityDestroyed(activity)
+                    } catch (_: Throwable) {
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+            Log.w(TAG, "registerActivityLifecycleCallbacks failed: $t")
+        }
+    }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    private fun tryResolveApplicationFallback(): Application? {
+        cachedApplication?.let { return it }
+        return try {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val app = atClass.getDeclaredMethod("currentApplication").invoke(null) as? Application
+            if (app != null) {
+                cachedApplication = app
+            }
+            app
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @JvmStatic
+    fun getApplication(): Application? {
+        return cachedApplication ?: tryResolveApplicationFallback()?.also {
+            ensureActivityLifecycleTracker(it)
+        }
+    }
+
+    @JvmStatic
+    fun getTopActivity(): Activity? {
+        getApplication()
+        val existing = topActivityRef?.get()
+        if (existing != null && !existing.isFinishing && !existing.isDestroyed) {
+            return existing
+        }
+        // 兜底：通过 ActivityThread.mActivities 获取当前非 paused Activity
+        return try {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val thread = atClass.getDeclaredMethod("currentActivityThread").invoke(null) ?: return null
+            val activitiesField = atClass.getDeclaredField("mActivities")
+            activitiesField.isAccessible = true
+            val map = activitiesField.get(thread) as? Map<*, *> ?: return null
+            for (record in map.values) {
+                if (record == null) continue
+                val recCls = record.javaClass
+                val pausedField = recCls.getDeclaredField("paused").apply { isAccessible = true }
+                if (!pausedField.getBoolean(record)) {
+                    val actField = recCls.getDeclaredField("activity").apply { isAccessible = true }
+                    val act = actField.get(record) as? Activity
+                    if (act != null && !act.isFinishing && !act.isDestroyed) {
+                        topActivityRef = WeakReference(act)
+                        return act
+                    }
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    // ==================== ClassLoader & Dex ====================
+
+    @JvmStatic
+    fun getAppClassLoader(): ClassLoader {
+        appClassLoader?.let { return it }
+        getApplication()?.classLoader?.let {
+            appClassLoader = it
+            return it
+        }
+        return Thread.currentThread().contextClassLoader ?: JavaBridge::class.java.classLoader!!
+    }
+
+    @JvmStatic
+    fun setAppClassLoader(loader: ClassLoader) {
+        appClassLoader = loader
+    }
+
+    @JvmStatic
+    fun loadDex(dexPath: String, optDir: String?): ClassLoader {
+        val optimized = optDir ?: getApplication()?.codeCacheDir?.absolutePath ?: "/data/local/tmp"
+        return DexClassLoader(dexPath, optimized, null, getAppClassLoader())
+    }
+
+    // ==================== 类、方法、字段反射 ====================
+
+    @JvmStatic
+    fun findClass(name: String, loader: ClassLoader?): Class<*> {
+        return TypeCodec.resolveClass(name, loader)
+    }
+
+    @JvmStatic
+    fun tryFindClass(name: String, loader: ClassLoader?): Class<*>? {
+        return TypeCodec.tryResolveClass(name, loader)
+    }
+
+    @JvmStatic
+    fun hasMethodNamed(cls: Class<*>, name: String): Boolean {
+        var cur: Class<*>? = cls
+        while (cur != null) {
+            for (m in cur.declaredMethods) {
+                if (m.name == name) return true
+            }
+            cur = cur.superclass
+        }
+        return false
+    }
+
+    @JvmStatic
+    fun findField(cls: Class<*>, name: String): Field? {
+        var cur: Class<*>? = cls
+        while (cur != null) {
+            try {
+                val f = cur.getDeclaredField(name)
+                f.isAccessible = true
+                return f
+            } catch (_: NoSuchFieldException) {
+            }
+            cur = cur.superclass
+        }
+        return null
+    }
+
+    @JvmStatic
+    fun findNestedClass(cls: Class<*>, simpleName: String): Class<*>? {
+        val fqcn = "${cls.name}\$$simpleName"
+        return TypeCodec.tryResolveClass(fqcn, cls.classLoader)
+    }
+
+    @JvmStatic
+    fun getClassMethods(
+        cls: Class<*>,
+        nameFilter: String?,
+        retFilter: String?,
+        paramCountFilter: Int,
+        staticFilter: Int,
+    ): Array<Method> {
+        val list = ArrayList<Method>()
+        for (m in cls.declaredMethods) {
+            if (nameFilter != null && m.name != nameFilter) continue
+            if (paramCountFilter >= 0 && m.parameterCount != paramCountFilter) continue
+            if (staticFilter >= 0) {
+                val isStat = Modifier.isStatic(m.modifiers)
+                if ((staticFilter == 1) != isStat) continue
+            }
+            if (retFilter != null) {
+                val rname = m.returnType.name
+                val rsimple = m.returnType.simpleName
+                if (rname != retFilter && rsimple != retFilter) continue
+            }
+            m.isAccessible = true
+            list.add(m)
+        }
+        return list.toTypedArray()
+    }
+
+    @JvmStatic
+    fun getClassConstructors(cls: Class<*>): Array<Constructor<*>> {
+        val arr = cls.declaredConstructors
+        for (c in arr) c.isAccessible = true
+        return arr
+    }
+
+    @JvmStatic
+    fun getClassFields(
+        cls: Class<*>,
+        nameFilter: String?,
+        typeFilter: String?,
+        staticFilter: Int,
+    ): Array<Field> {
+        val list = ArrayList<Field>()
+        for (f in cls.declaredFields) {
+            if (nameFilter != null && f.name != nameFilter) continue
+            if (staticFilter >= 0) {
+                val isStat = Modifier.isStatic(f.modifiers)
+                if ((staticFilter == 1) != isStat) continue
+            }
+            if (typeFilter != null) {
+                val tname = f.type.name
+                val tsimple = f.type.simpleName
+                if (tname != typeFilter && tsimple != typeFilter) continue
+            }
+            f.isAccessible = true
+            list.add(f)
+        }
+        return list.toTypedArray()
+    }
+
+    @JvmStatic
+    fun resolveMethodOverload(
+        cls: Class<*>,
+        name: String,
+        typeNames: Array<String>,
+        loader: ClassLoader?,
+    ): Executable {
+        val expected = Array(typeNames.size) { i ->
+            TypeCodec.resolveClass(typeNames[i], loader ?: cls.classLoader)
+        }
+        if (name == "\$init") {
+            for (c in cls.declaredConstructors) {
+                if (c.parameterTypes.contentEquals(expected)) {
+                    c.isAccessible = true
+                    return c
+                }
+            }
+            val avail = cls.declaredConstructors.joinToString("; ") { c ->
+                c.parameterTypes.joinToString(", ") { it.simpleName }
+            }
+            throw NoSuchMethodException("Constructor ${cls.name}(${typeNames.joinToString(", ")}) not found. Available: [$avail]")
+        }
+
+        var cur: Class<*>? = cls
+        while (cur != null) {
+            for (m in cur.declaredMethods) {
+                if (m.name == name && m.parameterTypes.contentEquals(expected)) {
+                    m.isAccessible = true
+                    return m
+                }
+            }
+            cur = cur.superclass
+        }
+        val avail = collectMethodsNamed(cls, name).joinToString("; ") { m ->
+            m.parameterTypes.joinToString(", ") { it.simpleName }
+        }
+        throw NoSuchMethodException("Method ${cls.name}.$name(${typeNames.joinToString(", ")}) not found. Available: [$avail]")
+    }
+
+    private fun collectMethodsNamed(cls: Class<*>, name: String, includeSuper: Boolean = true): List<Method> {
+        val out = ArrayList<Method>()
+        var cur: Class<*>? = cls
+        while (cur != null) {
+            for (m in cur.declaredMethods) {
+                if (m.name == name) {
+                    m.isAccessible = true
+                    out.add(m)
+                }
+            }
+            if (!includeSuper) break
+            cur = cur.superclass
+        }
+        return out
+    }
+
+    @JvmStatic
+    fun newInstance(cls: Class<*>, rawArgs: Array<Any?>?): Any {
+        val args = rawArgs ?: emptyArray()
+        val ctors = cls.declaredConstructors
+        var best: Constructor<*>? = null
+        var bestScore = -1
+        for (c in ctors) {
+            val s = TypeCodec.matchScore(c.parameterTypes, c.isVarArgs, args)
+            if (s > bestScore) {
+                bestScore = s
+                best = c
+            }
+        }
+        if (best == null) {
+            val sigs = ctors.joinToString("; ") { c -> c.parameterTypes.joinToString(", ") { it.simpleName } }
+            throw NoSuchMethodException("No matching constructor on ${cls.name} for ${args.size} arg(s). Available: [$sigs]")
+        }
+        best.isAccessible = true
+        val coerced = TypeCodec.coerceArgs(best.parameterTypes, best.isVarArgs, args)
+        return try {
+            best.newInstance(*coerced)
+        } catch (e: InvocationTargetException) {
+            throw (e.targetException ?: e)
+        }
+    }
+
+    @JvmStatic
+    fun invokeMethod(
+        target: Any?,
+        cls: Class<*>,
+        name: String,
+        rawArgs: Array<Any?>?,
+        strictStatic: Boolean,
+    ): Any? {
+        val args = rawArgs ?: emptyArray()
+        val candidates = collectMethodsNamed(cls, name, includeSuper = true)
+        var best: Method? = null
+        var bestScore = -1
+        for (m in candidates) {
+            if (strictStatic && !Modifier.isStatic(m.modifiers)) continue
+            val s = TypeCodec.matchScore(m.parameterTypes, m.isVarArgs, args)
+            if (s > bestScore) {
+                bestScore = s
+                best = m
+            }
+        }
+        if (best == null) {
+            val sigs = candidates.joinToString("; ") { m -> m.parameterTypes.joinToString(", ") { it.simpleName } }
+            throw NoSuchMethodException("No matching method ${cls.name}.$name for ${args.size} arg(s). Available: [$sigs]")
+        }
+        val coerced = TypeCodec.coerceArgs(best.parameterTypes, best.isVarArgs, args)
+        return try {
+            best.invoke(if (Modifier.isStatic(best.modifiers)) null else target, *coerced)
+        } catch (e: InvocationTargetException) {
+            throw (e.targetException ?: e)
+        }
+    }
+
+    @JvmStatic
+    fun invokeExactMethod(exec: Executable, target: Any?, rawArgs: Array<Any?>?): Any? {
+        exec.isAccessible = true
+        val args = rawArgs ?: emptyArray()
+        val coerced = TypeCodec.coerceArgs(exec.parameterTypes, exec.isVarArgs, args)
+        return try {
+            when (exec) {
+                is Method -> exec.invoke(if (Modifier.isStatic(exec.modifiers)) null else target, *coerced)
+                is Constructor<*> -> {
+                    if (target != null) {
+                        throw IllegalArgumentException("Use Cls(...) to invoke constructors")
+                    }
+                    exec.newInstance(*coerced)
+                }
+                else -> throw IllegalArgumentException("Unsupported executable: $exec")
+            }
+        } catch (e: InvocationTargetException) {
+            throw (e.targetException ?: e)
+        }
+    }
+
+    @JvmStatic
+    fun getFieldValue(field: Field, target: Any?): Any? {
+        field.isAccessible = true
+        return field.get(if (Modifier.isStatic(field.modifiers)) null else target)
+    }
+
+    @JvmStatic
+    fun setFieldValue(field: Field, target: Any?, value: Any?) {
+        field.isAccessible = true
+        val coerced = TypeCodec.coerceValue(value, field.type)
+        field.set(if (Modifier.isStatic(field.modifiers)) null else target, coerced)
+    }
+
+    @JvmStatic
+    fun dumpFields(target: Any): Array<Any?> {
+        val out = ArrayList<Any?>()
+        val seen = HashSet<String>()
+        var cur: Class<*>? = target.javaClass
+        while (cur != null && cur != Any::class.java) {
+            for (f in cur.declaredFields) {
+                if (Modifier.isStatic(f.modifiers)) continue
+                if (!seen.add(f.name)) continue
+                f.isAccessible = true
+                out.add(f.name)
+                val v = try {
+                    f.get(target)
+                } catch (t: Throwable) {
+                    "<error: $t>"
+                }
+                out.add(v)
+            }
+            cur = cur.superclass
+        }
+        return out.toTypedArray()
+    }
+
+    @JvmStatic
+    fun describeExecutable(exec: Executable): Array<Any?> {
+        val isCtor = exec is Constructor<*>
+        val name = if (isCtor) "\$init" else (exec as Method).name
+        val retName = if (isCtor) exec.declaringClass.name else (exec as Method).returnType.name
+        val mods = exec.modifiers
+        val isStat = !isCtor && Modifier.isStatic(mods)
+        val ptypes = exec.parameterTypes
+        val out = arrayOfNulls<Any?>(6 + ptypes.size)
+        out[0] = name
+        out[1] = retName
+        out[2] = mods
+        out[3] = isStat
+        out[4] = isCtor
+        out[5] = exec.declaringClass
+        for (i in ptypes.indices) {
+            out[6 + i] = ptypes[i].name
+        }
+        return out
+    }
+
+    @JvmStatic
+    fun describeField(f: Field): Array<Any?> {
+        return arrayOf(
+            f.name,
+            f.type.name,
+            f.modifiers,
+            Modifier.isStatic(f.modifiers),
+            f.declaringClass,
+        )
+    }
+
+    // ==================== Array / Collection / Proxy / Stack ====================
+
+    @JvmStatic
+    fun newArray(typeName: String, len: Int, initItems: Array<Any?>?): Any {
+        val comp = TypeCodec.resolveClass(typeName, null)
+        if (initItems != null) {
+            val arr = JArray.newInstance(comp, initItems.size)
+            for (i in initItems.indices) {
+                JArray.set(arr, i, TypeCodec.coerceValue(initItems[i], comp))
+            }
+            return arr
+        }
+        return JArray.newInstance(comp, len)
+    }
+
+    @JvmStatic
+    fun arrayLength(obj: Any): Int {
+        if (obj.javaClass.isArray) return JArray.getLength(obj)
+        return when (obj) {
+            is Collection<*> -> obj.size
+            is Map<*, *> -> obj.size
+            is CharSequence -> obj.length
+            else -> throw IllegalArgumentException("Object of type ${obj.javaClass.name} has no length (#)")
+        }
+    }
+
+    @JvmStatic
+    fun collectionGet(obj: Any, key: Any?): Any? {
+        if (obj.javaClass.isArray) {
+            val idx = (key as? Number)?.toInt() ?: throw IllegalArgumentException("Array index must be a number")
+            return JArray.get(obj, idx)
+        }
+        if (obj is List<*> && key is Number) {
+            return obj[key.toInt()]
+        }
+        if (obj is Map<*, *>) {
+            return obj[key]
+        }
+        throw IllegalArgumentException("Object ${obj.javaClass.name} is not indexable")
+    }
+
+    @JvmStatic
+    @Suppress("UNCHECKED_CAST")
+    fun collectionSet(obj: Any, key: Any?, value: Any?) {
+        if (obj.javaClass.isArray) {
+            val idx = (key as? Number)?.toInt() ?: throw IllegalArgumentException("Array index must be a number")
+            val comp = obj.javaClass.componentType ?: Any::class.java
+            JArray.set(obj, idx, TypeCodec.coerceValue(value, comp))
+            return
+        }
+        if (obj is MutableList<*> && key is Number) {
+            (obj as MutableList<Any?>)[key.toInt()] = value
+            return
+        }
+        if (obj is MutableMap<*, *>) {
+            (obj as MutableMap<Any?, Any?>)[key] = value
+            return
+        }
+        throw IllegalArgumentException("Object ${obj.javaClass.name} does not support index assignment")
+    }
+
+    @JvmStatic
+    fun createProxy(
+        loader: ClassLoader?,
+        ifaceNames: Array<String>,
+        handlerKeys: Array<String>?,
+        handlerFns: Array<LuaFunctionRef>?,
+        samFallback: LuaFunctionRef?,
+    ): Any {
+        val targetLoader = loader ?: getAppClassLoader()
+        val ifaces = Array(ifaceNames.size) { i ->
+            val cls = TypeCodec.resolveClass(ifaceNames[i], targetLoader)
+            if (!cls.isInterface) throw IllegalArgumentException("${cls.name} is not an interface")
+            cls
+        }
+        val map = HashMap<String, LuaFunctionRef>()
+        if (handlerKeys != null && handlerFns != null) {
+            val n = minOf(handlerKeys.size, handlerFns.size)
+            for (i in 0 until n) {
+                map[handlerKeys[i]] = handlerFns[i]
+            }
+        }
+        return TypeCodec.createProxyInstance(ifaces, targetLoader, map, samFallback)
+    }
+
+    @JvmStatic
+    fun getBacktrace(): Array<String> {
+        val trace = Thread.currentThread().stackTrace
+        // 跳过 getStackTrace / getBacktrace 等框架内部前几帧
+        val out = ArrayList<String>(trace.size)
+        var skipping = true
+        for (ste in trace) {
+            val cls = ste.className
+            if (skipping) {
+                if (cls == "dalvik.system.VMStack" ||
+                    cls == "java.lang.Thread" ||
+                    cls.startsWith("com.kulipai.splyra.bridge.")
+                ) {
+                    continue
+                }
+                skipping = false
+            }
+            out.add(ste.toString())
+        }
+        return out.toTypedArray()
+    }
+
+    @JvmStatic
+    fun backtraceLog(tag: String) {
+        val frames = getBacktrace()
+        val sb = StringBuilder("Java Backtrace (").append(frames.size).append(" frames):")
+        for (f in frames) {
+            sb.append("\n  at ").append(f)
+        }
+        Log.i(tag.ifEmpty { TAG }, sb.toString())
+    }
+
+    @JvmStatic
+    fun xposedInfo(): Array<Any?>? {
+        val xp = JavaHooker.xposed ?: return null
+        return arrayOf(
+            xp.apiVersion,
+            xp.frameworkName,
+            xp.frameworkVersion,
+            xp.frameworkVersionCode,
+            xp.frameworkProperties,
+        )
+    }
+
+    // ==================== Hook / Deoptimize / Origin ====================
+
+    @JvmStatic
+    fun hookExecutable(
+        exec: Executable,
+        hookId: Long,
+        priority: Int,
+        exceptionMode: String?,
+        hookTagId: String?,
+    ): Any {
+        return JavaHooker.installHook(exec, hookId, priority, exceptionMode, hookTagId)
+    }
+
+    @JvmStatic
+    fun unhookHandle(handle: Any) {
+        (handle as XposedInterface.HookHandle).unhook()
+    }
+
+    @JvmStatic
+    fun replaceHookHandle(handle: Any, newHookId: Long): Any {
+        return JavaHooker.replaceHook(handle as XposedInterface.HookHandle, newHookId)
+    }
+
+    @JvmStatic
+    fun deoptimizeExecutable(exec: Executable): Boolean {
+        return JavaHooker.deoptimize(exec)
+    }
+
+    @JvmStatic
+    fun invokeOrigin(exec: Executable, target: Any?, rawArgs: Array<Any?>?): Any? {
+        return JavaHooker.invokeOrigin(exec, target, rawArgs)
+    }
+
+    @JvmStatic
+    fun newTypedValue(kind: String, value: Any?): TypedValue {
+        return TypedValue(kind, value)
+    }
+
+    @JvmStatic
+    fun isInstance(cls: Class<*>, obj: Any?): Boolean {
+        return obj != null && cls.isInstance(obj)
+    }
+
+    @JvmStatic
+    fun objectToString(obj: Any?): String {
+        return obj?.toString() ?: "null"
+    }
+}

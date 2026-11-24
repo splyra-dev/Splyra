@@ -358,6 +358,10 @@ def cmd_repl(args):
     if script:
         if not cmd_push(args):
             return
+    elif package and not getattr(args, "reload", False):
+        # 未传 -l/-s 脚本时清理上次遗留的全局调试脚本，避免在新目标 App 里误执行旧脚本
+        dst = getattr(args, "dest", None) or DEFAULT_REMOTE_LUA
+        run_cmd(f"adb shell rm -f {dst}", capture=True)
 
     if package:
         pkg = resolve_package(package)
@@ -376,7 +380,7 @@ def cmd_repl(args):
                 log_success(f"{pkg} REPL 已连接就绪！")
                 try:
                     err_status, err_msg = send_lua_eval(port, "return require('Sys').lastError()")
-                    if err_status == 0 and err_msg:
+                    if err_status == 0 and err_msg and err_msg.strip() != "nil":
                         log_warn(f"启动脚本报错: {err_msg}")
                 except Exception:
                     pass

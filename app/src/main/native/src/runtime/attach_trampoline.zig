@@ -92,6 +92,70 @@ pub fn setReturnInEnterFrame(frame: *EnterFrame, val: usize) void {
     }
 }
 
+pub fn readFloatArg(frame: *const EnterFrame, idx: usize) f32 {
+    if (idx >= 8) return 0;
+    const raw_q: u128 = if (builtin.cpu.arch == .aarch64) frame.qregs[idx] else frame.xmm[idx];
+    const bits: u32 = @truncate(raw_q);
+    return @bitCast(bits);
+}
+
+pub fn writeFloatArg(frame: *EnterFrame, idx: usize, val: f32) void {
+    if (idx >= 8) return;
+    const bits: u32 = @bitCast(val);
+    if (builtin.cpu.arch == .aarch64) {
+        frame.qregs[idx] = bits;
+    } else {
+        frame.xmm[idx] = bits;
+    }
+}
+
+pub fn readDoubleArg(frame: *const EnterFrame, idx: usize) f64 {
+    if (idx >= 8) return 0;
+    const raw_q: u128 = if (builtin.cpu.arch == .aarch64) frame.qregs[idx] else frame.xmm[idx];
+    const bits: u64 = @truncate(raw_q);
+    return @bitCast(bits);
+}
+
+pub fn writeDoubleArg(frame: *EnterFrame, idx: usize, val: f64) void {
+    if (idx >= 8) return;
+    const bits: u64 = @bitCast(val);
+    if (builtin.cpu.arch == .aarch64) {
+        frame.qregs[idx] = bits;
+    } else {
+        frame.xmm[idx] = bits;
+    }
+}
+
+pub fn readFloatReturn(frame: *const LeaveFrame) f32 {
+    const raw_q: u128 = if (builtin.cpu.arch == .aarch64) frame.qret[0] else frame.xmm[0];
+    const bits: u32 = @truncate(raw_q);
+    return @bitCast(bits);
+}
+
+pub fn writeFloatReturn(frame: *LeaveFrame, val: f32) void {
+    const bits: u32 = @bitCast(val);
+    if (builtin.cpu.arch == .aarch64) {
+        frame.qret[0] = bits;
+    } else {
+        frame.xmm[0] = bits;
+    }
+}
+
+pub fn readDoubleReturn(frame: *const LeaveFrame) f64 {
+    const raw_q: u128 = if (builtin.cpu.arch == .aarch64) frame.qret[0] else frame.xmm[0];
+    const bits: u64 = @truncate(raw_q);
+    return @bitCast(bits);
+}
+
+pub fn writeDoubleReturn(frame: *LeaveFrame, val: f64) void {
+    const bits: u64 = @bitCast(val);
+    if (builtin.cpu.arch == .aarch64) {
+        frame.qret[0] = bits;
+    } else {
+        frame.xmm[0] = bits;
+    }
+}
+
 pub const EnterCallbackFn = *const fn (
     L: ?*lua.lua_State,
     slot_ctx_ref: c_int,

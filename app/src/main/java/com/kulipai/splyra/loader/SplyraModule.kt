@@ -1,6 +1,7 @@
 package com.kulipai.splyra.loader
 
 import android.util.Log
+import com.kulipai.splyra.bridge.JavaBridge
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
 import java.io.File
@@ -57,6 +58,9 @@ class SplyraModule : XposedModule() {
         }
     }
 
+    @Volatile
+    private var engineStarted = false
+
     private external fun nativeStartEngine(scriptBytes: ByteArray, processName: String)
 
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
@@ -66,6 +70,7 @@ class SplyraModule : XposedModule() {
         try {
 
             System.loadLibrary("splyra")
+            JavaBridge.attachModule(this)
 
 
             val mainPkg = param.processName.substringBefore(":")
@@ -80,6 +85,7 @@ class SplyraModule : XposedModule() {
             }
 
             nativeStartEngine(scriptBytes, param.processName)
+            engineStarted = true
 
 //            Log.d(TAG, "Native library loaded in ${param.processName}")
 
@@ -107,22 +113,19 @@ class SplyraModule : XposedModule() {
 
     override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
         super.onPackageLoaded(param)
-//        Log.d(TAG, "onPackageLoaded")
-
-
-
-
+        if (!engineStarted) return
+        JavaBridge.onPackageLoaded(param)
     }
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         super.onPackageReady(param)
-//        Log.d(TAG, "onPackageReady")
-
+        if (!engineStarted) return
+        JavaBridge.onPackageReady(param)
     }
 
     override fun onSystemServerStarting(param: XposedModuleInterface.SystemServerStartingParam) {
         super.onSystemServerStarting(param)
-//        Log.d(TAG, "onSystemServerStarting")
-
+        if (!engineStarted) return
+        JavaBridge.onSystemServerStarting(param)
     }
 }

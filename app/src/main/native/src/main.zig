@@ -11,6 +11,9 @@ const builtins = @import("lua_api/builtins.zig");
 const log_lib = @import("lua_api/log_lib.zig");
 const sys_lib = @import("lua_api/sys_lib.zig");
 const native_lib = @import("lua_api/native_lib.zig");
+const il2cpp_lib = @import("lua_api/il2cpp_lib.zig");
+const java_lib = @import("lua_api/java_lib.zig");
+const ui_lib = @import("lua_api/ui_lib.zig");
 const repl_server = @import("repl/server.zig");
 const memory = @import("memory/mod.zig");
 
@@ -24,6 +27,7 @@ export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeStartEngine(
     process_name: jni.jstring,
 ) callconv(.c) void {
     sys_lib.initJniBridge(env, thiz);
+    java_lib.initJniBridge(env, thiz);
 
     if (process_name != null) {
         if (env.*.*.GetStringUTFChars.?(env, process_name, null)) |c_proc| {
@@ -41,6 +45,9 @@ export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeStartEngine(
     log_lib.register(L);
     sys_lib.register(L);
     native_lib.register(L);
+    il2cpp_lib.register(L);
+    java_lib.register(L);
+    ui_lib.register(L);
     repl_server.start();
 
     if (script_bytes == null) return;
@@ -63,6 +70,81 @@ export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeInvokeMainCallback(
     _ = env;
     _ = cls;
     sys_lib.invokeMainCallback(callback_id);
+}
+
+export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeInvokeHook(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    hook_id: jni.jlong,
+    chain_ctx: jni.jobject,
+) callconv(.c) jni.jobject {
+    _ = cls;
+    return java_lib.onNativeInvokeHook(env, hook_id, chain_ctx);
+}
+
+export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeInvokeProxy(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    callback_id: jni.jlong,
+    method_name: jni.jstring,
+    args: jni.jobjectArray,
+) callconv(.c) jni.jobject {
+    _ = cls;
+    return java_lib.onNativeInvokeProxy(env, callback_id, method_name, args);
+}
+
+export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeReleaseCallback(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    callback_id: jni.jlong,
+) callconv(.c) void {
+    _ = env;
+    _ = cls;
+    java_lib.onNativeReleaseCallback(callback_id);
+}
+
+export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeOnPackageLoaded(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    pkg_name: jni.jstring,
+    is_first: jni.jboolean,
+    default_loader: jni.jobject,
+    app_info: jni.jobject,
+) callconv(.c) void {
+    _ = cls;
+    java_lib.onNativePackageLoaded(env, pkg_name, is_first != 0, default_loader, app_info);
+}
+
+export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeOnPackageReady(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    pkg_name: jni.jstring,
+    is_first: jni.jboolean,
+    loader: jni.jobject,
+    default_loader: jni.jobject,
+    app_info: jni.jobject,
+    app_component_factory: jni.jobject,
+) callconv(.c) void {
+    _ = cls;
+    java_lib.onNativePackageReady(env, pkg_name, is_first != 0, loader, default_loader, app_info, app_component_factory);
+}
+
+export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeOnSystemServerStarting(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    loader: jni.jobject,
+) callconv(.c) void {
+    _ = cls;
+    java_lib.onNativeSystemServerStarting(env, loader);
+}
+
+export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeOnApplicationCreate(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    app: jni.jobject,
+) callconv(.c) void {
+    _ = cls;
+    java_lib.onNativeApplicationCreate(env, app);
 }
 
 // ==================== 2. LSPosed Native 入口 ====================
@@ -120,4 +202,5 @@ test {
     _ = @import("runtime/lua_engine.zig");
     _ = @import("repl/eval.zig");
     _ = memory;
+    _ = @import("il2cpp/mod.zig");
 }

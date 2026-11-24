@@ -850,6 +850,8 @@ const AttachArgsUd = struct {
 const AttachRetvalUd = struct {
     frame: ?*attach_trampoline.LeaveFrame,
     snapshot: usize,
+    f32_snap: f32 = 0,
+    f64_snap: f64 = 0,
 };
 
 fn valueToUsize(L: ?*lua.lua_State, idx: c_int) usize {
@@ -913,6 +915,22 @@ fn l_attach_args_index(L: ?*lua.lua_State) callconv(.c) c_int {
             lua.lua_pushcfunction(L, l_attach_args_cstr);
             return 1;
         }
+        if (std.mem.eql(u8, key, "getFloat")) {
+            lua.lua_pushcfunction(L, l_attach_args_get_float);
+            return 1;
+        }
+        if (std.mem.eql(u8, key, "setFloat")) {
+            lua.lua_pushcfunction(L, l_attach_args_set_float);
+            return 1;
+        }
+        if (std.mem.eql(u8, key, "getDouble")) {
+            lua.lua_pushcfunction(L, l_attach_args_get_double);
+            return 1;
+        }
+        if (std.mem.eql(u8, key, "setDouble")) {
+            lua.lua_pushcfunction(L, l_attach_args_set_double);
+            return 1;
+        }
     }
     lua.lua_pushnil(L);
     return 1;
@@ -970,6 +988,60 @@ fn l_attach_args_cstr(L: ?*lua.lua_State) callconv(.c) c_int {
     };
     lua.lua_pushlstring(L, s.ptr, s.len);
     return 1;
+}
+
+fn l_attach_args_get_float(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkAttachArgs(L) orelse return 0;
+    const frame = ud.frame orelse {
+        lua.lua_pushnil(L);
+        return 1;
+    };
+    const idx = lua.luaL_checkinteger(L, 2);
+    if (idx < 0 or idx >= 8) {
+        lua.lua_pushnil(L);
+        return 1;
+    }
+    lua.lua_pushnumber(L, @floatCast(attach_trampoline.readFloatArg(frame, @intCast(idx))));
+    return 1;
+}
+
+fn l_attach_args_set_float(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkAttachArgs(L) orelse return 0;
+    const frame = ud.frame orelse return lua.luaL_error(L, "AttachArgs expired outside onEnter");
+    const idx = lua.luaL_checkinteger(L, 2);
+    if (idx < 0 or idx >= 8) {
+        return lua.luaL_error(L, "float arg index out of range (0..7)");
+    }
+    const val: f32 = @floatCast(lua.luaL_checknumber(L, 3));
+    attach_trampoline.writeFloatArg(frame, @intCast(idx), val);
+    return 0;
+}
+
+fn l_attach_args_get_double(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkAttachArgs(L) orelse return 0;
+    const frame = ud.frame orelse {
+        lua.lua_pushnil(L);
+        return 1;
+    };
+    const idx = lua.luaL_checkinteger(L, 2);
+    if (idx < 0 or idx >= 8) {
+        lua.lua_pushnil(L);
+        return 1;
+    }
+    lua.lua_pushnumber(L, attach_trampoline.readDoubleArg(frame, @intCast(idx)));
+    return 1;
+}
+
+fn l_attach_args_set_double(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkAttachArgs(L) orelse return 0;
+    const frame = ud.frame orelse return lua.luaL_error(L, "AttachArgs expired outside onEnter");
+    const idx = lua.luaL_checkinteger(L, 2);
+    if (idx < 0 or idx >= 8) {
+        return lua.luaL_error(L, "float arg index out of range (0..7)");
+    }
+    const val: f64 = lua.luaL_checknumber(L, 3);
+    attach_trampoline.writeDoubleArg(frame, @intCast(idx), val);
+    return 0;
 }
 
 fn l_retval_tostring(L: ?*lua.lua_State) callconv(.c) c_int {
@@ -1041,6 +1113,38 @@ fn l_retval_hex(L: ?*lua.lua_State) callconv(.c) c_int {
     return log_lib.l_hex(L);
 }
 
+fn l_retval_to_float(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkAttachRetval(L) orelse return 0;
+    const v: f32 = if (ud.frame) |f| attach_trampoline.readFloatReturn(f) else ud.f32_snap;
+    lua.lua_pushnumber(L, @floatCast(v));
+    return 1;
+}
+
+fn l_retval_to_double(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkAttachRetval(L) orelse return 0;
+    const v: f64 = if (ud.frame) |f| attach_trampoline.readDoubleReturn(f) else ud.f64_snap;
+    lua.lua_pushnumber(L, v);
+    return 1;
+}
+
+fn l_retval_replace_float(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkAttachRetval(L) orelse return 0;
+    const frame = ud.frame orelse return lua.luaL_error(L, "AttachRetval expired outside onLeave");
+    const v: f32 = @floatCast(lua.luaL_checknumber(L, 2));
+    attach_trampoline.writeFloatReturn(frame, v);
+    ud.f32_snap = v;
+    return 0;
+}
+
+fn l_retval_replace_double(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkAttachRetval(L) orelse return 0;
+    const frame = ud.frame orelse return lua.luaL_error(L, "AttachRetval expired outside onLeave");
+    const v: f64 = lua.luaL_checknumber(L, 2);
+    attach_trampoline.writeDoubleReturn(frame, v);
+    ud.f64_snap = v;
+    return 0;
+}
+
 fn ensureAttachMetatables(L: ?*lua.lua_State) void {
     if (lua.luaL_newmetatable(L, ATTACH_ARGS_MT_NAME) != 0) {
         const mt = lua.lua_gettop(L);
@@ -1061,9 +1165,13 @@ fn ensureAttachMetatables(L: ?*lua.lua_State) void {
         const Reg = struct { name: [*:0]const u8, func: lua.lua_CFunction };
         const methods = [_]Reg{
             .{ .name = "replace", .func = l_retval_replace },
+            .{ .name = "replaceFloat", .func = l_retval_replace_float },
+            .{ .name = "replaceDouble", .func = l_retval_replace_double },
             .{ .name = "toPtr", .func = l_retval_to_ptr },
             .{ .name = "toInt", .func = l_retval_to_int },
             .{ .name = "toInt32", .func = l_retval_to_int32 },
+            .{ .name = "toFloat", .func = l_retval_to_float },
+            .{ .name = "toDouble", .func = l_retval_to_double },
             .{ .name = "isNull", .func = l_retval_is_null },
             .{ .name = "addr", .func = l_retval_tostring },
             .{ .name = "readCString", .func = l_retval_read_cstr },
@@ -1206,7 +1314,12 @@ fn onAttachLeaveLua(
 
     const raw_ud = lua.lua_newuserdata(L, @sizeOf(AttachRetvalUd)) orelse return;
     const ret_ud: *AttachRetvalUd = @ptrCast(@alignCast(raw_ud));
-    ret_ud.* = .{ .frame = frame, .snapshot = frame.ret[0] };
+    ret_ud.* = .{
+        .frame = frame,
+        .snapshot = frame.ret[0],
+        .f32_snap = attach_trampoline.readFloatReturn(frame),
+        .f64_snap = attach_trampoline.readDoubleReturn(frame),
+    };
     defer ret_ud.frame = null;
 
     _ = lua.luaL_getmetatable(L, ATTACH_RETVAL_MT_NAME);

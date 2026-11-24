@@ -22,6 +22,9 @@ pub extern fn pthread_detach(thread: usize) callconv(.c) c_int;
 
 // ==================== POSIX Socket & File & Memory ====================
 pub const O_RDONLY: c_int = 0;
+pub const O_WRONLY: c_int = 1;
+pub const O_CREAT: c_int = 0o100;
+pub const O_TRUNC: c_int = 0o1000;
 pub const MS_ASYNC: c_int = 1;
 
 pub extern fn socket(domain: c_int, sock_type: c_int, protocol: c_int) callconv(.c) c_int;
@@ -29,6 +32,7 @@ pub extern fn bind(sockfd: c_int, addr: *const anyopaque, addrlen: u32) callconv
 pub extern fn listen(sockfd: c_int, backlog: c_int) callconv(.c) c_int;
 pub extern fn open(pathname: [*:0]const u8, flags: c_int, ...) callconv(.c) c_int;
 pub extern fn read(fd: c_int, buf: [*]u8, count: usize) callconv(.c) isize;
+pub extern fn write(fd: c_int, buf: [*]const u8, count: usize) callconv(.c) isize;
 pub extern fn close(fd: c_int) callconv(.c) c_int;
 pub extern fn mprotect(addr: *anyopaque, len: usize, prot: c_int) callconv(.c) c_int;
 pub extern fn msync(addr: *anyopaque, len: usize, flags: c_int) callconv(.c) c_int;
