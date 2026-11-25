@@ -10,20 +10,33 @@ import subprocess
 import argparse
 import time
 import re
+import shutil
 import socket
 import struct
+import tempfile
 import threading
 from collections import deque
 
 MODULE_PKG = "com.kulipai.splyra"
 RECEIVER = f"{MODULE_PKG}/.cli.CliReceiver"
 DEFAULT_REMOTE_LUA = "/data/local/tmp/a.lua"
+DEFAULT_REMOTE_LUAC = "/data/local/tmp/a.luac"
 DEFAULT_LOG_TAGS = ["Splyra"]
 DEFAULT_REPL_PORT = 27042
+LUAJIT_BC_MAGIC = b"\x1bLJ"
 
 
-def default_remote_path(pkg=None):
-    return f"/data/local/tmp/splyra_{pkg}.lua" if pkg else DEFAULT_REMOTE_LUA
+def is_bytecode_script(path, raw_bytes=None):
+    if raw_bytes is not None and raw_bytes.startswith(LUAJIT_BC_MAGIC):
+        return True
+    return path.lower().endswith(".luac")
+
+
+def default_remote_path(pkg=None, is_luac=False):
+    ext = "luac" if is_luac else "lua"
+    return f"/data/local/tmp/splyra_{pkg}.{ext}" if pkg else (
+        DEFAULT_REMOTE_LUAC if is_luac else DEFAULT_REMOTE_LUA
+    )
 
 
 class Color:
@@ -128,7 +141,7 @@ def recv_exact(sock, n):
 
 
 def _send_once(port, lua_code):
-    payload = lua_code.encode("utf-8")
+    payload = lua_code if isinstance(lua_code, (bytes, bytearray)) else lua_code.encode("utf-8")
     with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
         sock.sendall(struct.pack("<I", len(payload)) + payload)
 
@@ -209,19 +222,130 @@ def cmd_scope(args):
             log_success(res)
 
 
+def find_luajit_bin():
+    luajit_bin = os.environ.get("LUAJIT_BIN") or shutil.which("luajit")
+    if not luajit_bin:
+        log_error(
+            "未找到宿主机 `luajit` 命令（或 LUAJIT_BIN 环境变量）。\n"
+            "    请先安装标准 LuaJIT（如 `sudo pacman -S luajit` / `sudo apt install luajit` / `brew install luajit`）。"
+        )
+        sys.exit(1)
+    return luajit_bin
+
+
+def compile_lua_to_luac(src_path, dst_path, arch="64", keep_debug=False):
+    """使用标准 LuaJIT (`luajit -b`) 将 .lua 编译为 .luac 字节码"""
+    if not os.path.exists(src_path):
+        log_error(f"源文件不存在: {src_path}")
+        sys.exit(1)
+
+    luajit_bin = find_luajit_bin()
+    mode = "-bg" if keep_debug else "-bs"
+
+    dst_dir = os.path.dirname(os.path.abspath(dst_path))
+    if dst_dir:
+        os.makedirs(dst_dir, exist_ok=True)
+
+    if arch == "64":
+        res = subprocess.run(
+            [luajit_bin, mode + "X", src_path, dst_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode != 0:
+            # 兼容不支持 -X 参数的旧版 LuaJIT
+            res = subprocess.run(
+                [luajit_bin, mode, src_path, dst_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+    else:
+        res = subprocess.run(
+            [luajit_bin, mode + "W", src_path, dst_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    if res.returncode != 0:
+        err = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
+        log_error(f"LuaJIT 编译 ({arch}-bit) 失败:\n{err}")
+        sys.exit(1)
+
+    with open(dst_path, "rb") as f:
+        raw = f.read()
+    if len(raw) < 5 or not raw.startswith(LUAJIT_BC_MAGIC):
+        log_error(f"生成的字节码头部异常: {raw[:8]!r}")
+        sys.exit(1)
+
+    is_fr2 = (raw[4] & 0x08) != 0
+    if arch == "64" and not is_fr2:
+        log_warn("当前宿主机的 `luajit` 生成了 32 位 (FR2=0) 字节码，与 --arch 64 不匹配，请在 64 位 LuaJIT 下编译！")
+    elif arch == "32" and is_fr2:
+        log_warn("当前宿主机的 `luajit` 生成了 64 位 (FR2=1) 字节码，与 --arch 32 不匹配！")
+
+    return len(raw)
+
+
+def cmd_compile(args):
+    """离线使用标准 `luajit -b` 编译 .lua 为 .luac 字节码"""
+    src = args.input
+    dst = args.output or (os.path.splitext(src)[0] + ".luac")
+    size = compile_lua_to_luac(
+        src,
+        dst,
+        arch=args.arch,
+        keep_debug=args.keep_debug,
+    )
+    log_success(f"编译完成: {src} -> {dst} ({args.arch}-bit LuaJIT bytecode, {size}B)")
+
+
 def cmd_push(args):
     """仅推送脚本"""
     src = args.script
     if not os.path.exists(src):
         log_error(f"本地脚本不存在: {src}")
         return False
+
+    with open(src, "rb") as f:
+        head = f.read(4)
+    already_bc = is_bytecode_script(src, head)
+    want_luac = getattr(args, "luac", False) and not already_bc
+    is_luac = already_bc or want_luac
+
     pkg = resolve_package(getattr(args, "package", None))
-    dst = getattr(args, "dest", None) or default_remote_path(pkg)
-    log_info(f"推送脚本: {src} -> {dst}")
-    run_cmd(f"adb push {src} {dst}")
-    run_cmd(f"adb shell chmod 777 {dst}")
-    log_success("推送完成 (777 权限已就绪)")
-    return True
+    custom_dest = getattr(args, "dest", None)
+    dst = custom_dest or default_remote_path(pkg, is_luac=is_luac)
+
+    tmp_luac = None
+    push_src = src
+    try:
+        if want_luac:
+            tmpf = tempfile.NamedTemporaryFile(prefix="splyra_push_", suffix=".luac", delete=False)
+            tmp_luac = tmpf.name
+            tmpf.close()
+            arch = getattr(args, "arch", "64")
+            size = compile_lua_to_luac(src, tmp_luac, arch=arch)
+            log_info(f"已编译为 {arch}-bit LuaJIT .luac ({size}B)")
+            push_src = tmp_luac
+
+        log_info(f"推送脚本: {src} -> {dst}")
+        run_cmd(f"adb push '{push_src}' '{dst}'")
+        run_cmd(f"adb shell chmod 777 '{dst}'")
+        if not custom_dest:
+            stale = default_remote_path(pkg, is_luac=not is_luac)
+            if stale != dst:
+                run_cmd(f"adb shell rm -f '{stale}'")
+        log_success("推送完成 (777 权限已就绪)")
+        return True
+    finally:
+        if tmp_luac and os.path.exists(tmp_luac):
+            try:
+                os.unlink(tmp_luac)
+            except OSError:
+                pass
 
 
 def build_logcat_cmd(tags, tail_lines=None):
@@ -312,6 +436,28 @@ def cmd_run(args):
         cmd_log(args, proc)
 
 
+def read_script_payload(fpath, compile_luac=False, arch="64"):
+    """读取本地 .lua 或 .luac 脚本（按需编译为标准 LuaJIT 字节码）返回 utf-8 str 或 bytes"""
+    with open(fpath, "rb") as f:
+        raw = f.read()
+    if is_bytecode_script(fpath, raw):
+        return raw
+    if compile_luac:
+        tmpf = tempfile.NamedTemporaryFile(prefix="splyra_eval_", suffix=".luac", delete=False)
+        tmp_path = tmpf.name
+        tmpf.close()
+        try:
+            compile_lua_to_luac(fpath, tmp_path, arch=arch)
+            with open(tmp_path, "rb") as ef:
+                return ef.read()
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return raw.decode("utf-8")
+
+
 def cmd_eval(args):
     """单次向目标进程发送一段 Lua 代码或本地文件立即执行"""
     port = args.port
@@ -324,8 +470,11 @@ def cmd_eval(args):
         if not os.path.exists(args.file):
             log_error(f"本地文件不存在: {args.file}")
             return
-        with open(args.file, "r", encoding="utf-8") as f:
-            code = f.read()
+        code = read_script_payload(
+            args.file,
+            compile_luac=getattr(args, "luac", False),
+            arch=getattr(args, "arch", "64"),
+        )
     else:
         code = args.code
 
@@ -378,7 +527,8 @@ def cmd_repl(args):
     elif pkg and not getattr(args, "reload", False):
         # 未传 -l/-s 脚本时写入空脚本占位，避免误执行全局 /data/local/tmp/a.lua 且不覆盖其他包脚本
         dst = getattr(args, "dest", None) or default_remote_path(pkg)
-        run_cmd(f'adb shell ": > {dst} && chmod 777 {dst}"', capture=True)
+        stale_luac = default_remote_path(pkg, is_luac=True)
+        run_cmd(f"adb shell ': > {dst} && chmod 777 {dst} && rm -f {stale_luac}'", capture=True)
 
     if pkg:
         if getattr(args, "reload", False):
@@ -480,7 +630,7 @@ def cmd_repl(args):
             if cmd == ".help":
                 with io_lock:
                     print(
-                        "  .file <path>   读取本地 .lua 文件并在目标进程立刻执行\n"
+                        "  .file <path>   读取本地 .lua/.luac 文件并在目标进程立刻执行\n"
                         "  .log [n]       显示最近 n 条 Splyra 日志（默认 30 条）\n"
                         "  .reload [pkg]  触发 API 102 热重载\n"
                         "  .exit          退出交互终端\n"
@@ -508,8 +658,11 @@ def cmd_repl(args):
                 if not os.path.exists(fpath):
                     log_error(f"文件不存在: {fpath}")
                     continue
-                with open(fpath, "r", encoding="utf-8") as f:
-                    cmd = f.read()
+                cmd = read_script_payload(
+                    fpath,
+                    compile_luac=getattr(args, "luac", False),
+                    arch=getattr(args, "arch", "64"),
+                )
             elif cmd.startswith(".reload"):
                 parts = cmd.split(maxsplit=1)
                 pkg = resolve_package(parts[1]) if len(parts) > 1 else None
@@ -550,14 +703,14 @@ def cmd_repl(args):
 # ==================== 主入口 ====================
 
 def main():
-    ensure_device()
-
     parser = argparse.ArgumentParser(
         prog="splyra",
         description=f"{Color.BOLD}Splyra CLI{Color.RESET} - Android Native + LuaJIT 动态 Hook & 交互式调试工具",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""常用示例:
   splyra -p 0x9 -s a.lua        推送到 splyra_<pkg>.lua，重启 0x9 并监听 Splyra 日志
+  splyra -p 0x9 -s a.lua -b     编译为标准 LuaJIT .luac 字节码并推送运行 (加快加载)
+  splyra compile a.lua          离线编译 a.lua -> a.luac (默认 64 位，32 位加 --arch 32)
   splyra -p 0x9 -s a.lua -r     推送脚本并使用 API 102 热重载 (不杀 App)
   splyra eval -p 0x9 "return 1 + 1"  按进程 IPC 套接字向目标发送一行 Lua 代码执行
   splyra repl -p 0x9            进入按包隔离的交互式 Lua 终端 (@splyra_ipc_<pkg>)
@@ -568,11 +721,13 @@ def main():
     )
 
     parser.add_argument("-p", "--package", help="目标应用包名 (支持 0x8, 0x9, 0xa, 0xb 等别名)")
-    parser.add_argument("-s", "-l", "--script", "--lua", help="本地 Lua 脚本路径")
+    parser.add_argument("-s", "-l", "--script", "--lua", help="本地 Lua/.luac 脚本路径")
+    parser.add_argument("-b", "--luac", action="store_true", help="推送/执行前自动用 luajit -b 编译为 .luac 字节码")
+    parser.add_argument("--arch", choices=["64", "32"], default="64", help="字节码目标位宽 (默认: 64)")
     parser.add_argument("-r", "--reload", action="store_true", help="使用 API 102 热重载模式")
     parser.add_argument("-e", "--eval", dest="top_eval", help="直接发送一段 Lua 代码在目标进程运行")
     parser.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help=f"REPL 本地转发端口 (默认: {DEFAULT_REPL_PORT})")
-    parser.add_argument("--dest", help=f"推送路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua，无包名时为 {DEFAULT_REMOTE_LUA})")
+    parser.add_argument("--dest", help=f"推送路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua/.luac，无包名时为 {DEFAULT_REMOTE_LUA})")
     parser.add_argument("--no-log", action="store_true", help="启动后不自动追踪日志")
     parser.add_argument("--no-clear", action="store_true", help="启动时不清空旧 logcat")
     parser.add_argument("-c", "--clear", action="store_true", help="清空 logcat")
@@ -580,11 +735,19 @@ def main():
 
     subparsers = parser.add_subparsers(dest="subcommand", help="子命令")
 
-    p_run = subparsers.add_parser("run", help="启动应用并运行 Lua 脚本")
+    p_compile = subparsers.add_parser("compile", help="离线使用 `luajit -b` 编译 .lua 为 .luac 字节码")
+    p_compile.add_argument("input", help="输入 .lua 源文件路径")
+    p_compile.add_argument("-o", "--output", help="输出 .luac 文件路径 (默认: <input>.luac)")
+    p_compile.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="目标字节码位宽 (默认: 64)")
+    p_compile.add_argument("--keep-debug", action="store_true", help="保留字节码调试行号信息 (默认 strip)")
+
+    p_run = subparsers.add_parser("run", help="启动应用并运行 Lua/.luac 脚本")
     p_run.add_argument("package", nargs="?", help="目标包名")
-    p_run.add_argument("script", nargs="?", help="本地 Lua 脚本")
+    p_run.add_argument("script", nargs="?", help="本地 Lua/.luac 脚本")
     p_run.add_argument("-p", "--package-opt", dest="package", help="目标包名")
-    p_run.add_argument("-s", "-l", "--script-opt", dest="script", help="本地 Lua 脚本")
+    p_run.add_argument("-s", "-l", "--script-opt", dest="script", help="本地 Lua/.luac 脚本")
+    p_run.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="推送前编译为 .luac 字节码")
+    p_run.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认: 64)")
     p_run.add_argument("-r", "--reload", action="store_true", help="热重载模式")
     p_run.add_argument("--no-log", action="store_true", help="不跟踪日志")
     p_run.add_argument("-t", "--tag", help="日志 Tag")
@@ -599,31 +762,44 @@ def main():
     p_scope.add_argument("target_package", nargs="?", help="包名")
 
     p_push = subparsers.add_parser("push", help="仅推送本地脚本到手机端")
-    p_push.add_argument("script", help="本地 Lua 脚本路径")
-    p_push.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名（用于默认路径 /data/local/tmp/splyra_<pkg>.lua）")
-    p_push.add_argument("--dest", help=f"手机端目标路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua，无包名时为 {DEFAULT_REMOTE_LUA})")
+    p_push.add_argument("script", help="本地 Lua/.luac 脚本路径")
+    p_push.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名（用于默认路径 /data/local/tmp/splyra_<pkg>.lua/.luac）")
+    p_push.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="推送前编译为 .luac 字节码")
+    p_push.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认: 64)")
+    p_push.add_argument("--dest", help=f"手机端目标路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua/.luac，无包名时为 {DEFAULT_REMOTE_LUA})")
 
     p_log = subparsers.add_parser("log", help="监听日志输出")
     p_log.add_argument("-c", "--clear", action="store_true", help="清空历史日志")
     p_log.add_argument("-t", "--tag", help="日志 Tag (逗号分隔)")
 
-    p_eval = subparsers.add_parser("eval", help="单次执行 Lua 代码或文件")
+    p_eval = subparsers.add_parser("eval", help="单次执行 Lua 代码或脚本/.luac 文件")
     p_eval.add_argument("code", nargs="?", help="Lua 代码字符串")
     p_eval.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名")
-    p_eval.add_argument("-f", "--file", help="本地 Lua 文件路径")
+    p_eval.add_argument("-f", "--file", help="本地 Lua 或 .luac 文件路径")
+    p_eval.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="对 -f 指定文件先编译为 .luac 再发送")
+    p_eval.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认: 64)")
     p_eval.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help="REPL 本地转发端口")
 
     p_repl = subparsers.add_parser("repl", help="进入类似 Frida 的交互式 Lua 终端")
     p_repl.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名 (支持别名，自动拉起)")
-    p_repl.add_argument("-s", "-l", "--script", "--lua", default=argparse.SUPPRESS, help="进入 REPL 前先推送 Lua 脚本")
+    p_repl.add_argument("-s", "-l", "--script", "--lua", default=argparse.SUPPRESS, help="进入 REPL 前先推送 Lua/.luac 脚本")
+    p_repl.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="推送前编译为 .luac 字节码")
+    p_repl.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认: 64)")
     p_repl.add_argument("-r", "--reload", action="store_true", default=argparse.SUPPRESS, help="使用 API 102 热重载模式")
-    p_repl.add_argument("--dest", default=argparse.SUPPRESS, help=f"脚本推送路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua，无包名时为 {DEFAULT_REMOTE_LUA})")
+    p_repl.add_argument("--dest", default=argparse.SUPPRESS, help=f"脚本推送路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua/.luac，无包名时为 {DEFAULT_REMOTE_LUA})")
     p_repl.add_argument("--no-log", action="store_true", default=argparse.SUPPRESS, help="关闭 REPL 实时后台日志输出")
     p_repl.add_argument("--no-clear", action="store_true", default=argparse.SUPPRESS, help="启动时不清空旧 logcat")
     p_repl.add_argument("-t", "--tag", default=argparse.SUPPRESS, help="日志 Tag (逗号分隔)")
     p_repl.add_argument("--port", type=int, default=argparse.SUPPRESS, help="REPL 端口")
 
     args = parser.parse_args()
+
+    if args.subcommand == "compile":
+        cmd_compile(args)
+        return
+
+    if args.subcommand in ("info", "reload", "scope", "push", "log", "run", "eval", "repl") or args.top_eval or args.package or args.script:
+        ensure_device()
 
     if args.subcommand == "info":
         cmd_info(args)

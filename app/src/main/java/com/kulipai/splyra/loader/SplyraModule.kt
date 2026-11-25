@@ -30,6 +30,16 @@ class SplyraModule : XposedModule() {
         private const val TAG = "Splyra"
 
         private const val DEBUG_LUA_PATH = "/data/local/tmp/a.lua"
+        private const val DEBUG_LUAC_PATH = "/data/local/tmp/a.luac"
+
+        private fun readFirstExisting(vararg paths: String): ByteArray? {
+            for (path in paths) {
+                if (File(path).exists()) {
+                    return read(path)
+                }
+            }
+            return null
+        }
 
         @JvmStatic
         private external fun nativeInvokeMainCallback(callbackId: Int)
@@ -62,6 +72,18 @@ class SplyraModule : XposedModule() {
 
     private external fun nativeStartEngine(scriptBytes: ByteArray, processName: String)
 
+    private fun readRemoteScript(mainPkg: String): ByteArray? {
+        for (name in arrayOf("scripts/$mainPkg.luac", "scripts/$mainPkg.lua")) {
+            try {
+                openRemoteFile(name).use { pfd ->
+                    return java.io.FileInputStream(pfd.fileDescriptor).readBytes()
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         super.onModuleLoaded(param)
         Log.d(TAG, "onModuleLoaded ${param.processName}")
@@ -73,19 +95,14 @@ class SplyraModule : XposedModule() {
 
 
             val mainPkg = param.processName.substringBefore(":")
-            val scriptBytes = try {
-                openRemoteFile("scripts/$mainPkg.lua").use { pfd ->
-                    java.io.FileInputStream(pfd.fileDescriptor).readBytes()
-                }
-            } catch (_: Exception) {
+            val scriptBytes = readRemoteScript(mainPkg) ?: run {
                 Log.d(TAG, "DEBUG MODE>>")
-
-                val pkgDebugPath = "/data/local/tmp/splyra_$mainPkg.lua"
-                if (File(pkgDebugPath).exists()) {
-                    read(pkgDebugPath)
-                } else {
-                    read(DEBUG_LUA_PATH)
-                }
+                readFirstExisting(
+                    "/data/local/tmp/splyra_$mainPkg.luac",
+                    "/data/local/tmp/splyra_$mainPkg.lua",
+                    DEBUG_LUAC_PATH,
+                    DEBUG_LUA_PATH,
+                ) ?: byteArrayOf()
             }
 
             nativeStartEngine(scriptBytes, param.processName)

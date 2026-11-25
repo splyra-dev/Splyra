@@ -1,6 +1,10 @@
 const std = @import("std");
 const lua = @import("../head/luajit.zig");
 
+fn isLuaJitBytecode(code: []const u8) bool {
+    return code.len >= 3 and code[0] == 0x1b and code[1] == 'L' and code[2] == 'J';
+}
+
 // 只收集“当前正在执行 REPL 命令的线程”里产生的 print() 输出，
 // 避免后台其他线程触发的 Hook 日志混进命令行终端里。
 threadlocal var tl_capture_buf: ?*std.ArrayList(u8) = null;
@@ -29,14 +33,16 @@ pub fn evalLuaCode(L: ?*lua.lua_State, allocator: std.mem.Allocator, code: []con
     defer lua.lua_settop(L, top_before);
 
     var loaded = false;
-    if (std.fmt.allocPrint(allocator, "return {s}", .{code})) |expr_code| {
-        defer allocator.free(expr_code);
-        if (lua.luaL_loadbuffer(L, expr_code.ptr, expr_code.len, "=repl") == lua.LUA_OK) {
-            loaded = true;
-        } else {
-            lua.lua_settop(L, top_before);
-        }
-    } else |_| {}
+    if (!isLuaJitBytecode(code)) {
+        if (std.fmt.allocPrint(allocator, "return {s}", .{code})) |expr_code| {
+            defer allocator.free(expr_code);
+            if (lua.luaL_loadbuffer(L, expr_code.ptr, expr_code.len, "=repl") == lua.LUA_OK) {
+                loaded = true;
+            } else {
+                lua.lua_settop(L, top_before);
+            }
+        } else |_| {}
+    }
 
     if (!loaded) {
         if (lua.luaL_loadbuffer(L, code.ptr, code.len, "=repl") != lua.LUA_OK) {
