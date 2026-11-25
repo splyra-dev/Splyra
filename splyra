@@ -6,15 +6,18 @@ Splyra CLI (splyra) - Android Native + LuaJIT Dynamic Hook & REPL Tool
 
 import os
 import sys
+import json
 import subprocess
 import argparse
 import time
 import re
+import shlex
 import shutil
 import socket
 import struct
 import tempfile
 import threading
+from datetime import datetime
 from collections import deque
 
 MODULE_PKG = "com.kulipai.splyra"
@@ -24,6 +27,46 @@ DEFAULT_REMOTE_LUAC = "/data/local/tmp/a.luac"
 DEFAULT_LOG_TAGS = ["Splyra"]
 DEFAULT_REPL_PORT = 27042
 LUAJIT_BC_MAGIC = b"\x1bLJ"
+
+# 包名与匹配词校验规则（杜绝 shell 注入并给出清晰报错）
+FULL_PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+SAFE_QUERY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+# 单次 CLI 调用内缓存，避免重复 ADB 往返或重复打印自动匹配提示
+_PKG_RESOLVE_CACHE = {}
+_SCOPE_CACHE = None
+_INSTALLED_CACHE = None
+_SU_AVAILABLE_CACHE = None
+_JSON_MODE = False
+
+
+def reset_runtime_caches():
+    global _SCOPE_CACHE, _INSTALLED_CACHE, _SU_AVAILABLE_CACHE, _JSON_MODE
+    _PKG_RESOLVE_CACHE.clear()
+    _SCOPE_CACHE = None
+    _INSTALLED_CACHE = None
+    _SU_AVAILABLE_CACHE = None
+    _JSON_MODE = False
+
+
+def set_json_mode(enabled):
+    global _JSON_MODE
+    _JSON_MODE = bool(enabled)
+
+
+def emit_json(payload, exit_code=0):
+    print(json.dumps(payload, ensure_ascii=False))
+    if exit_code:
+        sys.exit(exit_code)
+
+
+def try_parse_json(text):
+    if text == "":
+        return None
+    try:
+        return json.loads(text)
+    except Exception:
+        return text
 
 
 def is_bytecode_script(path, raw_bytes=None):
@@ -49,81 +92,230 @@ class Color:
     RESET = "\033[0m"
 
 
+def _log_stream():
+    return sys.stderr if _JSON_MODE else sys.stdout
+
+
 def log_info(msg):
-    print(f"{Color.CYAN}[*]{Color.RESET} {msg}")
+    print(f"{Color.CYAN}[*]{Color.RESET} {msg}", file=_log_stream())
 
 
 def log_success(msg):
-    print(f"{Color.GREEN}[+]{Color.RESET} {msg}")
+    print(f"{Color.GREEN}[+]{Color.RESET} {msg}", file=_log_stream())
 
 
 def log_warn(msg):
-    print(f"{Color.YELLOW}[!]{Color.RESET} {msg}")
+    print(f"{Color.YELLOW}[!]{Color.RESET} {msg}", file=_log_stream())
 
 
 def log_error(msg):
-    print(f"{Color.RED}[-]{Color.RESET} {msg}")
+    print(f"{Color.RED}[-]{Color.RESET} {msg}", file=_log_stream())
 
 
-def run_cmd(cmd, capture=True, check=True):
-    if capture:
-        res = subprocess.run(
-            cmd, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-        )
-        if check and res.returncode != 0:
-            return None, res.stderr.strip()
-        return res.stdout.strip(), res.stderr.strip()
-    return subprocess.run(cmd, shell=True).returncode
+def abort_cli(msg, exit_code=1):
+    if _JSON_MODE:
+        emit_json({"ok": False, "error": msg}, exit_code=exit_code)
+    log_error(msg)
+    sys.exit(exit_code)
+
+
+# ==================== 安全命令执行层（禁用 shell=True） ====================
+
+def run_argv(argv, capture=True, check=True, timeout=None):
+    try:
+        if capture:
+            res = subprocess.run(
+                list(argv),
+                shell=False,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+            )
+            if check and res.returncode != 0:
+                return None, res.stderr.strip() or res.stdout.strip()
+            return res.stdout.strip(), res.stderr.strip()
+        return subprocess.run(list(argv), shell=False, timeout=timeout).returncode
+    except FileNotFoundError as e:
+        if capture:
+            return None, str(e)
+        return 127
+    except subprocess.TimeoutExpired:
+        if capture:
+            return None, f"command timed out after {timeout}s"
+        return 124
+
+
+def adb_cmd(*args, capture=True, check=True, timeout=None):
+    return run_argv(["adb", *[str(a) for a in args]], capture=capture, check=check, timeout=timeout)
+
+
+def adb_shell_argv(*args, capture=True, check=True, timeout=None):
+    remote_cmd = " ".join(shlex.quote(str(a)) for a in args)
+    return adb_cmd("shell", remote_cmd, capture=capture, check=check, timeout=timeout)
+
+
+def adb_shell_script(script, capture=True, check=True, timeout=None):
+    """在远端 sh 中执行已显式经 shlex.quote 转义过的多条脚本语句"""
+    return adb_cmd("shell", script, capture=capture, check=check, timeout=timeout)
+
+
+def has_su():
+    global _SU_AVAILABLE_CACHE
+    if _SU_AVAILABLE_CACHE is not None:
+        return _SU_AVAILABLE_CACHE
+    out, _ = adb_shell_argv("su", "-c", "id", check=True, timeout=5)
+    _SU_AVAILABLE_CACHE = bool(out and "uid=0" in out)
+    return _SU_AVAILABLE_CACHE
+
+
+def adb_shell_su_script(script, capture=True, check=True, timeout=None):
+    return adb_shell_argv("su", "-c", script, capture=capture, check=check, timeout=timeout)
 
 
 def ensure_device():
-    out, _ = run_cmd("adb get-state")
+    out, _ = adb_cmd("get-state")
     if out != "device":
-        log_error("未检测到已连接的 Android 设备，请检查 adb 连接！")
-        sys.exit(1)
+        abort_cli("未检测到已连接的 Android 设备，请检查 adb 连接（可运行 `./splyra doctor` 排查）！")
 
 
-def resolve_package(pkg):
-    if not pkg:
-        return None
-    aliases = {
-        "0x8": "com.ad2001.frida0x8",
-        "0x9": "com.ad2001.a0x9",
-        "0xa": "com.ad2001.frida0xa",
-        "0xb": "com.ad2001.frida0xb",
-        "frida0x8": "com.ad2001.frida0x8",
-        "a0x9": "com.ad2001.a0x9",
-        "frida0xa": "com.ad2001.frida0xa",
-        "frida0xb": "com.ad2001.frida0xb",
+# ==================== 包名校验、信息解析与动态自动匹配 ====================
+
+def parse_info_response(text):
+    info = {
+        "raw": text or "",
+        "api_version": None,
+        "framework": "",
+        "scope": [],
+        "targets": [],
     }
-    return aliases.get(pkg.lower(), pkg)
+    if not text:
+        return info
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if key == "api version":
+            try:
+                info["api_version"] = int(val)
+            except ValueError:
+                pass
+        elif key == "framework":
+            info["framework"] = val
+        elif key == "scope":
+            if val and val.lower() not in ("none", "(empty)"):
+                info["scope"] = [item.strip() for item in val.split(",") if item.strip()]
+        elif key == "targets":
+            if val and val.lower() not in ("none running", "none"):
+                info["targets"] = [item.strip() for item in val.split(",") if item.strip()]
+    return info
 
 
 def send_module_broadcast(action, extras=None):
-    cmd = f"adb shell am broadcast --receiver-foreground -a {action} -n {RECEIVER}"
+    cmd_parts = ["am", "broadcast", "--receiver-foreground", "-a", action, "-n", RECEIVER]
     if extras:
         for k, v in extras.items():
-            cmd += f" --es {k} '{v}'"
-    out, _ = run_cmd(cmd)
+            cmd_parts.extend(["--es", str(k), str(v)])
+    out, _ = adb_shell_argv(*cmd_parts)
 
     m = re.search(r'data="([^"]+)"', out or "", re.DOTALL)
     if m:
         return m.group(1)
 
     # 兼容部分 ROM 进程冻结机制，唤醒后重试
-    run_cmd(f"adb shell am force-stop {MODULE_PKG}")
+    adb_shell_argv("am", "force-stop", MODULE_PKG)
     time.sleep(0.3)
-    out, _ = run_cmd(cmd)
+    out, _ = adb_shell_argv(*cmd_parts)
     m = re.search(r'data="([^"]+)"', out or "", re.DOTALL)
     if m:
         return m.group(1)
     return out
 
 
+def get_scope_packages():
+    global _SCOPE_CACHE
+    if _SCOPE_CACHE is not None:
+        return _SCOPE_CACHE
+    res = send_module_broadcast("com.kulipai.splyra.ACTION_INFO")
+    _SCOPE_CACHE = parse_info_response(res)["scope"]
+    return _SCOPE_CACHE
+
+
+def get_installed_packages():
+    global _INSTALLED_CACHE
+    if _INSTALLED_CACHE is not None:
+        return _INSTALLED_CACHE
+    out, _ = adb_shell_argv("pm", "list", "packages")
+    pkgs = []
+    for line in (out or "").splitlines():
+        line = line.strip()
+        if line.startswith("package:"):
+            pkgs.append(line[len("package:"):].strip())
+    _INSTALLED_CACHE = pkgs
+    return _INSTALLED_CACHE
+
+
+def match_package_candidates(query, candidates):
+    """按 4 档优先级匹配包名：精确 -> 末段精确 -> 后缀 -> 子串"""
+    q = query.lower()
+    uniq = sorted(set(candidates))
+    tiers = [
+        [p for p in uniq if p.lower() == q],
+        [p for p in uniq if p.rsplit(".", 1)[-1].lower() == q],
+        [p for p in uniq if p.lower().endswith(q)],
+        [p for p in uniq if q in p.lower()],
+    ]
+    for hits in tiers:
+        if hits:
+            return hits
+    return []
+
+
+def resolve_package(pkg, strict_exist=True):
+    if not pkg:
+        return None
+    raw = str(pkg).strip()
+    if not raw or not SAFE_QUERY_RE.match(raw):
+        abort_cli(f"非法包名或匹配词: {pkg!r}（仅允许字母、数字、点、下划线、连字符）")
+
+    if raw in _PKG_RESOLVE_CACHE:
+        return _PKG_RESOLVE_CACHE[raw]
+
+    if FULL_PKG_RE.match(raw):
+        _PKG_RESOLVE_CACHE[raw] = raw
+        return raw
+
+    sources = [
+        ("LSPosed 作用域", get_scope_packages),
+        ("已安装应用", get_installed_packages),
+    ]
+    for label, loader in sources:
+        candidates = loader()
+        matches = match_package_candidates(raw, candidates)
+        if len(matches) == 1:
+            matched = matches[0]
+            _PKG_RESOLVE_CACHE[raw] = matched
+            log_info(f"包名自动匹配 ({label}): {raw} -> {matched}")
+            return matched
+        if len(matches) > 1:
+            preview = "\n    ".join(matches[:15])
+            extra = f"\n    ... (共 {len(matches)} 个匹配)" if len(matches) > 15 else ""
+            abort_cli(f"包名 '{raw}' 在{label}中匹配到多个候选，请提供更精确的后缀或完整包名:\n    {preview}{extra}")
+
+    if strict_exist:
+        abort_cli(
+            f"未在 LSPosed 作用域或已安装应用中匹配到包名: {raw}\n"
+            "    请使用 `./splyra info` 查看作用域，或传入完整包名 (如 com.example.app)。"
+        )
+    return raw
+
+
 # ==================== REPL Socket 通信层 ====================
 
 def setup_adb_forward(port, remote="localabstract:splyra_repl"):
-    out, err = run_cmd(f"adb forward tcp:{port} {remote}")
+    out, err = adb_cmd("forward", f"tcp:{port}", remote)
     if out is None:
         log_error(f"adb forward 端口 {port} -> {remote} 失败: {err}")
         return False
@@ -160,7 +352,7 @@ def _send_once(port, lua_code, connect_timeout=5.0, read_timeout=60.0):
 
 
 def discover_ipc_sockets():
-    out, _ = run_cmd("adb shell \"grep -o '@splyra_ipc_[^ ]*' /proc/net/unix 2>/dev/null | head -n 5\"")
+    out, _ = adb_shell_script("grep -o '@splyra_ipc_[^ ]*' /proc/net/unix 2>/dev/null | head -n 10")
     if not out:
         return []
     return [line.strip().lstrip("@") for line in out.splitlines() if line.strip()]
@@ -170,7 +362,7 @@ def send_lua_eval(port, lua_code, remote=None, read_timeout=60.0):
     """通过 Unix 抽象域 Socket 发送 Lua 求值（不再使用 TCP 27042 以避开反 Frida 端口扫描）"""
     try:
         return _send_once(port, lua_code, read_timeout=read_timeout)
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):
         raise
     except (ConnectionError, OSError):
         candidates = [remote] if remote else [f"localabstract:{s}" for s in discover_ipc_sockets()]
@@ -178,23 +370,46 @@ def send_lua_eval(port, lua_code, remote=None, read_timeout=60.0):
             if cand and setup_adb_forward(port, cand):
                 try:
                     return _send_once(port, lua_code, read_timeout=read_timeout)
-                except TimeoutError:
+                except (TimeoutError, socket.timeout):
                     raise
                 except (ConnectionError, OSError):
                     continue
         raise
 
 
-# ==================== 子命令实现 ====================
+def print_eval_timeout_error(timeout_sec):
+    log_error(
+        f"目标进程执行超时 (> {timeout_sec:g}s) 无响应！\n"
+        "    可能原因：1) Lua 脚本存在死循环或长耗时阻塞；2) 首次 DexKit 全量扫描耗时过长（可用 `--timeout 120` 或改用 `Dex.cached`）；"
+        "3) 目标进程卡死或崩溃退出。\n"
+        "    排查建议：运行 `./splyra log` 或 `./splyra logs show` 查看目标日志与报错堆栈。"
+    )
+
+
+# ==================== 基础子命令实现 ====================
 
 def cmd_info(args):
     """获取框架、作用域、运行进程等 API 102 信息"""
-    log_info("正在查询 Splyra & LSPosed 运行状态 (API 102)...")
+    json_mode = getattr(args, "json", False)
+    if not json_mode:
+        log_info("正在查询 Splyra & LSPosed 运行状态 (API 102)...")
     res = send_module_broadcast("com.kulipai.splyra.ACTION_INFO")
+    if json_mode:
+        info = parse_info_response(res)
+        ok = bool(res and "ERROR:" not in res and info["api_version"] is not None)
+        emit_json({
+            "ok": ok,
+            "apiVersion": info["api_version"],
+            "framework": info["framework"],
+            "scope": info["scope"],
+            "targets": info["targets"],
+            "raw": info["raw"],
+        }, exit_code=0 if ok else 1)
+        return
     if res:
         print(f"\n{Color.BOLD}{res}{Color.RESET}\n")
     else:
-        log_warn("未获取到返回数据，请检查 Splyra 是否在 LSPosed 中启用！")
+        log_warn("未获取到返回数据，请检查 Splyra 是否在 LSPosed 中启用！(或运行 `./splyra doctor`)")
 
 
 def cmd_reload(args):
@@ -337,12 +552,17 @@ def cmd_push(args):
             push_src = tmp_luac
 
         log_info(f"推送脚本: {src} -> {dst}")
-        run_cmd(f"adb push '{push_src}' '{dst}'")
-        run_cmd(f"adb shell chmod 777 '{dst}'")
+        out, err = adb_cmd("push", push_src, dst)
+        if out is None:
+            log_error(f"adb push 失败: {err}")
+            return False
+        _, chmod_err = adb_shell_argv("chmod", "777", dst)
+        if chmod_err:
+            log_warn(f"chmod 777 警告: {chmod_err}")
         if not custom_dest:
             stale = default_remote_path(pkg, is_luac=not is_luac)
             if stale != dst:
-                run_cmd(f"adb shell rm -f '{stale}'")
+                adb_shell_argv("rm", "-f", stale, check=False)
         log_success("推送完成 (777 权限已就绪)")
         return True
     finally:
@@ -363,26 +583,29 @@ def build_logcat_cmd(tags, tail_lines=None):
 
 
 def format_log_line(line_str):
-    if " E " in line_str or " E/" in line_str:
+    if " E " in line_str or " E/" in line_str or "[E/" in line_str:
         return f"{Color.RED}{line_str}{Color.RESET}"
-    if " W " in line_str or " W/" in line_str:
+    if " W " in line_str or " W/" in line_str or "[W/" in line_str:
         return f"{Color.YELLOW}{line_str}{Color.RESET}"
-    if " I " in line_str or " I/" in line_str:
+    if " I " in line_str or " I/" in line_str or "[I/" in line_str:
         return f"{Color.GREEN}{line_str}{Color.RESET}"
-    if " D " in line_str or " D/" in line_str:
+    if " D " in line_str or " D/" in line_str or "[D/" in line_str:
         return f"{Color.CYAN}{line_str}{Color.RESET}"
     return line_str
 
 
 def cmd_log(args, proc=None):
-    """流式监听日志"""
+    """流式监听 logcat 实时日志"""
     tags = args.tag.split(",") if args.tag else DEFAULT_LOG_TAGS
     if args.clear and not proc:
-        run_cmd("adb logcat -c")
+        adb_cmd("logcat", "-c", check=False)
         log_info("Logcat 缓冲区已清空")
 
     if not proc:
-        log_info(f"正在监听日志 (Tags: {Color.BOLD}{', '.join(tags)}{Color.RESET}). 按 Ctrl+C 退出...")
+        log_info(
+            f"已进入实时日志监听 (Tags: {Color.BOLD}{', '.join(tags)}{Color.RESET}) — "
+            "按 Ctrl+C 退出；查看历史会话日志文件请用 `./splyra logs`"
+        )
         proc = subprocess.Popen(
             build_logcat_cmd(tags), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
         )
@@ -418,13 +641,18 @@ def cmd_run(args):
         log_info(f"⚡ 使用 API 102 热重载目标进程: {pkg}")
         cmd_reload(args)
         if not args.no_log:
+            tags = args.tag.split(",") if args.tag else DEFAULT_LOG_TAGS
+            log_info(
+                f"已进入实时日志监听 (Tags: {Color.BOLD}{', '.join(tags)}{Color.RESET}) — "
+                "按 Ctrl+C 退出；如只需运行不阻塞终端，请加 --no-log"
+            )
             cmd_log(args)
         return
 
     log_info(f"正在停止旧进程: {pkg}")
-    run_cmd(f"adb shell am force-stop {pkg}")
+    adb_shell_argv("am", "force-stop", pkg, check=False)
     if not args.no_clear:
-        run_cmd("adb logcat -c")
+        adb_cmd("logcat", "-c", check=False)
 
     tags = args.tag.split(",") if args.tag else DEFAULT_LOG_TAGS
     proc = None
@@ -434,10 +662,14 @@ def cmd_run(args):
         )
 
     log_info(f"正在拉起目标应用: {pkg}")
-    run_cmd(f"adb shell monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
-    log_success(f"目标已拉起: {pkg}\n")
+    adb_shell_argv("monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", check=False)
+    log_success(f"目标已拉起: {pkg}")
 
     if not args.no_log and proc:
+        log_info(
+            f"已进入实时日志监听 (Tags: {Color.BOLD}{', '.join(tags)}{Color.RESET}) — "
+            "按 Ctrl+C 退出；如只需运行不阻塞终端，请加 --no-log\n"
+        )
         cmd_log(args, proc)
 
 
@@ -466,14 +698,23 @@ def read_script_payload(fpath, compile_luac=False, arch="64"):
 def cmd_eval(args):
     """单次向目标进程发送一段 Lua 代码或本地文件立即执行"""
     port = args.port
+    timeout_sec = float(getattr(args, "timeout", 60.0))
+    json_mode = getattr(args, "json", False)
+    set_json_mode(json_mode)
+
     pkg = resolve_package(getattr(args, "package", None))
     remote = f"localabstract:splyra_ipc_{pkg}" if pkg else "localabstract:splyra_repl"
     if not setup_adb_forward(port, remote):
+        if json_mode:
+            emit_json({"ok": False, "status": None, "result": None, "raw": "", "error": f"adb forward failed for {remote}"}, exit_code=1)
         return
 
     if args.file:
         if not os.path.exists(args.file):
-            log_error(f"本地文件不存在: {args.file}")
+            msg = f"本地文件不存在: {args.file}"
+            if json_mode:
+                emit_json({"ok": False, "status": None, "result": None, "raw": "", "error": msg}, exit_code=1)
+            log_error(msg)
             return
         code = read_script_payload(
             args.file,
@@ -484,11 +725,32 @@ def cmd_eval(args):
         code = args.code
 
     if not code:
-        log_error("请提供要执行的 Lua 代码 (-e) 或脚本文件 (-f)")
+        msg = "请提供要执行的 Lua 代码 (-e) 或脚本文件 (-f)"
+        if json_mode:
+            emit_json({"ok": False, "status": None, "result": None, "raw": "", "error": msg}, exit_code=1)
+        log_error(msg)
         return
 
     try:
-        status, output = send_lua_eval(port, code, remote=remote if pkg else None)
+        status, output = send_lua_eval(port, code, remote=remote if pkg else None, read_timeout=timeout_sec)
+        if json_mode:
+            if status == 0:
+                emit_json({
+                    "ok": True,
+                    "status": 0,
+                    "result": try_parse_json(output),
+                    "raw": output,
+                    "error": None,
+                })
+            else:
+                emit_json({
+                    "ok": False,
+                    "status": status,
+                    "result": None,
+                    "raw": output,
+                    "error": output,
+                }, exit_code=1)
+            return
         if status == 0:
             if output:
                 print(output)
@@ -496,9 +758,29 @@ def cmd_eval(args):
                 log_success("执行成功 (无返回值)")
         else:
             log_error(f"Lua 执行出错:\n{output}")
+    except (TimeoutError, socket.timeout):
+        if json_mode:
+            emit_json({
+                "ok": False,
+                "status": None,
+                "result": None,
+                "raw": "",
+                "error": f"Evaluation timed out after {timeout_sec:g}s (target hung, infinite loop, or long Dex scan)",
+            }, exit_code=1)
+        print_eval_timeout_error(timeout_sec)
     except ConnectionRefusedError:
-        log_error(f"连接 127.0.0.1:{port} ({remote}) 被拒绝！请确认目标进程已启动，且 Zig REPL 服务已开启。")
+        msg = f"连接 127.0.0.1:{port} ({remote}) 被拒绝！请确认目标进程已启动且已启用 Splyra 模块。"
+        if json_mode:
+            emit_json({"ok": False, "status": None, "result": None, "raw": "", "error": msg}, exit_code=1)
+        log_error(msg + "\n    可运行 `./splyra doctor` 自检。")
+    except ConnectionResetError:
+        msg = "与目标 REPL Socket 的连接被重置（目标进程可能已崩溃或重启）。"
+        if json_mode:
+            emit_json({"ok": False, "status": None, "result": None, "raw": "", "error": msg}, exit_code=1)
+        log_error(msg + " 可用 `./splyra log` 查看。")
     except Exception as e:
+        if json_mode:
+            emit_json({"ok": False, "status": None, "result": None, "raw": "", "error": str(e)}, exit_code=1)
         log_error(f"通信失败: {e}")
 
 
@@ -533,19 +815,21 @@ def cmd_repl(args):
         # 未传 -l/-s 脚本时写入空脚本占位，避免误执行全局 /data/local/tmp/a.lua 且不覆盖其他包脚本
         dst = getattr(args, "dest", None) or default_remote_path(pkg)
         stale_luac = default_remote_path(pkg, is_luac=True)
-        run_cmd(f"adb shell ': > {dst} && chmod 777 {dst} && rm -f {stale_luac}'", capture=True)
+        q_dst = shlex.quote(dst)
+        q_stale = shlex.quote(stale_luac)
+        adb_shell_script(f": > {q_dst} && chmod 777 {q_dst} && rm -f {q_stale}", check=False)
 
     if pkg:
         if getattr(args, "reload", False):
             cmd_reload(args)
         else:
             log_info(f"正在停止旧进程: {pkg}")
-            run_cmd(f"adb shell am force-stop {pkg}")
+            adb_shell_argv("am", "force-stop", pkg, check=False)
             if not getattr(args, "no_clear", False):
-                run_cmd("adb logcat -c")
+                adb_cmd("logcat", "-c", check=False)
                 cleared_during_launch = True
             log_info(f"正在拉起目标应用: {pkg}")
-            run_cmd(f"adb shell monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
+            adb_shell_argv("monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", check=False)
             log_info("等待目标进程 REPL 监听就绪...")
             if wait_for_repl(port, timeout_sec=5.0, remote=remote):
                 log_success(f"{pkg} REPL 已连接就绪！")
@@ -556,7 +840,7 @@ def cmd_repl(args):
                 except Exception:
                     pass
             else:
-                log_warn("暂未探测到 REPL 响应（可先看 `splyra log`，或进入后直接回车重试）")
+                log_warn("暂未探测到 REPL 响应（可先看 `splyra log`，或运行 `splyra doctor -p " + pkg + "`，进入后也可直接回车重试）")
 
     # 支持上下键历史记录与自动补全体验
     rl_module = None
@@ -649,7 +933,7 @@ def cmd_repl(args):
                     lines_to_show = list(recent_logs)[-count:]
                 else:
                     specs = [f"{t}:V" for t in tags]
-                    out, _ = run_cmd(f"adb logcat -d -v time -t {count} -s " + " ".join(specs), check=False)
+                    out, _ = adb_cmd("logcat", "-d", "-v", "time", "-t", str(count), "-s", *specs, check=False)
                     lines_to_show = [
                         l.strip() for l in (out or "").splitlines()
                         if l.strip() and not l.strip().startswith("--------- beginning")
@@ -670,9 +954,9 @@ def cmd_repl(args):
                 )
             elif cmd.startswith(".reload"):
                 parts = cmd.split(maxsplit=1)
-                pkg = resolve_package(parts[1]) if len(parts) > 1 else None
+                target_pkg = resolve_package(parts[1]) if len(parts) > 1 else None
                 res = send_module_broadcast(
-                    "com.kulipai.splyra.ACTION_RELOAD", {"package": pkg} if pkg else {}
+                    "com.kulipai.splyra.ACTION_RELOAD", {"package": target_pkg} if target_pkg else {}
                 )
                 with io_lock:
                     print(res or "")
@@ -686,12 +970,15 @@ def cmd_repl(args):
                             print(output)
                     else:
                         print(f"{Color.RED}{output}{Color.RESET}")
+            except (TimeoutError, socket.timeout):
+                with io_lock:
+                    print_eval_timeout_error(60.0)
             except (ConnectionRefusedError, ConnectionResetError):
                 with io_lock:
                     log_error(
                         f"无法连接目标 REPL 服务 (127.0.0.1:{port} -> {remote})。\n"
-                        "    可能原因：1) 目标 App 尚未打开或不在 LSPosed 作用域内；"
-                        "2) native REPL 服务未启动（请用 `splyra log` 查看 Splyra 日志）。"
+                        "    可能原因：1) 目标 App 尚未打开/已崩溃，或不在 LSPosed 作用域内；"
+                        "2) native REPL 服务未启动（运行 `./splyra doctor` 或 `./splyra log` 排查）。"
                     )
             except Exception as e:
                 with io_lock:
@@ -705,6 +992,630 @@ def cmd_repl(args):
                 pass
 
 
+# ==================== 持久化会话日志文件管理 (`splyra logs`) ====================
+
+def format_human_size(num_bytes):
+    n = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024.0 or unit == "GB":
+            return f"{int(n)}B" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024.0
+    return f"{num_bytes}B"
+
+
+def pkg_log_dir_candidates(pkg):
+    return [
+        (f"/sdcard/Android/media/{pkg}/splyra_logs", False),
+        (f"/sdcard/Android/data/{pkg}/files/splyra_logs", False),
+        (f"/data/user/0/{pkg}/files/splyra_logs", True),
+    ]
+
+
+def parse_stat_lines(out, via_su=False):
+    entries = []
+    for raw in (out or "").splitlines():
+        line = raw.strip()
+        if not line or "|" not in line:
+            continue
+        parts = line.split("|", 2)
+        if len(parts) != 3:
+            continue
+        try:
+            size = int(parts[0])
+            mtime = int(parts[1])
+        except ValueError:
+            continue
+        path = parts[2].strip()
+        if path:
+            entries.append({
+                "path": path,
+                "name": os.path.basename(path),
+                "size": size,
+                "mtime": mtime,
+                "su": via_su,
+            })
+    return entries
+
+
+def list_logs_in_dir(dir_path, need_su=False):
+    q_dir = shlex.quote(dir_path)
+    script = f'for f in {q_dir}/*.log; do [ -f "$f" ] && stat -c "%s|%Y|%n" "$f" 2>/dev/null; done'
+    via_su = False
+    if not need_su:
+        out, _ = adb_shell_script(script, check=False)
+        if out:
+            return parse_stat_lines(out, via_su=False)
+    if has_su():
+        out, _ = adb_shell_su_script(script, check=False)
+        via_su = True
+        if out:
+            return parse_stat_lines(out, via_su=via_su)
+    return []
+
+
+def collect_pkg_logs(pkg):
+    seen_names = {}
+    all_entries = []
+    for dpath, root_only in pkg_log_dir_candidates(pkg):
+        if root_only and not has_su():
+            continue
+        for item in list_logs_in_dir(dpath, need_su=root_only):
+            item["dir"] = dpath
+            if item["path"] not in seen_names:
+                seen_names[item["path"]] = True
+                all_entries.append(item)
+    all_entries.sort(key=lambda x: (x["mtime"], x["name"]), reverse=True)
+    return all_entries
+
+
+def discover_all_log_packages():
+    by_pkg = {}
+
+    def _scan_glob(glob_pat, via_su=False):
+        script = f'for d in {glob_pat}; do [ -d "$d" ] && for f in "$d"/*.log; do [ -f "$f" ] && stat -c "%s|%Y|%n" "$f" 2>/dev/null; done; done'
+        if via_su:
+            if not has_su():
+                return
+            out, _ = adb_shell_su_script(script, check=False)
+        else:
+            out, _ = adb_shell_script(script, check=False)
+        for item in parse_stat_lines(out, via_su=via_su):
+            # Extract package name from known directory patterns
+            p = item["path"]
+            pkg = None
+            m = re.match(r"^/sdcard/Android/media/([^/]+)/splyra_logs/", p)
+            if not m:
+                m = re.match(r"^/sdcard/Android/data/([^/]+)/files/splyra_logs/", p)
+            if not m:
+                m = re.match(r"^/data/(?:user/0|data)/([^/]+)/files/splyra_logs/", p)
+            if m:
+                pkg = m.group(1)
+            if pkg:
+                by_pkg.setdefault(pkg, []).append(item)
+
+    _scan_glob("/sdcard/Android/media/*/splyra_logs", via_su=False)
+    _scan_glob("/sdcard/Android/data/*/files/splyra_logs", via_su=has_su())
+    if has_su():
+        # 检查当前作用域内应用私有目录（避免 /data/user/0/* 通配符太重）
+        for pkg in get_scope_packages():
+            priv_dir = f"/data/user/0/{pkg}/files/splyra_logs"
+            for item in list_logs_in_dir(priv_dir, need_su=True):
+                by_pkg.setdefault(pkg, []).append(item)
+
+    for pkg, items in by_pkg.items():
+        dedup = {it["path"]: it for it in items}
+        by_pkg[pkg] = sorted(dedup.values(), key=lambda x: (x["mtime"], x["name"]), reverse=True)
+    return by_pkg
+
+
+def select_log_entry(entries, target):
+    if not entries:
+        return None
+    if target is None or str(target).strip() == "":
+        return entries[0]
+    t = str(target).strip()
+    if t.startswith("#"):
+        t = t[1:]
+    if t.isdigit():
+        idx = int(t)
+        if 1 <= idx <= len(entries):
+            return entries[idx - 1]
+        return None
+    # 按文件名精确或子串匹配
+    for e in entries:
+        if e["name"] == t:
+            return e
+    matches = [e for e in entries if t in e["name"]]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        log_error(f"日志文件名匹配不唯一 ('{t}'): {', '.join(m['name'] for m in matches[:8])}")
+        sys.exit(1)
+    return None
+
+
+def read_remote_log_content(entry):
+    q_path = shlex.quote(entry["path"])
+    if entry.get("su"):
+        out, err = adb_shell_su_script(f"cat {q_path}", check=True)
+    else:
+        out, err = adb_shell_argv("cat", entry["path"], check=True)
+        if out is None and has_su():
+            out, err = adb_shell_su_script(f"cat {q_path}", check=True)
+    return out, err
+
+
+def delete_remote_logs(entries):
+    deleted = 0
+    freed = 0
+    normal = [e for e in entries if not e.get("su")]
+    rooted = [e for e in entries if e.get("su")]
+
+    if normal:
+        out, _ = adb_shell_argv("rm", "-f", *[e["path"] for e in normal], check=False)
+        if out is not None:
+            deleted += len(normal)
+            freed += sum(e["size"] for e in normal)
+    if rooted and has_su():
+        cmd = "rm -f " + " ".join(shlex.quote(e["path"]) for e in rooted)
+        out, _ = adb_shell_su_script(cmd, check=False)
+        if out is not None:
+            deleted += len(rooted)
+            freed += sum(e["size"] for e in rooted)
+    return deleted, freed
+
+
+def cmd_logs(args):
+    """管理持久化的会话日志文件 (查看、拉取、清理)"""
+    json_mode = getattr(args, "json", False)
+    set_json_mode(json_mode)
+    action = getattr(args, "logs_action", "list") or "list"
+    raw_pkg = getattr(args, "package", None)
+    pkg = resolve_package(raw_pkg) if raw_pkg else None
+    target = getattr(args, "target", None)
+
+    if action == "list":
+        if pkg:
+            entries = collect_pkg_logs(pkg)
+            if json_mode:
+                emit_json({"ok": True, "action": "list", "package": pkg, "files": entries})
+                return
+            if not entries:
+                log_warn(f"未找到 {pkg} 的持久化会话日志（将在目标进程首次触发 Splyra 日志写入后自动生成）。")
+                return
+            total_sz = sum(e["size"] for e in entries)
+            log_info(f"{pkg} 共 {len(entries)} 个日志文件（总计 {format_human_size(total_sz)}，按时间倒序）：")
+            for idx, e in enumerate(entries, start=1):
+                ts = datetime.fromtimestamp(e["mtime"]).strftime("%Y-%m-%d %H:%M:%S")
+                su_tag = " [root]" if e.get("su") else ""
+                print(
+                    f"  {Color.BOLD}#{idx:<2}{Color.RESET}  {e['name']}  "
+                    f"{Color.CYAN}{format_human_size(e['size']):>8}{Color.RESET}  "
+                    f"{Color.GRAY}{ts}{su_tag}{Color.RESET}  ({e['path']})"
+                )
+        else:
+            by_pkg = discover_all_log_packages()
+            if json_mode:
+                emit_json({"ok": True, "action": "list", "packages": by_pkg})
+                return
+            if not by_pkg:
+                log_warn("未在设备上发现任何持久化 Splyra 日志目录。")
+                return
+            log_info(f"共发现 {len(by_pkg)} 个应用的持久化日志：")
+            for p_name in sorted(by_pkg.keys()):
+                items = by_pkg[p_name]
+                total_sz = sum(i["size"] for i in items)
+                latest = items[0]
+                ts = datetime.fromtimestamp(latest["mtime"]).strftime("%Y-%m-%d %H:%M:%S")
+                print(
+                    f"  {Color.GREEN}{p_name}{Color.RESET}: "
+                    f"{len(items)} 个文件, 共 {format_human_size(total_sz)}, 最新: {latest['name']} ({ts})"
+                )
+            print(f"{Color.GRAY}提示: 运行 `./splyra logs show -p <包名>` 查看最新日志，或 `./splyra logs clean -p <包名> --keep 5` 清理旧日志。{Color.RESET}")
+        return
+
+    if action in ("show", "cat"):
+        if not pkg:
+            by_pkg = discover_all_log_packages()
+            if len(by_pkg) == 1:
+                pkg = next(iter(by_pkg.keys()))
+                log_info(f"自动选定唯一存在日志的应用: {pkg}")
+            else:
+                abort_cli("请使用 -p <包名> 指定要查看哪个应用的日志: splyra logs show -p <pkg> [序号或文件名]")
+        entries = collect_pkg_logs(pkg)
+        if not entries:
+            if json_mode:
+                emit_json({"ok": False, "error": f"未找到 {pkg} 的持久化日志文件"}, exit_code=1)
+            log_warn(f"未找到 {pkg} 的持久化日志文件。")
+            return
+        chosen = select_log_entry(entries, target)
+        if not chosen:
+            abort_cli(f"未找到指定日志 '{target}'（共有 {len(entries)} 个文件，请用 `#1`~`#{len(entries)}` 或文件名）。")
+        content, err = read_remote_log_content(chosen)
+        if content is None:
+            abort_cli(f"读取日志失败 ({chosen['path']}): {err}")
+        lines = content.splitlines()
+        grep_pat = getattr(args, "grep", None)
+        if grep_pat:
+            lines = [l for l in lines if grep_pat in l]
+        tail_n = getattr(args, "tail", None)
+        if tail_n is not None and tail_n > 0:
+            lines = lines[-tail_n:]
+        if json_mode:
+            emit_json({"ok": True, "action": "show", "package": pkg, "file": chosen, "lines": lines})
+            return
+        log_info(f"显示日志 {chosen['path']} ({format_human_size(chosen['size'])}, 共 {len(lines)} 行):")
+        for l in lines:
+            print(format_log_line(l))
+        return
+
+    if action == "pull":
+        if not pkg:
+            abort_cli("请使用 -p <包名> 指定要拉取日志的应用: splyra logs pull -p <pkg> [target|--all] [-o out_dir]")
+        entries = collect_pkg_logs(pkg)
+        if not entries:
+            if json_mode:
+                emit_json({"ok": False, "error": f"未找到 {pkg} 的持久化日志文件"}, exit_code=1)
+            log_warn(f"未找到 {pkg} 的持久化日志文件。")
+            return
+        if getattr(args, "all", False):
+            targets = entries
+        else:
+            chosen = select_log_entry(entries, target)
+            if not chosen:
+                abort_cli(f"未找到指定日志 '{target}'。")
+            targets = [chosen]
+
+        out_path = getattr(args, "out", None) or f"./splyra_logs_{pkg}"
+        if len(targets) == 1 and not os.path.isdir(out_path) and out_path.endswith(".log"):
+            dest_dir = os.path.dirname(os.path.abspath(out_path))
+            if dest_dir:
+                os.makedirs(dest_dir, exist_ok=True)
+            dest_files = [(targets[0], out_path)]
+        else:
+            os.makedirs(out_path, exist_ok=True)
+            dest_files = [(t, os.path.join(out_path, t["name"])) for t in targets]
+
+        pulled = 0
+        for entry, local_dst in dest_files:
+            if not entry.get("su"):
+                out, err = adb_cmd("pull", entry["path"], local_dst)
+                if out is not None:
+                    pulled += 1
+                    continue
+            content, err = read_remote_log_content(entry)
+            if content is not None:
+                with open(local_dst, "w", encoding="utf-8") as f:
+                    f.write(content)
+                    if content and not content.endswith("\n"):
+                        f.write("\n")
+                pulled += 1
+            else:
+                log_error(f"拉取失败 {entry['path']}: {err}")
+        if json_mode:
+            emit_json({"ok": pulled == len(dest_files), "action": "pull", "package": pkg, "pulled": pulled, "total": len(dest_files), "out": out_path})
+            return
+        log_success(f"已拉取 {pulled}/{len(dest_files)} 个日志文件到: {out_path}")
+        return
+
+    if action in ("clean", "rm"):
+        keep_n = getattr(args, "keep", None)
+        clean_all = getattr(args, "all", False)
+        if not pkg:
+            if not clean_all and keep_n is None:
+                abort_cli("请指定目标包名 `-p <pkg>`，或显式传入 `--all` 清理全部应用日志（例如 `splyra logs clean --all` / `splyra logs clean -p 0x9 --keep 3`）。")
+            by_pkg = discover_all_log_packages()
+            if not by_pkg:
+                if json_mode:
+                    emit_json({"ok": True, "action": "clean", "deleted": 0, "freedBytes": 0})
+                else:
+                    log_info("未发现可清理的持久化日志文件。")
+                return
+            to_delete = []
+            for p_items in by_pkg.values():
+                if keep_n is not None and keep_n >= 0:
+                    to_delete.extend(p_items[keep_n:])
+                else:
+                    to_delete.extend(p_items)
+            if not to_delete:
+                if json_mode:
+                    emit_json({"ok": True, "action": "clean", "deleted": 0, "freedBytes": 0})
+                else:
+                    log_info("没有超出保留数量的旧日志文件需要清理。")
+                return
+            deleted, freed = delete_remote_logs(to_delete)
+            if json_mode:
+                emit_json({"ok": True, "action": "clean", "deleted": deleted, "freedBytes": freed})
+            else:
+                log_success(f"清理完成：已删除 {deleted} 个日志文件，释放 {format_human_size(freed)}。")
+            return
+
+        entries = collect_pkg_logs(pkg)
+        if not entries:
+            if json_mode:
+                emit_json({"ok": True, "action": "clean", "package": pkg, "deleted": 0, "freedBytes": 0})
+            else:
+                log_info(f"{pkg} 暂无可清理的持久化日志文件。")
+            return
+
+        if target:
+            chosen = select_log_entry(entries, target)
+            if not chosen:
+                abort_cli(f"未找到指定日志 '{target}'。")
+            to_delete = [chosen]
+        elif keep_n is not None:
+            if keep_n < 0:
+                abort_cli("--keep 不能为负数")
+            to_delete = entries[keep_n:]
+        elif clean_all:
+            to_delete = entries
+        else:
+            abort_cli("请指定要删除的序号/文件名、`--keep N` 或 `--all`。")
+
+        if not to_delete:
+            if json_mode:
+                emit_json({"ok": True, "action": "clean", "package": pkg, "deleted": 0, "freedBytes": 0})
+            else:
+                log_info(f"{pkg} 当前共有 {len(entries)} 个文件，无需清理。")
+            return
+        deleted, freed = delete_remote_logs(to_delete)
+        if json_mode:
+            emit_json({"ok": True, "action": "clean", "package": pkg, "deleted": deleted, "freedBytes": freed})
+        else:
+            log_success(f"已清理 {pkg} 的 {deleted} 个日志文件，释放 {format_human_size(freed)}。")
+
+
+# ==================== 环境与目标自检 (`splyra doctor`) ====================
+
+def _parse_adb_devices(out):
+    devices = []
+    for line in (out or "").splitlines()[1:]:
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        devices.append({
+            "serial": parts[0],
+            "state": parts[1],
+            "detail": " ".join(parts[2:]),
+        })
+    return devices
+
+
+def _extract_primary_abi(dumpsys_out):
+    m = re.search(r"primaryCpuAbi=([^\s]+)", dumpsys_out or "")
+    return m.group(1) if m else None
+
+
+def _extract_version_name(dumpsys_out):
+    m = re.search(r"versionName=([^\s]+)", dumpsys_out or "")
+    return m.group(1) if m else None
+
+
+def cmd_doctor(args):
+    """环境与注入自检"""
+    json_mode = getattr(args, "json", False)
+    set_json_mode(json_mode)
+    counts = {"ok": 0, "warn": 0, "fail": 0}
+    checks = []
+
+    def check_ok(msg):
+        counts["ok"] += 1
+        checks.append({"status": "ok", "message": msg, "fix": None})
+        if not json_mode:
+            print(f"  {Color.GREEN}[OK]{Color.RESET}   {msg}")
+
+    def check_warn(msg, fix=None):
+        counts["warn"] += 1
+        checks.append({"status": "warn", "message": msg, "fix": fix})
+        if not json_mode:
+            print(f"  {Color.YELLOW}[WARN]{Color.RESET} {msg}")
+            if fix:
+                print(f"         {Color.GRAY}建议: {fix}{Color.RESET}")
+
+    def check_fail(msg, fix=None):
+        counts["fail"] += 1
+        checks.append({"status": "fail", "message": msg, "fix": fix})
+        if not json_mode:
+            print(f"  {Color.RED}[FAIL]{Color.RESET} {msg}")
+            if fix:
+                print(f"         {Color.GRAY}修复: {fix}{Color.RESET}")
+
+    def finish_doctor():
+        if json_mode:
+            emit_json(
+                {"ok": counts["fail"] == 0, "summary": counts, "checks": checks},
+                exit_code=1 if counts["fail"] > 0 else 0,
+            )
+            return
+        summary_color = Color.RED if counts["fail"] > 0 else (Color.YELLOW if counts["warn"] > 0 else Color.GREEN)
+        print(
+            f"\n{summary_color}Doctor 检查完成: {counts['ok']} 通过, {counts['warn']} 警告, {counts['fail']} 失败{Color.RESET}\n"
+        )
+        if counts["fail"] > 0:
+            sys.exit(1)
+
+    if not json_mode:
+        print(f"\n{Color.BOLD}{Color.CYAN}=== Splyra Doctor 环境自检 ==={Color.RESET}")
+
+    # 1. Host adb
+    adb_bin = shutil.which("adb")
+    if adb_bin:
+        check_ok(f"宿主机 adb: {adb_bin}")
+    else:
+        check_fail("未找到宿主机 `adb` 命令", "请安装 Android platform-tools 并将其加入 PATH")
+        return finish_doctor()
+
+    # 2. Host luajit
+    luajit_bin = os.environ.get("LUAJIT_BIN") or shutil.which("luajit")
+    if luajit_bin:
+        check_ok(f"宿主机 luajit: {luajit_bin}")
+    else:
+        check_warn("未找到宿主机 `luajit`（离线/在线编译 .luac 的 `-b` / `compile` 功能将不可用）",
+                   "如需要字节码编译，可安装 LuaJIT 或设置 LUAJIT_BIN=/path/to/luajit")
+
+    # 3. Connected device
+    dev_out, dev_err = adb_cmd("devices", "-l")
+    if dev_out is None:
+        check_fail(f"执行 `adb devices -l` 失败: {dev_err}")
+        return finish_doctor()
+
+    devices = _parse_adb_devices(dev_out)
+    serial_env = os.environ.get("ANDROID_SERIAL")
+    ready_devices = [d for d in devices if d["state"] == "device"]
+    if serial_env:
+        ready_devices = [d for d in ready_devices if d["serial"] == serial_env]
+
+    if not devices:
+        check_fail("未检测到任何 Android 设备", "连接 USB 并开启「开发者选项 -> USB 调试」，或运行 `adb connect <ip:port>`")
+        return finish_doctor()
+    elif not ready_devices:
+        states = ", ".join(f"{d['serial']}({d['state']})" for d in devices)
+        check_fail(f"设备状态未就绪: {states}", "请在手机上点击「允许 USB 调试」授权，或检查 ANDROID_SERIAL")
+        return finish_doctor()
+    elif len(ready_devices) > 1:
+        serials = ", ".join(d["serial"] for d in ready_devices)
+        check_fail(f"检测到多台在线设备 ({serials})", "请设置环境变量 `export ANDROID_SERIAL=<serial>` 后重试")
+        return finish_doctor()
+
+    cur_dev = ready_devices[0]
+    model, _ = adb_shell_argv("getprop", "ro.product.model", check=False)
+    android_rel, _ = adb_shell_argv("getprop", "ro.build.version.release", check=False)
+    sdk, _ = adb_shell_argv("getprop", "ro.build.version.sdk", check=False)
+    abilist, _ = adb_shell_argv("getprop", "ro.product.cpu.abilist", check=False)
+    check_ok(f"设备已连接: {cur_dev['serial']} ({model or 'unknown'}, Android {android_rel or '?'} / SDK {sdk or '?'}, ABI: {abilist or '?'})")
+
+    # 4. Root (su)
+    if has_su():
+        check_ok("Root (su) 权限可用（可访问应用私有目录日志）")
+    else:
+        check_warn("未检测到可用 `su`（不影响 `/sdcard/Android/media` 日志与常规 Hook，但无法读取 `/data/user/0` 私有目录）")
+
+    # 5. Splyra module installed
+    mod_path, _ = adb_shell_argv("pm", "path", MODULE_PKG)
+    if mod_path and "package:" in mod_path:
+        mod_dump, _ = adb_shell_argv("dumpsys", "package", MODULE_PKG, check=False)
+        mod_ver = _extract_version_name(mod_dump) or "?"
+        check_ok(f"Splyra 模块已安装: {MODULE_PKG} (v{mod_ver})")
+    else:
+        check_fail(f"手机未安装 Splyra 模块 ({MODULE_PKG})", "请先执行 `./gradlew installDebug` 或安装 Splyra APK")
+        return finish_doctor()
+
+    # 6. LSPosed binding & API 102
+    info_raw = send_module_broadcast("com.kulipai.splyra.ACTION_INFO")
+    info = parse_info_response(info_raw)
+    scope_list = info["scope"]
+    if not info_raw or "ERROR:" in info_raw or info["api_version"] is None:
+        check_fail(
+            f"LSPosed 服务未就绪: {info_raw or '无广播响应'}",
+            "请在 LSPosed 管理器「模块」中启用 Splyra、勾选目标应用并重启目标或设备",
+        )
+    else:
+        if info["api_version"] >= 102:
+            check_ok(f"LSPosed 已激活: {info['framework']} | LibXposed API {info['api_version']}")
+        else:
+            check_warn(
+                f"LibXposed API 版本为 {info['api_version']}（热重载/动态作用域等能力要求 API 102+）",
+                "建议升级 LSPosed 框架至支持 LibXposed API 102 的版本",
+            )
+        check_ok(f"当前模块作用域 ({len(scope_list)} 个): {', '.join(scope_list) if scope_list else '(空)'}")
+
+    # 7. Target package checks (if -p specified)
+    raw_pkg = getattr(args, "package", None)
+    if raw_pkg:
+        if not json_mode:
+            print(f"\n{Color.BOLD}--- 目标应用诊断 ({raw_pkg}) ---{Color.RESET}")
+        pkg = None
+        if not SAFE_QUERY_RE.match(raw_pkg.strip()):
+            check_fail(f"目标包名包含非法字符: {raw_pkg!r}")
+        else:
+            try:
+                if FULL_PKG_RE.match(raw_pkg.strip()):
+                    pkg = raw_pkg.strip()
+                else:
+                    s_hits = match_package_candidates(raw_pkg.strip(), scope_list)
+                    i_hits = match_package_candidates(raw_pkg.strip(), get_installed_packages())
+                    if len(s_hits) == 1:
+                        pkg = s_hits[0]
+                        check_ok(f"包名自动匹配 (LSPosed 作用域): {raw_pkg} -> {pkg}")
+                    elif len(s_hits) > 1:
+                        check_fail(f"'{raw_pkg}' 在作用域中匹配不唯一: {', '.join(s_hits[:6])}", "请改用更具体的后缀或完整包名")
+                    elif len(i_hits) == 1:
+                        pkg = i_hits[0]
+                        check_ok(f"包名自动匹配 (已安装应用): {raw_pkg} -> {pkg}")
+                    elif len(i_hits) > 1:
+                        check_fail(f"'{raw_pkg}' 在已安装应用中匹配不唯一: {', '.join(i_hits[:6])}", "请改用更具体的后缀或完整包名")
+                    else:
+                        check_fail(f"未在作用域或已安装应用中找到 '{raw_pkg}'", "运行 `adb shell pm list packages | grep <关键词>` 查询真实包名")
+            except Exception as e:
+                check_fail(f"包名解析异常: {e}")
+
+        if pkg:
+            t_path, _ = adb_shell_argv("pm", "path", pkg)
+            if t_path and "package:" in t_path:
+                check_ok(f"目标应用已安装: {pkg}")
+                t_dump, _ = adb_shell_argv("dumpsys", "package", pkg, check=False)
+                t_abi = _extract_primary_abi(t_dump)
+                dev_abis = [a.strip() for a in (abilist or "").split(",") if a.strip()]
+                if t_abi and t_abi != "null":
+                    if dev_abis and t_abi not in dev_abis:
+                        check_fail(f"目标 ABI ({t_abi}) 不在设备支持列表 ({abilist}) 中")
+                    elif t_abi in ("armeabi-v7a", "armeabi", "x86"):
+                        check_warn(f"目标运行在 32 位 ABI ({t_abi})", "使用 `-b` / `compile` 编译 .luac 时请加 `--arch 32`")
+                    else:
+                        check_ok(f"目标 ABI 兼容: {t_abi}")
+                else:
+                    check_ok(f"目标 ABI: 未声明原生库 (纯 DEX / 跟随系统 {dev_abis[0] if dev_abis else '64-bit'})")
+            else:
+                check_fail(f"设备上未安装目标应用: {pkg}")
+
+            if info["api_version"] is not None:
+                if pkg in scope_list:
+                    check_ok(f"LSPosed 作用域已包含: {pkg}")
+                else:
+                    check_fail(f"{pkg} 尚未加入 Splyra 的 LSPosed 作用域", f"运行 `./splyra scope add {pkg}` 并强行停止后重启目标应用")
+
+            pid_out, _ = adb_shell_argv("pidof", pkg, check=False)
+            ipc_sock_name = f"splyra_ipc_{pkg}"
+            socks = discover_ipc_sockets()
+            if pid_out:
+                check_ok(f"目标进程运行中 (PID: {pid_out})")
+                if ipc_sock_name in socks:
+                    check_ok(f"REPL/Eval IPC Socket 已就绪: @{ipc_sock_name}")
+                else:
+                    check_warn(f"进程已启动但未发现 @{ipc_sock_name} 套接字（模块可能尚未注入或启动失败）",
+                               "检查作用域并运行 `./splyra log` 查看是否有报错")
+            else:
+                check_warn(f"目标进程当前未运行", f"运行 `./splyra -p {pkg} -s <script.lua>` 拉起注入")
+
+            # 脚本部署检查
+            found_scripts = []
+            for cand in (
+                default_remote_path(pkg, is_luac=True),
+                default_remote_path(pkg, is_luac=False),
+                DEFAULT_REMOTE_LUAC,
+                DEFAULT_REMOTE_LUA,
+            ):
+                ls_out, _ = adb_shell_argv("ls", "-l", cand, check=False)
+                if ls_out and "No such file" not in ls_out:
+                    found_scripts.append(ls_out.splitlines()[0])
+            if found_scripts:
+                check_ok("已检测到部署脚本:\n         " + "\n         ".join(found_scripts))
+            else:
+                check_warn(f"未在 /data/local/tmp 发现 {pkg} 的脚本文件", f"使用 `./splyra -p {pkg} -s <script.lua>` 推送运行")
+
+            # 持久化日志目录检查
+            pkg_logs = collect_pkg_logs(pkg)
+            if pkg_logs:
+                check_ok(f"持久化日志已有 {len(pkg_logs)} 个文件（最新: {pkg_logs[0]['name']}），可用 `./splyra logs show -p {pkg}` 查看")
+            else:
+                check_warn(f"尚无 {pkg} 的持久化会话日志（将在目标成功加载 Splyra 并输出日志后自动创建）")
+
+    finish_doctor()
+
+
 # ==================== 主入口 ====================
 
 def main():
@@ -713,24 +1624,28 @@ def main():
         description=f"{Color.BOLD}Splyra CLI{Color.RESET} - Android Native + LuaJIT 动态 Hook & 交互式调试工具",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""常用示例:
-  splyra -p 0x9 -s a.lua        推送到 splyra_<pkg>.lua，重启 0x9 并监听 Splyra 日志
+  splyra doctor                 自检本机 adb、设备、LSPosed 与模块状态 (支持 -p <pkg>)
+  splyra -p 0x9 -s a.lua        自动匹配包名并推送运行，实时输出 Splyra 日志 (不阻塞加 --no-log)
   splyra -p 0x9 -s a.lua -b     编译为标准 LuaJIT .luac 字节码并推送运行 (加快加载)
   splyra compile a.lua          离线编译 a.lua -> a.luac (默认 64 位，32 位加 --arch 32)
   splyra -p 0x9 -s a.lua -r     推送脚本并使用 API 102 热重载 (不杀 App)
   splyra eval -p 0x9 "return 1 + 1"  按进程 IPC 套接字向目标发送一行 Lua 代码执行
   splyra repl -p 0x9            进入按包隔离的交互式 Lua 终端 (@splyra_ipc_<pkg>)
+  splyra logs list [-p 0x9]     查看/管理持久化在手机端的历史会话日志文件 (show/pull/clean)
   splyra info                   查看框架信息、API 版本、作用域与运行中进程
   splyra scope add com.xxx.app  申请添加目标包到作用域
-  splyra log                    实时监听 Splyra 日志
+  splyra log                    实时监听 Splyra Logcat 日志
 """,
     )
 
-    parser.add_argument("-p", "--package", help="目标应用包名 (支持 0x8, 0x9, 0xa, 0xb 等别名)")
+    parser.add_argument("-p", "--package", help="目标应用包名，或片段名 (自动在 LSPosed 作用域与已安装应用中唯一匹配)")
     parser.add_argument("-s", "-l", "--script", "--lua", help="本地 Lua/.luac 脚本路径")
     parser.add_argument("-b", "--luac", action="store_true", help="推送/执行前自动用 luajit -b 编译为 .luac 字节码")
     parser.add_argument("--arch", choices=["64", "32"], default="64", help="字节码目标位宽 (默认: 64)")
     parser.add_argument("-r", "--reload", action="store_true", help="使用 API 102 热重载模式")
     parser.add_argument("-e", "--eval", dest="top_eval", help="直接发送一段 Lua 代码在目标进程运行")
+    parser.add_argument("--json", action="store_true", help="以结构化 JSON 格式输出（适用于 eval / info / doctor / logs）")
+    parser.add_argument("--timeout", type=float, default=60.0, help="eval 请求读取响应超时时间（秒，默认: 60）")
     parser.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help=f"REPL 本地转发端口 (默认: {DEFAULT_REPL_PORT})")
     parser.add_argument("--dest", help=f"推送路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua/.luac，无包名时为 {DEFAULT_REMOTE_LUA})")
     parser.add_argument("--no-log", action="store_true", help="启动后不自动追踪日志")
@@ -747,46 +1662,72 @@ def main():
     p_compile.add_argument("--keep-debug", action="store_true", help="保留字节码调试行号信息 (默认 strip)")
 
     p_run = subparsers.add_parser("run", help="启动应用并运行 Lua/.luac 脚本")
-    p_run.add_argument("package", nargs="?", help="目标包名")
+    p_run.add_argument("package", nargs="?", help="目标包名或片段")
     p_run.add_argument("script", nargs="?", help="本地 Lua/.luac 脚本")
-    p_run.add_argument("-p", "--package-opt", dest="package", help="目标包名")
+    p_run.add_argument("-p", "--package-opt", dest="package", help="目标包名或片段")
     p_run.add_argument("-s", "-l", "--script-opt", dest="script", help="本地 Lua/.luac 脚本")
     p_run.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="推送前编译为 .luac 字节码")
     p_run.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认: 64)")
     p_run.add_argument("-r", "--reload", action="store_true", help="热重载模式")
-    p_run.add_argument("--no-log", action="store_true", help="不跟踪日志")
-    p_run.add_argument("-t", "--tag", help="日志 Tag")
+    p_run.add_argument("--no-log", action="store_true", default=argparse.SUPPRESS, help="不跟踪日志")
+    p_run.add_argument("--no-clear", action="store_true", default=argparse.SUPPRESS, help="启动时不清空旧 logcat")
+    p_run.add_argument("-t", "--tag", default=argparse.SUPPRESS, help="日志 Tag")
 
-    subparsers.add_parser("info", help="查看 Splyra & LSPosed 状态")
+    p_info = subparsers.add_parser("info", help="查看 Splyra & LSPosed 状态")
+    p_info.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 格式输出")
 
     p_reload = subparsers.add_parser("reload", help="触发 API 102 模块热重载")
-    p_reload.add_argument("package", nargs="?", help="目标包名")
+    p_reload.add_argument("package", nargs="?", help="目标包名或片段")
 
     p_scope = subparsers.add_parser("scope", help="管理 LSPosed 模块作用域")
     p_scope.add_argument("scope_action", choices=["list", "add"], default="list", nargs="?")
-    p_scope.add_argument("target_package", nargs="?", help="包名")
+    p_scope.add_argument("target_package", nargs="?", help="包名或片段")
 
     p_push = subparsers.add_parser("push", help="仅推送本地脚本到手机端")
     p_push.add_argument("script", help="本地 Lua/.luac 脚本路径")
     p_push.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名（用于默认路径 /data/local/tmp/splyra_<pkg>.lua/.luac）")
     p_push.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="推送前编译为 .luac 字节码")
     p_push.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认: 64)")
-    p_push.add_argument("--dest", help=f"手机端目标路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua/.luac，无包名时为 {DEFAULT_REMOTE_LUA})")
+    p_push.add_argument("--dest", default=argparse.SUPPRESS, help=f"手机端目标路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua/.luac，无包名时为 {DEFAULT_REMOTE_LUA})")
 
-    p_log = subparsers.add_parser("log", help="监听日志输出")
-    p_log.add_argument("-c", "--clear", action="store_true", help="清空历史日志")
-    p_log.add_argument("-t", "--tag", help="日志 Tag (逗号分隔)")
+    p_log = subparsers.add_parser("log", help="实时监听 Logcat 日志 (管理持久化会话日志文件请用 `splyra logs`)")
+    p_log.add_argument("-c", "--clear", action="store_true", help="清空历史 logcat")
+    p_log.add_argument("-t", "--tag", default=argparse.SUPPRESS, help="日志 Tag (逗号分隔)")
+
+    p_logs = subparsers.add_parser("logs", help="查看、导出与清理持久化会话日志文件 (.log)")
+    p_logs.add_argument(
+        "logs_action",
+        choices=["list", "show", "cat", "pull", "clean", "rm"],
+        default="list",
+        nargs="?",
+        help="操作类型: list(默认), show/cat, pull, clean/rm",
+    )
+    p_logs.add_argument("target", nargs="?", help="目标日志文件序号 (#1 等) 或文件名片段")
+    p_logs.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名或片段")
+    p_logs.add_argument("-n", "--tail", type=int, default=None, help="show/cat 时仅显示末尾 N 行")
+    p_logs.add_argument("-g", "--grep", help="show/cat 时按子串过滤日志行")
+    p_logs.add_argument("-o", "--out", "--output", dest="out", help="pull 时本地输出目录或文件名")
+    p_logs.add_argument("--keep", type=int, default=None, help="clean 时保留最新 N 个文件，其余删除")
+    p_logs.add_argument("--all", action="store_true", help="pull 或 clean 全部文件（无 -p 时清理全部应用）")
+    p_logs.add_argument("-y", "--yes", action="store_true", help="跳过交互确认直接执行清理")
+    p_logs.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 格式输出")
+
+    p_doctor = subparsers.add_parser("doctor", help="环境与目标应用注入自检（设备/LSPosed/作用域/ABI/进程/日志）")
+    p_doctor.add_argument("-p", "--package", default=argparse.SUPPRESS, help="可选，顺带诊断指定目标包名或片段")
+    p_doctor.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 格式输出")
 
     p_eval = subparsers.add_parser("eval", help="单次执行 Lua 代码或脚本/.luac 文件")
     p_eval.add_argument("code", nargs="?", help="Lua 代码字符串")
-    p_eval.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名")
+    p_eval.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名或片段")
     p_eval.add_argument("-f", "--file", help="本地 Lua 或 .luac 文件路径")
     p_eval.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="对 -f 指定文件先编译为 .luac 再发送")
     p_eval.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认: 64)")
+    p_eval.add_argument("--timeout", type=float, default=argparse.SUPPRESS, help="请求等待超时时间（秒，默认: 60）")
+    p_eval.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 格式输出")
     p_eval.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help="REPL 本地转发端口")
 
     p_repl = subparsers.add_parser("repl", help="进入类似 Frida 的交互式 Lua 终端")
-    p_repl.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名 (支持别名，自动拉起)")
+    p_repl.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名或片段 (自动匹配并拉起)")
     p_repl.add_argument("-s", "-l", "--script", "--lua", default=argparse.SUPPRESS, help="进入 REPL 前先推送 Lua/.luac 脚本")
     p_repl.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="推送前编译为 .luac 字节码")
     p_repl.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认: 64)")
@@ -798,12 +1739,17 @@ def main():
     p_repl.add_argument("--port", type=int, default=argparse.SUPPRESS, help="REPL 端口")
 
     args = parser.parse_args()
+    set_json_mode(getattr(args, "json", False))
 
     if args.subcommand == "compile":
         cmd_compile(args)
         return
 
-    if args.subcommand in ("info", "reload", "scope", "push", "log", "run", "eval", "repl") or args.top_eval or args.package or args.script:
+    if args.subcommand == "doctor":
+        cmd_doctor(args)
+        return
+
+    if args.subcommand in ("info", "reload", "scope", "push", "log", "logs", "run", "eval", "repl") or args.top_eval or args.package or args.script:
         ensure_device()
 
     if args.subcommand == "info":
@@ -816,6 +1762,8 @@ def main():
         cmd_push(args)
     elif args.subcommand == "log":
         cmd_log(args)
+    elif args.subcommand == "logs":
+        cmd_logs(args)
     elif args.subcommand == "run":
         cmd_run(args)
     elif args.subcommand == "eval":

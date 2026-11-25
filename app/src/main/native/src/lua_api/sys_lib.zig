@@ -336,6 +336,7 @@ fn l_async(L: ?*lua.lua_State) callconv(.c) c_int {
     const cb_ref = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
 
     const task = std.heap.page_allocator.create(AsyncTask) catch {
+        log.e(TAG, "[Sys.async] failed to allocate AsyncTask (OOM)", .{});
         lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cb_ref);
         lua.lua_pushboolean(L, 0);
         return 1;
@@ -346,7 +347,9 @@ fn l_async(L: ?*lua.lua_State) callconv(.c) c_int {
     };
 
     var tid: usize = 0;
-    if (bionic.pthread_create(&tid, null, asyncWorker, task) != 0) {
+    const rc = bionic.pthread_create(&tid, null, asyncWorker, task);
+    if (rc != 0) {
+        log.e(TAG, "[Sys.async] pthread_create failed: errno={d}", .{rc});
         std.heap.page_allocator.destroy(task);
         lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cb_ref);
         lua.lua_pushboolean(L, 0);
@@ -365,6 +368,7 @@ fn l_on_main(L: ?*lua.lua_State) callconv(.c) c_int {
     const cls = g_module_cls;
     const mid = g_post_main_mid;
     if (vm == null or cls == null or mid == null) {
+        log.e(TAG, "[Sys.onMain] JNI main bridge unavailable", .{});
         lua.lua_pushboolean(L, 0);
         lua.lua_pushstring(L, "JNI main bridge unavailable");
         return 2;
@@ -380,6 +384,7 @@ fn l_on_main(L: ?*lua.lua_State) callconv(.c) c_int {
     if (env_rc == jni.JNI_EDETACHED) {
         env_rc = vm.*.*.AttachCurrentThread.?(vm, &env, null);
         if (env_rc != jni.JNI_OK or env == null) {
+            log.e(TAG, "[Sys.onMain] AttachCurrentThread failed: rc={d}", .{env_rc});
             lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cb_ref);
             lua.lua_pushboolean(L, 0);
             lua.lua_pushstring(L, "AttachCurrentThread failed");
@@ -389,6 +394,7 @@ fn l_on_main(L: ?*lua.lua_State) callconv(.c) c_int {
     } else if (env_rc == jni.JNI_OK and raw_env != null) {
         env = @ptrCast(@alignCast(raw_env));
     } else {
+        log.e(TAG, "[Sys.onMain] GetEnv failed: rc={d}", .{env_rc});
         lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cb_ref);
         lua.lua_pushboolean(L, 0);
         lua.lua_pushstring(L, "GetEnv failed");
@@ -402,6 +408,7 @@ fn l_on_main(L: ?*lua.lua_State) callconv(.c) c_int {
     env.*.*.CallStaticVoidMethodA.?(env, cls, mid, &args);
     if (env.*.*.ExceptionCheck.?(env) != 0) {
         env.*.*.ExceptionClear.?(env);
+        log.e(TAG, "[Sys.onMain] Java exception in postMainCallback", .{});
         lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cb_ref);
         lua.lua_pushboolean(L, 0);
         lua.lua_pushstring(L, "Java exception in postMainCallback");

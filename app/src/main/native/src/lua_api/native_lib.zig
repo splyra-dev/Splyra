@@ -2,6 +2,7 @@ const std = @import("std");
 const lua = @import("../head/luajit.zig");
 const lsp = @import("../head/lsposed.zig");
 const bionic = @import("../head/bionic.zig");
+const jni = @import("../head/jni.zig");
 const log = @import("../libs/log.zig");
 const lua_engine = @import("../runtime/lua_engine.zig");
 const module_registry = @import("../runtime/module_registry.zig");
@@ -74,6 +75,8 @@ pub fn luaopen_native(L: ?*lua.lua_State) callconv(.c) c_int {
     lua.lua_setfield(L, t_idx, "resolve");
     lua.lua_pushcfunction(L, l_hooks);
     lua.lua_setfield(L, t_idx, "hooks");
+    lua.lua_pushcfunction(L, l_hook_register_natives);
+    lua.lua_setfield(L, t_idx, "hookRegisterNatives");
 
     // 合并 KittyMemory / ELF / 指针 / 扫描 / 补丁 / Module 能力到 Native 表
     memory_lib.registerIntoTable(L, t_idx);
@@ -493,6 +496,7 @@ fn l_hook_enable(L: ?*lua.lua_State) callconv(.c) c_int {
     }
 
     const hook_func = lsp.hook_func orelse {
+        log.e(TAG, "[Native.Hook] enable failed: lsp.hook_func is not initialized", .{});
         lua.lua_pushboolean(L, 0);
         return 1;
     };
@@ -502,7 +506,13 @@ fn l_hook_enable(L: ?*lua.lua_State) callconv(.c) c_int {
     else
         &local_backup;
 
-    if (hook_func(h.target, h.entry_ptr, backup_dest) != 0 or backup_dest.* == null) {
+    const rc = hook_func(h.target, h.entry_ptr, backup_dest);
+    if (rc != 0 or backup_dest.* == null) {
+        log.e(TAG, "[Native.Hook] enable failed: hook_func target=0x{x} rc={d} backup={any}", .{
+            @intFromPtr(h.target),
+            rc,
+            backup_dest.* != null,
+        });
         lua.lua_pushboolean(L, 0);
         return 1;
     }
@@ -517,6 +527,10 @@ fn l_hook_enable(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_rawgeti(L, ctx_idx, 3); // sig
         lua.lua_pushlightuserdata(L, backup_dest.*);
         if (lua.lua_pcall(L, 2, 1, 0) != lua.LUA_OK) {
+            var err_len: usize = 0;
+            const err_ptr = lua.lua_tolstring(L, -1, &err_len);
+            const err_msg = if (err_ptr != null) err_ptr[0..err_len] else "unknown";
+            log.e(TAG, "[Native.Hook] enable ffi.cast failed: {s}", .{err_msg});
             lua.lua_settop(L, base_top);
             lua.lua_pushboolean(L, 0);
             return 1;
@@ -729,6 +743,7 @@ fn installHook(
         isLibcTarget(@intFromPtr(target));
 
     const hook_func = lsp.hook_func orelse {
+        log.e(TAG, "[Native.hook] failed: lsp.hook_func is not initialized", .{});
         return lua.luaL_error(L, "lsp.hook_func is not initialized");
     };
 
@@ -796,6 +811,11 @@ fn installHook(
     const res = hook_func(target, entry_ptr, backup_dest);
     if (res != 0 or backup_dest.* == null) {
         if (slot_idx) |sid| hook_trampoline.freeSlot(sid);
+        log.e(TAG, "[Native.hook] hook_func failed: target=0x{x} rc={d} backup={any}", .{
+            @intFromPtr(target),
+            res,
+            backup_dest.* != null,
+        });
         return lua.luaL_error(L, "lsp.hook_func failed with code: %d", res);
     }
 
@@ -1406,6 +1426,7 @@ fn installAttach(
         isLibcTarget(@intFromPtr(target));
 
     const hook_func = lsp.hook_func orelse {
+        log.e(TAG, "[Native.hook] failed: lsp.hook_func is not initialized", .{});
         return lua.luaL_error(L, "lsp.hook_func is not initialized");
     };
 
@@ -1413,6 +1434,7 @@ fn installAttach(
     const slot_ctx_ref = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
 
     const sid = attach_trampoline.allocSlot(slot_ctx_ref, has_enter, has_leave, use_libc_guard) orelse {
+        log.e(TAG, "[Native.attach] slot pool full (max {d})", .{attach_trampoline.MAX_ATTACH_SLOTS});
         lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, slot_ctx_ref);
         return lua.luaL_error(L, "Native.attach slot pool full (max %d)", @as(c_int, attach_trampoline.MAX_ATTACH_SLOTS));
     };
@@ -1431,6 +1453,11 @@ fn installAttach(
     if (res != 0 or backup_dest.* == null) {
         attach_trampoline.freeSlot(sid);
         lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, slot_ctx_ref);
+        log.e(TAG, "[Native.attach] hook_func failed: target=0x{x} rc={d} backup={any}", .{
+            @intFromPtr(target),
+            res,
+            backup_dest.* != null,
+        });
         return lua.luaL_error(L, "lsp.hook_func failed with code: %d", res);
     }
 
@@ -1715,5 +1742,317 @@ fn l_hooks(L: ?*lua.lua_State) callconv(.c) c_int {
         }
     }
 
+    return 1;
+}
+
+// ==================== JNI RegisterNatives 动态监听 ====================
+
+const RegisterNativesFn = *const fn ([*c]jni.JNIEnv, jni.jclass, [*c]const jni.JNINativeMethod, jni.jint) callconv(.c) jni.jint;
+
+var g_jni_register_natives_ptr: ?*const anyopaque = null;
+var g_orig_register_natives: ?RegisterNativesFn = null;
+var g_reg_natives_hooked: bool = false;
+var g_reg_natives_enabled: bool = false;
+var g_reg_natives_unhooked: bool = true;
+var g_reg_natives_cb_ref: c_int = lua.LUA_NOREF;
+var g_reg_natives_filter_buf: [256]u8 = @splat(0);
+var g_reg_natives_filter_len: usize = 0;
+var g_reg_natives_gen: u64 = 0;
+
+threadlocal var tl_in_reg_natives: bool = false;
+
+pub fn initJniRegisterNatives(env: [*c]jni.JNIEnv) void {
+    if (g_jni_register_natives_ptr != null or env == null) return;
+    if (env.*.*.RegisterNatives) |fn_ptr| {
+        g_jni_register_natives_ptr = @ptrCast(fn_ptr);
+    }
+}
+
+fn readJniClassName(env: [*c]jni.JNIEnv, clazz: jni.jclass, buf: *[256]u8) []const u8 {
+    if (env == null or clazz == null) return "<null>";
+    if (env.*.*.PushLocalFrame.?(env, 8) != jni.JNI_OK) return "<unknown>";
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+
+    const cls_cls = env.*.*.FindClass.?(env, "java/lang/Class") orelse {
+        if (env.*.*.ExceptionCheck.?(env) != 0) env.*.*.ExceptionClear.?(env);
+        return "<unknown>";
+    };
+    const mid_get_name = env.*.*.GetMethodID.?(env, cls_cls, "getName", "()Ljava/lang/String;") orelse {
+        if (env.*.*.ExceptionCheck.?(env) != 0) env.*.*.ExceptionClear.?(env);
+        return "<unknown>";
+    };
+    const jname = env.*.*.CallObjectMethod.?(env, clazz, mid_get_name);
+    if (env.*.*.ExceptionCheck.?(env) != 0) {
+        env.*.*.ExceptionClear.?(env);
+        return "<unknown>";
+    }
+    if (jname == null) return "<unknown>";
+
+    const cptr = env.*.*.GetStringUTFChars.?(env, jname, null) orelse return "<unknown>";
+    defer env.*.*.ReleaseStringUTFChars.?(env, jname, cptr);
+
+    const span = std.mem.span(@as([*:0]const u8, @ptrCast(cptr)));
+    const n = @min(span.len, buf.len);
+    @memcpy(buf[0..n], span[0..n]);
+    return buf[0..n];
+}
+
+fn resolveModShortText(addr: usize, buf: *[256]u8) []const u8 {
+    if (addr == 0) return "0x0";
+    var dl_info: bionic.DlInfo = .{};
+    if (bionic.dladdr(@ptrFromInt(addr), &dl_info) != 0) {
+        if (dl_info.dli_fname) |cf| {
+            const p = std.mem.span(cf);
+            const mod = if (std.mem.lastIndexOfScalar(u8, p, '/')) |i| p[i + 1 ..] else p;
+            const base = if (dl_info.dli_fbase) |fb| @intFromPtr(fb) else 0;
+            const off = if (base != 0 and addr >= base) addr - base else 0;
+            return std.fmt.bufPrint(buf, "{s}+0x{x}", .{ mod, off }) catch "0x0";
+        }
+    }
+    if (memory.maps.findMapByAddress(addr)) |m| {
+        const p = m.pathname();
+        const mod = if (std.mem.lastIndexOfScalar(u8, p, '/')) |i| p[i + 1 ..] else p;
+        const off = if (addr >= m.start) addr - m.start else 0;
+        if (mod.len > 0) return std.fmt.bufPrint(buf, "{s}+0x{x}", .{ mod, off }) catch "0x0";
+    }
+    return std.fmt.bufPrint(buf, "0x{x}", .{addr}) catch "0x0";
+}
+
+fn regNativesProxy(
+    env: [*c]jni.JNIEnv,
+    clazz: jni.jclass,
+    methods: [*c]const jni.JNINativeMethod,
+    n_methods: jni.jint,
+) callconv(.c) jni.jint {
+    const orig = g_orig_register_natives orelse return -1;
+    if (tl_in_reg_natives) {
+        return orig(env, clazz, methods, n_methods);
+    }
+    tl_in_reg_natives = true;
+    defer tl_in_reg_natives = false;
+
+    const rc = orig(env, clazz, methods, n_methods);
+    if (!g_reg_natives_enabled or n_methods <= 0 or methods == null) {
+        return rc;
+    }
+
+    var cls_buf: [256]u8 = undefined;
+    const cls_name = readJniClassName(env, clazz, &cls_buf);
+    if (g_reg_natives_filter_len > 0) {
+        const filter = g_reg_natives_filter_buf[0..g_reg_natives_filter_len];
+        if (std.mem.indexOf(u8, cls_name, filter) == null) {
+            return rc;
+        }
+    }
+
+    const count: usize = @intCast(n_methods);
+    if (g_reg_natives_cb_ref == lua.LUA_NOREF) {
+        var mod_buf: [256]u8 = undefined;
+        for (0..count) |i| {
+            const m = methods[i];
+            const mname = if (m.name != null) std.mem.span(m.name) else "?";
+            const msig = if (m.signature != null) std.mem.span(m.signature) else "?";
+            const addr: usize = if (m.fnPtr != null) @intFromPtr(m.fnPtr) else 0;
+            const loc = resolveModShortText(addr, &mod_buf);
+            log.i(TAG, "[RegisterNatives] {s}.{s}{s} -> {s} (rc={d})", .{ cls_name, mname, msig, loc, rc });
+        }
+        return rc;
+    }
+
+    lua_engine.lock();
+    defer lua_engine.unlock();
+
+    const L = lua_engine.getState() orelse return rc;
+    const base_top = lua.lua_gettop(L);
+    defer lua.lua_settop(L, base_top);
+
+    lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, g_reg_natives_cb_ref);
+    if (!lua.lua_isfunction(L, -1)) return rc;
+
+    lua.lua_pushlstring(L, cls_name.ptr, cls_name.len);
+    lua.lua_createtable(L, @intCast(count), 0);
+    const arr_idx = lua.lua_gettop(L);
+    for (0..count) |i| {
+        const m = methods[i];
+        const mname = if (m.name != null) std.mem.span(m.name) else "";
+        const msig = if (m.signature != null) std.mem.span(m.signature) else "";
+        const addr: usize = if (m.fnPtr != null) @intFromPtr(m.fnPtr) else 0;
+
+        lua.lua_createtable(L, 0, 5);
+        const row = lua.lua_gettop(L);
+
+        lua.lua_pushlstring(L, mname.ptr, mname.len);
+        lua.lua_setfield(L, row, "name");
+
+        lua.lua_pushlstring(L, msig.ptr, msig.len);
+        lua.lua_setfield(L, row, "sig");
+        lua.lua_pushlstring(L, msig.ptr, msig.len);
+        lua.lua_setfield(L, row, "signature");
+
+        _ = helpers.pushPtrRaw(L, addr);
+        lua.lua_setfield(L, row, "fnPtr");
+
+        _ = helpers.pushResolvedAddrTable(L, addr);
+        lua.lua_setfield(L, row, "resolved");
+
+        lua.lua_rawseti(L, arr_idx, @intCast(i + 1));
+    }
+    lua.lua_pushinteger(L, rc);
+
+    if (lua.lua_pcall(L, 3, 0, 0) != lua.LUA_OK) {
+        var err_len: usize = 0;
+        const err_ptr = lua.lua_tolstring(L, -1, &err_len);
+        const err = if (err_ptr != null and err_len > 0) err_ptr[0..err_len] else "unknown";
+        log.e(TAG, "[Native.hookRegisterNatives] callback error: {s}", .{err});
+    }
+    return rc;
+}
+
+fn checkRegNativesGen(L: ?*lua.lua_State, idx: c_int) ?u64 {
+    if (!lua.lua_istable(L, idx)) return null;
+    lua.lua_getfield(L, idx, "_gen");
+    const has = lua.lua_isnumber(L, -1) != 0;
+    const gen: u64 = if (has) @intFromFloat(lua.lua_tonumber(L, -1)) else 0;
+    lua.lua_pop(L, 1);
+    if (!has or gen != g_reg_natives_gen) return null;
+    return gen;
+}
+
+fn l_reg_natives_is_enabled(L: ?*lua.lua_State) callconv(.c) c_int {
+    const valid = checkRegNativesGen(L, 1) != null;
+    lua.lua_pushboolean(L, if (valid and !g_reg_natives_unhooked and g_reg_natives_enabled) 1 else 0);
+    return 1;
+}
+
+fn l_reg_natives_is_unhooked(L: ?*lua.lua_State) callconv(.c) c_int {
+    const valid = checkRegNativesGen(L, 1) != null;
+    lua.lua_pushboolean(L, if (!valid or g_reg_natives_unhooked) 1 else 0);
+    return 1;
+}
+
+fn l_reg_natives_enable(L: ?*lua.lua_State) callconv(.c) c_int {
+    if (checkRegNativesGen(L, 1) == null) {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    }
+    if (lua.lua_gettop(L) < 2 or lua.lua_isnil(L, 2)) {
+        lua.lua_pushboolean(L, if (!g_reg_natives_unhooked and g_reg_natives_enabled) 1 else 0);
+        return 1;
+    }
+    if (g_reg_natives_unhooked) {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    }
+    g_reg_natives_enabled = lua.lua_toboolean(L, 2) != 0;
+    lua.lua_pushboolean(L, 1);
+    return 1;
+}
+
+fn l_reg_natives_unhook(L: ?*lua.lua_State) callconv(.c) c_int {
+    if (checkRegNativesGen(L, 1) == null or g_reg_natives_unhooked) {
+        lua.lua_pushboolean(L, 1);
+        return 1;
+    }
+    g_reg_natives_enabled = false;
+    g_reg_natives_unhooked = true;
+    g_reg_natives_filter_len = 0;
+    if (g_reg_natives_cb_ref != lua.LUA_NOREF) {
+        lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, g_reg_natives_cb_ref);
+        g_reg_natives_cb_ref = lua.LUA_NOREF;
+    }
+    if (g_reg_natives_hooked) {
+        if (g_jni_register_natives_ptr) |target| {
+            if (lsp.unhook_func) |unhook_fn| {
+                if (unhook_fn(@constCast(target)) == 0) {
+                    g_reg_natives_hooked = false;
+                    g_orig_register_natives = null;
+                }
+            }
+        }
+    }
+    lua.lua_pushboolean(L, 1);
+    return 1;
+}
+
+/// Native.hookRegisterNatives([cb], [opts]) -> HookHandle
+fn l_hook_register_natives(L: ?*lua.lua_State) callconv(.c) c_int {
+    const target = g_jni_register_natives_ptr orelse {
+        log.e(TAG, "[Native.hookRegisterNatives] JNI RegisterNatives pointer is not initialized", .{});
+        return lua.luaL_error(L, "JNI RegisterNatives pointer is not initialized");
+    };
+    const hook_func = lsp.hook_func orelse {
+        log.e(TAG, "[Native.hookRegisterNatives] lsp.hook_func is not initialized", .{});
+        return lua.luaL_error(L, "lsp.hook_func is not initialized");
+    };
+
+    var cb_idx: ?c_int = null;
+    var opts_idx: ?c_int = null;
+    const argc = lua.lua_gettop(L);
+    if (argc >= 1 and !lua.lua_isnil(L, 1)) {
+        if (lua.lua_isfunction(L, 1)) {
+            cb_idx = 1;
+            if (argc >= 2 and lua.lua_istable(L, 2)) opts_idx = 2;
+        } else if (lua.lua_istable(L, 1)) {
+            opts_idx = 1;
+        } else {
+            return lua.luaL_error(L, "usage: Native.hookRegisterNatives([cb], [opts])");
+        }
+    }
+
+    var filter_slice: []const u8 = "";
+    if (opts_idx) |oi| {
+        lua.lua_getfield(L, oi, "filter");
+        if (lua.lua_isstring(L, -1) != 0) {
+            var flen: usize = 0;
+            const fptr = lua.lua_tolstring(L, -1, &flen);
+            if (fptr != null and flen > 0) filter_slice = fptr[0..flen];
+        }
+        lua.lua_pop(L, 1);
+    }
+
+    if (g_reg_natives_cb_ref != lua.LUA_NOREF) {
+        lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, g_reg_natives_cb_ref);
+        g_reg_natives_cb_ref = lua.LUA_NOREF;
+    }
+    if (cb_idx) |ci| {
+        lua.lua_pushvalue(L, ci);
+        g_reg_natives_cb_ref = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
+    }
+
+    const fn_copy = @min(filter_slice.len, g_reg_natives_filter_buf.len);
+    if (fn_copy > 0) @memcpy(g_reg_natives_filter_buf[0..fn_copy], filter_slice[0..fn_copy]);
+    g_reg_natives_filter_len = fn_copy;
+
+    if (!g_reg_natives_hooked) {
+        var backup_ptr: ?*anyopaque = null;
+        const res = hook_func(@constCast(target), @ptrCast(&regNativesProxy), &backup_ptr);
+        if (res != 0 or backup_ptr == null) {
+            if (g_reg_natives_cb_ref != lua.LUA_NOREF) {
+                lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, g_reg_natives_cb_ref);
+                g_reg_natives_cb_ref = lua.LUA_NOREF;
+            }
+            log.e(TAG, "[Native.hookRegisterNatives] hook_func failed rc={d}", .{res});
+            return lua.luaL_error(L, "Native.hookRegisterNatives failed with code: %d", res);
+        }
+        g_orig_register_natives = @ptrCast(@alignCast(backup_ptr));
+        g_reg_natives_hooked = true;
+    }
+
+    g_reg_natives_gen +%= 1;
+    g_reg_natives_enabled = true;
+    g_reg_natives_unhooked = false;
+
+    lua.lua_createtable(L, 0, 5);
+    const h = lua.lua_gettop(L);
+    lua.lua_pushnumber(L, @floatFromInt(g_reg_natives_gen));
+    lua.lua_setfield(L, h, "_gen");
+    lua.lua_pushcfunction(L, l_reg_natives_unhook);
+    lua.lua_setfield(L, h, "unhook");
+    lua.lua_pushcfunction(L, l_reg_natives_enable);
+    lua.lua_setfield(L, h, "enable");
+    lua.lua_pushcfunction(L, l_reg_natives_is_enabled);
+    lua.lua_setfield(L, h, "isEnabled");
+    lua.lua_pushcfunction(L, l_reg_natives_is_unhooked);
+    lua.lua_setfield(L, h, "isUnhooked");
     return 1;
 }

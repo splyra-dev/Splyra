@@ -386,7 +386,7 @@ local function run_tests(pkg)
     Dex.clearCache(CACHE_KEY)
 
     local buildCount = 0
-    local cold = Dex.cached(CACHE_KEY, function(d)
+    local function cacheBuilder(d)
         buildCount = buildCount + 1
         return {
             cls = d:findClass({ name = T.cls }),
@@ -394,20 +394,23 @@ local function run_tests(pkg)
             tag = "cold",
             version = 1,
         }
-    end)
+    end
+    local cold = Dex.cached(CACHE_KEY, cacheBuilder)
     check("E1 冷启动执行 builder", buildCount == 1, "builds=" .. buildCount)
     check("E1b 冷启动结果含 DexClass/DexMethod",
         cold ~= nil and cold.cls ~= nil and cold.method ~= nil and cold.tag == "cold",
         cold and (tostring(cold.cls) .. " " .. tostring(cold.method)))
 
     local loadedAfterCold = Dex.isLoaded()
+    local warmSame = Dex.cached(CACHE_KEY, cacheBuilder)
     local hitCount = 0
-    local warm = Dex.cached(CACHE_KEY, function(d)
+    local warm = Dex.cached(CACHE_KEY, { autoInvalidate = false }, function(d)
         hitCount = hitCount + 1
         return { tag = "should-not-run" }
     end)
-    check("E2 热启动跳过 builder", hitCount == 0, "runs=" .. hitCount)
-    check("E2b 热启动命中缓存数据", warm ~= nil and warm.tag == "cold" and warm.version == 1,
+    check("E2 热启动跳过 builder", buildCount == 1 and hitCount == 0,
+        "builds=" .. buildCount .. " runs=" .. hitCount)
+    check("E2b 热启动命中缓存数据", warmSame ~= nil and warmSame.tag == "cold" and warm ~= nil and warm.tag == "cold" and warm.version == 1,
         warm and tostring(warm.tag))
     check("E2c 热启动还原 DexClass", warm ~= nil and warm.cls ~= nil and warm.cls.name == T.cls,
         warm and warm.cls and warm.cls.name)

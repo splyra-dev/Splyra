@@ -1,5 +1,24 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const lua = @import("../head/luajit.zig");
+const log = @import("../libs/log.zig");
+
+const is_android = builtin.abi == .android or builtin.abi == .androideabi;
+
+fn logErr(comptime fmt: []const u8, args: anytype) void {
+    if (is_android) log.e("Splyra", fmt, args);
+}
+
+fn appendOut(out: *std.ArrayList(u8), alloc: std.mem.Allocator, data: []const u8) void {
+    out.appendSlice(alloc, data) catch logErr("[REPL] evalLuaCode output buffer append failed (OOM, len={d})", .{data.len});
+}
+
+fn finishOut(out: *std.ArrayList(u8), alloc: std.mem.Allocator) []u8 {
+    return out.toOwnedSlice(alloc) catch blk: {
+        logErr("[REPL] evalLuaCode output toOwnedSlice failed (OOM)", .{});
+        break :blk &.{};
+    };
+}
 
 fn isLuaJitBytecode(code: []const u8) bool {
     return code.len >= 3 and code[0] == 0x1b and code[1] == 'L' and code[2] == 'J';
@@ -13,8 +32,14 @@ threadlocal var tl_capture_alloc: std.mem.Allocator = undefined;
 /// 供 lua_engine 的 print 实现调用
 pub fn capturePrint(msg: []const u8) void {
     const buf = tl_capture_buf orelse return;
-    buf.appendSlice(tl_capture_alloc, msg) catch return;
-    buf.append(tl_capture_alloc, '\n') catch return;
+    buf.appendSlice(tl_capture_alloc, msg) catch {
+        logErr("[REPL] capturePrint buffer append failed (OOM, len={d})", .{msg.len});
+        return;
+    };
+    buf.append(tl_capture_alloc, '\n') catch {
+        logErr("[REPL] capturePrint newline append failed (OOM)", .{});
+        return;
+    };
 }
 
 pub const EvalResult = struct {
@@ -49,8 +74,8 @@ pub fn evalLuaCode(L: ?*lua.lua_State, allocator: std.mem.Allocator, code: []con
             var err_len: usize = 0;
             const err_ptr = lua.lua_tolstring(L, -1, &err_len);
             const msg = if (err_ptr != null) err_ptr[0..err_len] else "syntax error";
-            out.appendSlice(allocator, msg) catch {};
-            return .{ .status = 1, .output = out.toOwnedSlice(allocator) catch &.{} };
+            appendOut(&out, allocator, msg);
+            return .{ .status = 1, .output = finishOut(&out, allocator) };
         }
     }
 
@@ -58,8 +83,8 @@ pub fn evalLuaCode(L: ?*lua.lua_State, allocator: std.mem.Allocator, code: []con
         var err_len: usize = 0;
         const err_ptr = lua.lua_tolstring(L, -1, &err_len);
         const msg = if (err_ptr != null) err_ptr[0..err_len] else "runtime error";
-        out.appendSlice(allocator, msg) catch {};
-        return .{ .status = 1, .output = out.toOwnedSlice(allocator) catch &.{} };
+        appendOut(&out, allocator, msg);
+        return .{ .status = 1, .output = finishOut(&out, allocator) };
     }
 
     const top_after = lua.lua_gettop(L);
@@ -68,13 +93,13 @@ pub fn evalLuaCode(L: ?*lua.lua_State, allocator: std.mem.Allocator, code: []con
         const tostring_idx = lua.lua_gettop(L);
         var i: c_int = top_before + 1;
         while (i <= top_after) : (i += 1) {
-            if (i > top_before + 1) out.append(allocator, '\t') catch {};
+            if (i > top_before + 1) appendOut(&out, allocator, "\t");
             lua.lua_pushvalue(L, tostring_idx);
             lua.lua_pushvalue(L, i);
             if (lua.lua_pcall(L, 1, 1, 0) == lua.LUA_OK) {
                 var rlen: usize = 0;
                 const rptr = lua.lua_tolstring(L, -1, &rlen);
-                if (rptr != null) out.appendSlice(allocator, rptr[0..rlen]) catch {};
+                if (rptr != null) appendOut(&out, allocator, rptr[0..rlen]);
             }
             lua.lua_settop(L, tostring_idx);
         }
@@ -84,7 +109,7 @@ pub fn evalLuaCode(L: ?*lua.lua_State, allocator: std.mem.Allocator, code: []con
         _ = out.pop();
     }
 
-    return .{ .status = 0, .output = out.toOwnedSlice(allocator) catch &.{} };
+    return .{ .status = 0, .output = finishOut(&out, allocator) };
 }
 
 test "repl.evalLuaCode expression, statement and print capture" {

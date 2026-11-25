@@ -126,7 +126,8 @@ object JavaBridge {
         }
         try {
             nativeOnPackageLoaded(param.packageName, param.isFirstPackage, defaultCl, param.applicationInfo)
-        } catch (_: UnsatisfiedLinkError) {
+        } catch (e: UnsatisfiedLinkError) {
+            Log.e(TAG, "onPackageLoaded failed: native JNI not bound (libsplyra.so failed to load?)", e)
         }
     }
 
@@ -159,7 +160,8 @@ object JavaBridge {
                 param.applicationInfo,
                 factory,
             )
-        } catch (_: UnsatisfiedLinkError) {
+        } catch (e: UnsatisfiedLinkError) {
+            Log.e(TAG, "onPackageReady failed: native JNI not bound (libsplyra.so failed to load?)", e)
         }
     }
 
@@ -169,7 +171,8 @@ object JavaBridge {
         packageReady = true
         try {
             nativeOnSystemServerStarting(param.classLoader)
-        } catch (_: UnsatisfiedLinkError) {
+        } catch (e: UnsatisfiedLinkError) {
+            Log.e(TAG, "onSystemServerStarting failed: native JNI not bound (libsplyra.so failed to load?)", e)
         }
     }
 
@@ -194,7 +197,8 @@ object JavaBridge {
                     if (app != null) {
                         try {
                             nativeOnApplicationCreate(app)
-                        } catch (_: UnsatisfiedLinkError) {
+                        } catch (e: UnsatisfiedLinkError) {
+                            Log.e(TAG, "onApplicationCreate failed: native JNI not bound (libsplyra.so failed to load?)", e)
                         }
                     }
                     res
@@ -307,7 +311,10 @@ object JavaBridge {
 
         Thread({
             try {
-                val dir = resolveLogDir(app) ?: return@Thread
+                val dir = resolveLogDir(app) ?: run {
+                    Log.w(TAG, "Persistent log disabled: no writable splyra_logs dir for ${app.packageName}")
+                    return@Thread
+                }
                 val existing = dir.listFiles { f -> f.isFile && f.name.endsWith(".log") }
                 if (existing != null && existing.size >= MAX_LOG_FILES) {
                     existing.sortBy { it.lastModified() }
@@ -325,7 +332,8 @@ object JavaBridge {
                 val logFile = File(dir, "${stamp}${subproc}_pid${Process.myPid()}.log")
                 val tzOffsetSec = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000
                 nativeInitLogFile(logFile.absolutePath, tzOffsetSec)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to initialize persistent session log file: $t")
             }
         }, "splyra-log-init").apply {
             isDaemon = true

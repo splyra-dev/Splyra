@@ -16,6 +16,9 @@ const il2cpp_lib = @import("lua_api/il2cpp_lib.zig");
 const java_lib = @import("lua_api/java_lib.zig");
 const ui_lib = @import("lua_api/ui_lib.zig");
 const dex_lib = @import("lua_api/dex_lib.zig");
+const json_lib = @import("lua_api/json_lib.zig");
+const crypto_lib = @import("lua_api/crypto_lib.zig");
+const fs_lib = @import("lua_api/fs_lib.zig");
 const repl_server = @import("repl/server.zig");
 const memory = @import("memory/mod.zig");
 
@@ -30,6 +33,7 @@ fn nativeStartEngine(
 ) callconv(.c) void {
     sys_lib.initJniBridge(env, thiz);
     java_lib.initJniBridge(env, thiz);
+    native_lib.initJniRegisterNatives(env);
 
     if (process_name != null) {
         if (env.*.*.GetStringUTFChars.?(env, process_name, null)) |c_proc| {
@@ -53,6 +57,9 @@ fn nativeStartEngine(
     java_lib.register(L);
     ui_lib.register(L);
     dex_lib.register(L);
+    json_lib.register(L);
+    crypto_lib.register(L);
+    fs_lib.register(L);
     repl_server.start();
 
     if (script_bytes == null) return;

@@ -64,7 +64,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 @Keep
 object DexBridge {
-    private const val TAG = "SplyraDex"
+    private const val TAG = "Splyra"
     private const val CACHE_SCHEMA_VERSION = 1
 
     private val loadLock = Any()
@@ -82,14 +82,26 @@ object DexBridge {
         val classLoader: ClassLoader?,
         val memory: Boolean,
         val createdAtMs: Long,
+        val apkPaths: List<String> = emptyList(),
+        val rawDexBytes: List<ByteArray> = emptyList(),
+        @Volatile var exportedSmaliDir: File? = null,
+        @Volatile var smaliIndexes: List<SmaliDecoder.DexIndex>? = null,
     )
+
+    @Volatile
+    private var offlineAppIndexes: List<SmaliDecoder.DexIndex>? = null
 
     private fun ensureNativeLoaded() {
         if (nativeLoaded) return
         synchronized(loadLock) {
             if (!nativeLoaded) {
-                System.loadLibrary("dexkit")
-                nativeLoaded = true
+                try {
+                    System.loadLibrary("dexkit")
+                    nativeLoaded = true
+                } catch (t: Throwable) {
+                    Log.e(TAG, "[Dex] Failed to load libdexkit.so", t)
+                    throw t
+                }
             }
         }
     }
@@ -110,69 +122,91 @@ object DexBridge {
 
     @JvmStatic
     fun open(optsJson: String?, customLoader: ClassLoader?, dexBytes: Any?): Int {
-        ensureNativeLoaded()
-        val opts = if (optsJson.isNullOrBlank()) JSONObject() else JSONObject(optsJson)
-        val loader = customLoader ?: JavaBridge.getAppClassLoader()
-        val appInfo = JavaBridge.getApplicationInfo()
+        try {
+            ensureNativeLoaded()
+            val opts = if (optsJson.isNullOrBlank()) JSONObject() else JSONObject(optsJson)
+            val loader = customLoader ?: JavaBridge.getAppClassLoader()
+            val appInfo = JavaBridge.getApplicationInfo()
 
-        val sourceDesc: String
-        var usedMemory = false
-        val bridge: DexKitBridge = when {
-            dexBytes is ByteArray -> {
-                sourceDesc = "bytes:${dexBytes.size}"
-                DexKitBridge.create(arrayOf(dexBytes))
-            }
-            dexBytes is Collection<*> -> {
-                val list = dexBytes.filterIsInstance<ByteArray>()
-                require(list.isNotEmpty()) { "dexBytes collection contains no ByteArray entries" }
-                sourceDesc = "bytes_list:${list.size}"
-                DexKitBridge.create(list.toTypedArray())
-            }
-            opts.optString("apk", "").isNotEmpty() || opts.optString("path", "").isNotEmpty() -> {
-                val p = opts.optString("apk", "").ifEmpty { opts.optString("path") }
-                sourceDesc = "path:$p"
-                DexKitBridge.create(p)
-            }
-            opts.optBoolean("memory", false) -> {
-                usedMemory = true
-                sourceDesc = "memory:${loader.javaClass.simpleName}"
-                DexKitBridge.create(loader, true)
-            }
-            else -> {
-                val hasSplits = appInfo?.splitSourceDirs?.isNotEmpty() == true
-                if (hasSplits) {
-                    sourceDesc = "loader:${loader.javaClass.simpleName}"
-                    try {
-                        DexKitBridge.create(loader, false)
-                    } catch (e: Throwable) {
-                        val apkPath = appInfo.sourceDir ?: throw e
-                        DexKitBridge.create(apkPath)
-                    }
-                } else {
-                    val apkPath = appInfo?.sourceDir
-                    if (!apkPath.isNullOrEmpty()) {
-                        sourceDesc = "apk:$apkPath"
-                        DexKitBridge.create(apkPath)
+            val sourceDesc: String
+            var usedMemory = false
+            val apkPaths = ArrayList<String>()
+            val rawDexBytes = ArrayList<ByteArray>()
+            val bridge: DexKitBridge = when {
+                dexBytes is ByteArray -> {
+                    sourceDesc = "bytes:${dexBytes.size}"
+                    rawDexBytes.add(dexBytes)
+                    DexKitBridge.create(arrayOf(dexBytes))
+                }
+                dexBytes is Collection<*> -> {
+                    val list = dexBytes.filterIsInstance<ByteArray>()
+                    require(list.isNotEmpty()) { "dexBytes collection contains no ByteArray entries" }
+                    sourceDesc = "bytes_list:${list.size}"
+                    rawDexBytes.addAll(list)
+                    DexKitBridge.create(list.toTypedArray())
+                }
+                opts.optString("apk", "").isNotEmpty() || opts.optString("path", "").isNotEmpty() -> {
+                    val p = opts.optString("apk", "").ifEmpty { opts.optString("path") }
+                    sourceDesc = "path:$p"
+                    apkPaths.add(p)
+                    DexKitBridge.create(p)
+                }
+                opts.optBoolean("memory", false) -> {
+                    usedMemory = true
+                    sourceDesc = "memory:${loader.javaClass.simpleName}"
+                    DexKitBridge.create(loader, true)
+                }
+                else -> {
+                    appInfo?.sourceDir?.let { apkPaths.add(it) }
+                    appInfo?.splitSourceDirs?.let { apkPaths.addAll(it) }
+                    val hasSplits = appInfo?.splitSourceDirs?.isNotEmpty() == true
+                    if (hasSplits) {
+                        sourceDesc = "loader:${loader.javaClass.simpleName}"
+                        try {
+                            DexKitBridge.create(loader, false)
+                        } catch (e: Throwable) {
+                            Log.w(TAG, "[Dex.open] ClassLoader bridge failed, falling back to base APK: $e")
+                            val apkPath = appInfo.sourceDir ?: throw e
+                            DexKitBridge.create(apkPath)
+                        }
                     } else {
-                        usedMemory = true
-                        sourceDesc = "loader_mem:${loader.javaClass.simpleName}"
-                        DexKitBridge.create(loader, true)
+                        val apkPath = appInfo?.sourceDir
+                        if (!apkPath.isNullOrEmpty()) {
+                            sourceDesc = "apk:$apkPath"
+                            DexKitBridge.create(apkPath)
+                        } else {
+                            usedMemory = true
+                            sourceDesc = "loader_mem:${loader.javaClass.simpleName}"
+                            DexKitBridge.create(loader, true)
+                        }
                     }
                 }
             }
-        }
 
-        val threads = opts.optInt("threads", 0)
-        if (threads > 0) {
-            bridge.setThreadNum(threads)
-        }
-        if (opts.optBoolean("fullCache", false)) {
-            bridge.initFullCache()
-        }
+            val threads = opts.optInt("threads", 0)
+            if (threads > 0) {
+                bridge.setThreadNum(threads)
+            }
+            if (opts.optBoolean("fullCache", false)) {
+                bridge.initFullCache()
+            }
 
-        val id = nextSessionId.getAndIncrement()
-        sessions[id] = DexSession(id, bridge, sourceDesc, loader, usedMemory, System.currentTimeMillis())
-        return id
+            val id = nextSessionId.getAndIncrement()
+            sessions[id] = DexSession(
+                id = id,
+                bridge = bridge,
+                source = sourceDesc,
+                classLoader = loader,
+                memory = usedMemory,
+                createdAtMs = System.currentTimeMillis(),
+                apkPaths = apkPaths,
+                rawDexBytes = rawDexBytes,
+            )
+            return id
+        } catch (t: Throwable) {
+            Log.e(TAG, "[Dex.open] Failed to open DexSession (opts=$optsJson): $t", t)
+            throw t
+        }
     }
 
     private fun requireSession(sessionId: Int): DexSession {
@@ -207,6 +241,8 @@ object DexBridge {
     fun close(sessionId: Int): Boolean {
         val removed = sessions.remove(sessionId) ?: return false
         runCatching { removed.bridge.close() }
+            .onFailure { Log.w(TAG, "[Dex.close] Failed closing session #$sessionId: $it") }
+        runCatching { removed.exportedSmaliDir?.deleteRecursively() }
         return true
     }
 
@@ -243,12 +279,21 @@ object DexBridge {
 
     // ==================== 搜索与直接查询 API ====================
 
+    private fun <T> sliceList(list: List<T>, offset: Int, limit: Int): List<T> {
+        val start = offset.coerceAtLeast(0)
+        if (start >= list.size) return emptyList()
+        val end = if (limit > 0) (start + limit).coerceAtMost(list.size) else list.size
+        return if (start == 0 && end == list.size) list else list.subList(start, end)
+    }
+
     @JvmStatic
     fun findClassesJson(sessionId: Int, queryJson: String?): String {
         val session = requireSession(sessionId)
         val q = if (queryJson.isNullOrBlank()) JSONObject() else JSONObject(queryJson)
+        val offset = q.optInt("offset", 0)
+        val limit = q.optInt("limit", 0)
         val finder = buildFindClass(session, q)
-        val list = session.bridge.findClass(finder)
+        val list = sliceList(session.bridge.findClass(finder), offset, limit)
         return JSONArray().apply {
             for (c in list) put(encodeClassData(c))
         }.toString()
@@ -258,8 +303,10 @@ object DexBridge {
     fun findMethodsJson(sessionId: Int, queryJson: String?): String {
         val session = requireSession(sessionId)
         val q = if (queryJson.isNullOrBlank()) JSONObject() else JSONObject(queryJson)
+        val offset = q.optInt("offset", 0)
+        val limit = q.optInt("limit", 0)
         val finder = buildFindMethod(session, q)
-        val list = session.bridge.findMethod(finder)
+        val list = sliceList(session.bridge.findMethod(finder), offset, limit)
         return JSONArray().apply {
             for (m in list) put(encodeMethodData(m))
         }.toString()
@@ -269,8 +316,10 @@ object DexBridge {
     fun findFieldsJson(sessionId: Int, queryJson: String?): String {
         val session = requireSession(sessionId)
         val q = if (queryJson.isNullOrBlank()) JSONObject() else JSONObject(queryJson)
+        val offset = q.optInt("offset", 0)
+        val limit = q.optInt("limit", 0)
         val finder = buildFindField(session, q)
-        val list = session.bridge.findField(finder)
+        val list = sliceList(session.bridge.findField(finder), offset, limit)
         return JSONArray().apply {
             for (f in list) put(encodeFieldData(f))
         }.toString()
@@ -280,6 +329,8 @@ object DexBridge {
     fun batchFindClassesJson(sessionId: Int, queryJson: String): String {
         val session = requireSession(sessionId)
         val q = JSONObject(queryJson)
+        val offset = q.optInt("offset", 0)
+        val limit = q.optInt("limit", 0)
         val finder = BatchFindClassUsingStrings()
         applyScopePackages(q,
             onPackages = { finder.searchPackages(it) },
@@ -301,7 +352,7 @@ object DexBridge {
         return JSONObject().apply {
             for ((k, list) in resMap) {
                 val arr = JSONArray()
-                for (c in list) arr.put(encodeClassData(c))
+                for (c in sliceList(list, offset, limit)) arr.put(encodeClassData(c))
                 put(k, arr)
             }
         }.toString()
@@ -311,6 +362,8 @@ object DexBridge {
     fun batchFindMethodsJson(sessionId: Int, queryJson: String): String {
         val session = requireSession(sessionId)
         val q = JSONObject(queryJson)
+        val offset = q.optInt("offset", 0)
+        val limit = q.optInt("limit", 0)
         val finder = BatchFindMethodUsingStrings()
         applyScopePackages(q,
             onPackages = { finder.searchPackages(it) },
@@ -333,7 +386,7 @@ object DexBridge {
         return JSONObject().apply {
             for ((k, list) in resMap) {
                 val arr = JSONArray()
-                for (m in list) arr.put(encodeMethodData(m))
+                for (m in sliceList(list, offset, limit)) arr.put(encodeMethodData(m))
                 put(k, arr)
             }
         }.toString()
@@ -550,6 +603,118 @@ object DexBridge {
     fun getFieldAnnotationsJson(sessionId: Int, descriptor: String): String {
         val fd = requireFieldData(sessionId, descriptor)
         return encodeAnnotations(fd.annotations).toString()
+    }
+
+    // ==================== Milestone 3: 按需 Smali 反汇编解码 ====================
+
+    private fun getOrLoadSessionSmaliIndexes(session: DexSession): List<SmaliDecoder.DexIndex> {
+        session.smaliIndexes?.let { return it }
+        synchronized(session) {
+            session.smaliIndexes?.let { return it }
+            val loaded = when {
+                session.rawDexBytes.isNotEmpty() -> {
+                    session.rawDexBytes.mapIndexed { idx, bytes -> SmaliDecoder.DexIndex(bytes, "bytes#$idx") }
+                }
+                !session.memory && session.apkPaths.isNotEmpty() -> {
+                    SmaliDecoder.loadFromApkPaths(session.apkPaths)
+                }
+                else -> {
+                    val base = JavaBridge.getApplication()?.cacheDir ?: File("/data/local/tmp")
+                    val tmpDir = File(base, "splyra_smali_${session.id}_${System.nanoTime()}")
+                    if (!tmpDir.exists()) tmpDir.mkdirs()
+                    session.exportedSmaliDir = tmpDir
+                    session.bridge.exportDexFile(tmpDir.absolutePath)
+                    SmaliDecoder.loadFromDir(tmpDir)
+                }
+            }
+            session.smaliIndexes = loaded
+            return loaded
+        }
+    }
+
+    private fun getOfflineAppIndexes(): List<SmaliDecoder.DexIndex> {
+        offlineAppIndexes?.let { return it }
+        synchronized(this) {
+            offlineAppIndexes?.let { return it }
+            val appInfo = JavaBridge.getApplicationInfo()
+            val paths = ArrayList<String>()
+            appInfo?.sourceDir?.let { paths.add(it) }
+            appInfo?.splitSourceDirs?.let { paths.addAll(it) }
+            require(paths.isNotEmpty()) { "Offline smali decoding requires ApplicationInfo APK paths (pass an open DexSession instead)" }
+            val loaded = SmaliDecoder.loadFromApkPaths(paths)
+            offlineAppIndexes = loaded
+            return loaded
+        }
+    }
+
+    private fun splitMethodDescriptor(descriptor: String): Triple<String, String, String> {
+        val arrow = descriptor.indexOf("->")
+        val paren = if (arrow >= 0) descriptor.indexOf('(', arrow + 2) else -1
+        require(arrow > 0 && paren > arrow + 2) { "Not a valid method descriptor: $descriptor" }
+        return Triple(descriptor.substring(0, arrow), descriptor.substring(arrow + 2, paren), descriptor.substring(paren))
+    }
+
+    private fun decodeMethodFromIndexes(indexes: List<SmaliDecoder.DexIndex>, descriptor: String, maxLines: Int): String {
+        val (clsDesc, name, proto) = splitMethodDescriptor(descriptor)
+        for (dex in indexes) {
+            dex.decodeMethod(clsDesc, name, proto)?.let { smali ->
+                return SmaliDecoder.truncateLines(smali, maxLines)
+            }
+        }
+        throw IllegalArgumentException("Method bytecode not found in DEX: $descriptor")
+    }
+
+    private fun decodeClassFromIndexes(
+        indexes: List<SmaliDecoder.DexIndex>,
+        descriptor: String,
+        headersOnly: Boolean,
+        maxMethods: Int,
+        maxLines: Int,
+    ): String {
+        val clsDesc = if (descriptor.startsWith("L") && descriptor.endsWith(";")) {
+            descriptor
+        } else {
+            TypeCodec.canonicalTypeName(descriptor)
+        }
+        for (dex in indexes) {
+            dex.decodeClass(clsDesc, headersOnly = headersOnly, maxMethods = maxMethods)?.let { smali ->
+                return SmaliDecoder.truncateLines(smali, maxLines)
+            }
+        }
+        throw IllegalArgumentException("Class definition not found in DEX: $descriptor")
+    }
+
+    @JvmStatic
+    fun decompileMethodInSession(sessionId: Int, descriptor: String, maxLines: Int): String {
+        val session = requireSession(sessionId)
+        return decodeMethodFromIndexes(getOrLoadSessionSmaliIndexes(session), descriptor, maxLines)
+    }
+
+    @JvmStatic
+    fun decompileClassInSession(
+        sessionId: Int,
+        descriptor: String,
+        headersOnly: Boolean,
+        maxMethods: Int,
+        maxLines: Int,
+    ): String {
+        val session = requireSession(sessionId)
+        return decodeClassFromIndexes(getOrLoadSessionSmaliIndexes(session), descriptor, headersOnly, maxMethods, maxLines)
+    }
+
+    @JvmStatic
+    fun decompileMethodOffline(descriptor: String, maxLines: Int): String {
+        return decodeMethodFromIndexes(getOfflineAppIndexes(), descriptor, maxLines)
+    }
+
+    @JvmStatic
+    fun decompileClassOffline(
+        descriptor: String,
+        headersOnly: Boolean,
+        maxMethods: Int,
+        maxLines: Int,
+    ): String {
+        return decodeClassFromIndexes(getOfflineAppIndexes(), descriptor, headersOnly, maxMethods, maxLines)
     }
 
     // ==================== 离线纯 Java 描述符解析（命中缓存时不触碰 .so）====================
@@ -797,7 +962,10 @@ object DexBridge {
     }
 
     @JvmStatic
-    fun readCacheJson(key: String): String? {
+    fun readCacheJson(key: String): String? = readCacheJsonWithTag(key, "")
+
+    @JvmStatic
+    fun readCacheJsonWithTag(key: String, tag: String): String? {
         val dir = resolveCacheDir() ?: return null
         val file = File(dir, "${sanitizeKey(key)}.json")
         if (!file.isFile) return null
@@ -805,6 +973,7 @@ object DexBridge {
             val root = JSONObject(file.readText(Charsets.UTF_8))
             if (root.optInt("_schema", -1) != CACHE_SCHEMA_VERSION) return null
             if (root.optString("_fingerprint", "") != computeAppFingerprint()) return null
+            if (tag.isNotEmpty() && root.optString("_tag", "") != tag) return null
             val payload = root.opt("data") ?: return null
             payload.toString()
         } catch (t: Throwable) {
@@ -814,8 +983,14 @@ object DexBridge {
     }
 
     @JvmStatic
-    fun writeCacheJson(key: String, dataJson: String): Boolean {
-        val dir = resolveCacheDir() ?: return false
+    fun writeCacheJson(key: String, dataJson: String): Boolean = writeCacheJsonWithTag(key, dataJson, "")
+
+    @JvmStatic
+    fun writeCacheJsonWithTag(key: String, dataJson: String, tag: String): Boolean {
+        val dir = resolveCacheDir() ?: run {
+            Log.e(TAG, "[Dex.cache] No writable cache directory for key=$key")
+            return false
+        }
         val safe = sanitizeKey(key)
         val tmp = File(dir, "$safe.json.tmp")
         val target = File(dir, "$safe.json")
@@ -823,6 +998,7 @@ object DexBridge {
             val wrapped = JSONObject()
             wrapped.put("_schema", CACHE_SCHEMA_VERSION)
             wrapped.put("_fingerprint", computeAppFingerprint())
+            if (tag.isNotEmpty()) wrapped.put("_tag", tag)
             wrapped.put("_savedAt", System.currentTimeMillis())
             val trimmed = dataJson.trim()
             val payload: Any = when {

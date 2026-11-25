@@ -59,10 +59,13 @@ fn perProcessUnixThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
 
     var name_buf: [106]u8 = undefined;
     const proc = g_proc_buf[0..g_proc_len];
-    const sock_name = std.fmt.bufPrint(&name_buf, "{s}{s}", .{ ABSTRACT_SOCK_PREFIX, proc }) catch return null;
+    const sock_name = std.fmt.bufPrint(&name_buf, "{s}{s}", .{ ABSTRACT_SOCK_PREFIX, proc }) catch {
+        log.e(TAG, "REPL Unix socket name too long for proc: {s}", .{proc});
+        return null;
+    };
 
     var server = listenAbstractUnix(sock_name) catch |err| {
-        log.d(TAG, "REPL Unix @{s} skipped: {s}", .{ sock_name, @errorName(err) });
+        log.w(TAG, "REPL Unix @{s} bind failed: {s}", .{ sock_name, @errorName(err) });
         return null;
     };
     defer server.deinit(io);
@@ -146,9 +149,16 @@ fn handleClient(conn: std.Io.net.Stream, io: std.Io, allocator: std.mem.Allocato
     var writer = conn.writer(io, &wbuf);
 
     const req_len = reader.interface.takeInt(u32, .little) catch return;
-    if (req_len == 0 or req_len > MAX_REQ_BYTES) return;
+    if (req_len == 0) return;
+    if (req_len > MAX_REQ_BYTES) {
+        log.w(TAG, "[REPL] request rejected: {d}B exceeds max {d}B", .{ req_len, MAX_REQ_BYTES });
+        return;
+    }
 
-    const code = allocator.alloc(u8, req_len) catch return;
+    const code = allocator.alloc(u8, req_len) catch {
+        log.e(TAG, "[REPL] failed to allocate {d}B request buffer (OOM)", .{req_len});
+        return;
+    };
     defer allocator.free(code);
     reader.interface.readSliceAll(code) catch return;
 

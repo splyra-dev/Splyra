@@ -17,7 +17,8 @@ fun read(path: String): ByteArray {
                     return text
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("Splyra", "Failed to read script $path: $e")
         }
     }
 
@@ -111,7 +112,7 @@ class SplyraModule : XposedModule() {
 //            Log.d(TAG, "Native library loaded in ${param.processName}")
 
         } catch (e: Throwable) {
-            Log.d(TAG, "Failed to load native library $e")
+            Log.e(TAG, "Failed to initialize Splyra native engine in ${param.processName}", e)
         }
 
 

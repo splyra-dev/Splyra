@@ -46,6 +46,7 @@ const LUA_DEX_SCRIPT =
     \\local cachedJava = nil
     \\local cachedBridge = nil
     \\local cachedDefaultSession = nil
+    \\local defaultQueryLimit = 0
     \\
     \\local function getJava()
     \\    if not cachedJava then
@@ -467,25 +468,33 @@ const LUA_DEX_SCRIPT =
     \\    return tostring(v)
     \\end
     \\
-    \\local function prepareQuery(rawQuery)
+    \\local function prepareQuery(rawQuery, mode)
     \\    if rawQuery == nil then
-    \\        return {}, {}
+    \\        local c = {}
+    \\        if mode == "all" and defaultQueryLimit > 0 then c.limit = defaultQueryLimit end
+    \\        return c, {}
     \\    end
     \\    if type(rawQuery) == "string" then
-    \\        return { name = rawQuery }, {}
+    \\        local c = { name = rawQuery }
+    \\        if mode == "all" and defaultQueryLimit > 0 then c.limit = defaultQueryLimit end
+    \\        return c, {}
     \\    end
     \\    assert(type(rawQuery) == "table", "Dex query must be a table or string")
     \\
+    \\    local reqLimit = rawQuery.limit ~= nil and (tonumber(rawQuery.limit) or 0) or ((mode == "all") and defaultQueryLimit or 0)
+    \\    local reqOffset = rawQuery.offset ~= nil and (tonumber(rawQuery.offset) or 0) or 0
     \\    local post = {
     \\        where = rawQuery.where,
     \\        index = rawQuery.index,
     \\        last = rawQuery.last,
     \\        optional = rawQuery.optional,
     \\        varParams = nil,
+    \\        limit = reqLimit,
+    \\        offset = reqOffset,
     \\    }
     \\    local clean = {}
     \\    for k, v in pairs(rawQuery) do
-    \\        if k ~= "where" and k ~= "index" and k ~= "last" and k ~= "optional" then
+    \\        if k ~= "where" and k ~= "index" and k ~= "last" and k ~= "optional" and k ~= "limit" and k ~= "offset" then
     \\            if k == "params" or k == "paramTypes" then
     \\                assert(type(v) == "table", "params must be a table")
     \\                if #v == 0 then
@@ -509,6 +518,13 @@ const LUA_DEX_SCRIPT =
     \\            end
     \\        end
     \\    end
+    \\    -- 无 Lua 后置过滤时，直接下推 limit/offset 给 Kotlin，免去多余 JSON 序列化
+    \\    if post.where == nil and not post.varParams then
+    \\        if reqLimit > 0 then clean.limit = reqLimit end
+    \\        if reqOffset > 0 then clean.offset = reqOffset end
+    \\        post.limit = 0
+    \\        post.offset = 0
+    \\    end
     \\    return clean, post
     \\end
     \\
@@ -516,10 +532,25 @@ const LUA_DEX_SCRIPT =
     \\local wrapClass, wrapMethod, wrapField
     \\local ensureDefaultSession
     \\
-    \\local function requireLiveSession(obj)
+    \\local function liveSessionOrNil(obj)
     \\    local s = rawget(obj, "_session")
     \\    if s and not s._closed then return s end
-    \\    return ensureDefaultSession()
+    \\    return nil
+    \\end
+    \\
+    \\local function requireLiveSession(obj)
+    \\    return liveSessionOrNil(obj) or ensureDefaultSession()
+    \\end
+    \\
+    \\local function takeSlice(list, limit)
+    \\    if not list then return {}, false end
+    \\    local n = #list
+    \\    if not limit or limit <= 0 or n <= limit then
+    \\        return list, false
+    \\    end
+    \\    local out = {}
+    \\    for i = 1, limit do out[i] = list[i] end
+    \\    return out, true
     \\end
     \\
     \\-- -------- DexClass --------
@@ -628,6 +659,89 @@ const LUA_DEX_SCRIPT =
     \\    return requireLiveSession(self):tryFindField(scopeQueryToClass(self, q))
     \\end
     \\
+    \\function ClassMT:smali(opts)
+    \\    local headersOnly = type(opts) == "table" and opts.headersOnly == true
+    \\    local maxMethods = (type(opts) == "table" and opts.maxMethods ~= nil) and (tonumber(opts.maxMethods) or 32) or 32
+    \\    local maxLines = (type(opts) == "table" and opts.maxLines ~= nil) and (tonumber(opts.maxLines) or 250) or 250
+    \\    local s = liveSessionOrNil(self)
+    \\    if s then
+    \\        return getBridge().decompileClassInSession(s._id, self._data.descriptor, headersOnly, maxMethods, maxLines)
+    \\    end
+    \\    return getBridge().decompileClassOffline(self._data.descriptor, headersOnly, maxMethods, maxLines)
+    \\end
+    \\
+    \\function ClassMT:xrefs(opts)
+    \\    local limit = tonumber(type(opts) == "table" and opts.limit or nil) or 20
+    \\    local _ = requireLiveSession(self)
+    \\    local sc = self:superClass()
+    \\    local ifaces = {}
+    \\    for i, c in ipairs(self:interfaces()) do ifaces[i] = c.name end
+    \\    local ms, mTrunc = takeSlice(self:methods(), limit)
+    \\    local mList = {}
+    \\    for i, m in ipairs(ms) do
+    \\        mList[i] = { signature = m:signature(), callersCount = #m:callers(), invokesCount = #m:invokes() }
+    \\    end
+    \\    return {
+    \\        descriptor = self._data.descriptor,
+    \\        name = self._data.name,
+    \\        superClass = sc and sc.name or nil,
+    \\        interfaces = ifaces,
+    \\        annotations = self:annotations(),
+    \\        methods = mList,
+    \\        truncated = mTrunc,
+    \\    }
+    \\end
+    \\
+    \\function ClassMT:info(opts)
+    \\    opts = opts or {}
+    \\    local limit = tonumber(opts.limit) or 20
+    \\    local d = self._data
+    \\    local out = {
+    \\        descriptor = d.descriptor,
+    \\        name = d.name,
+    \\        simpleName = d.simpleName,
+    \\        sourceFile = d.sourceFile,
+    \\        modifiers = d.modifiers or 0,
+    \\        accessFlags = d.accessFlags or 0,
+    \\        methodCount = d.methodCount,
+    \\        fieldCount = d.fieldCount,
+    \\        interfaceCount = d.interfaceCount,
+    \\    }
+    \\    local s = opts.loadDex and requireLiveSession(self) or liveSessionOrNil(self)
+    \\    if s then
+    \\        local sc = self:superClass()
+    \\        out.superClass = sc and sc.name or nil
+    \\        local ifaces = {}
+    \\        for i, c in ipairs(self:interfaces()) do ifaces[i] = c.name end
+    \\        out.interfaces = ifaces
+    \\        local ms, mTrunc = takeSlice(self:methods(), limit)
+    \\        local mSigs = {}
+    \\        for i, m in ipairs(ms) do mSigs[i] = m:signature() end
+    \\        local fs, fTrunc = takeSlice(self:fields(), limit)
+    \\        local fSigs = {}
+    \\        for i, f in ipairs(fs) do fSigs[i] = f:signature() end
+    \\        out.methods = mSigs
+    \\        out.fields = fSigs
+    \\        out.truncated = mTrunc or fTrunc
+    \\    end
+    \\    if opts.smali == true then
+    \\        out.smali = self:smali({ headersOnly = opts.headersOnly ~= false, maxLines = opts.maxLines or 120 })
+    \\    end
+    \\    return out
+    \\end
+    \\ClassMT.summary = ClassMT.info
+    \\
+    \\function ClassMT:snippet(opts)
+    \\    opts = opts or {}
+    \\    local lines = {}
+    \\    lines[#lines + 1] = "Class: " .. tostring(self._data.name or self._data.descriptor)
+    \\    lines[#lines + 1] = "Descriptor: " .. tostring(self._data.descriptor)
+    \\    local maxLines = opts.maxLines ~= nil and tonumber(opts.maxLines) or 80
+    \\    local headersOnly = opts.headersOnly == nil and true or (opts.headersOnly == true)
+    \\    lines[#lines + 1] = self:smali({ headersOnly = headersOnly, maxMethods = opts.maxMethods or 20, maxLines = maxLines })
+    \\    return table.concat(lines, "\n")
+    \\end
+    \\
     \\wrapClass = function(data, session)
     \\    if not data then return nil end
     \\    return setmetatable({ _data = data, _session = session }, ClassMT)
@@ -692,6 +806,19 @@ const LUA_DEX_SCRIPT =
     \\    return self:toJava():deoptimize()
     \\end
     \\
+    \\function MethodMT:invokeOrigin(...)
+    \\    return self:toJava():invokeOrigin(...)
+    \\end
+    \\
+    \\function MethodMT:smali(opts)
+    \\    local maxLines = (type(opts) == "table" and opts.maxLines ~= nil) and (tonumber(opts.maxLines) or 200) or 200
+    \\    local s = liveSessionOrNil(self)
+    \\    if s then
+    \\        return getBridge().decompileMethodInSession(s._id, self._data.descriptor, maxLines)
+    \\    end
+    \\    return getBridge().decompileMethodOffline(self._data.descriptor, maxLines)
+    \\end
+    \\
     \\function MethodMT:declaredClass()
     \\    local s = requireLiveSession(self)
     \\    local raw = getBridge().getMethodDeclaredClassJson(s._id, self._data.descriptor)
@@ -752,6 +879,88 @@ const LUA_DEX_SCRIPT =
     \\    local s = requireLiveSession(self)
     \\    local raw = getBridge().getMethodParamNamesJson(s._id, self._data.descriptor)
     \\    return raw and jsonDecode(raw) or nil
+    \\end
+    \\
+    \\function MethodMT:xrefs(opts)
+    \\    local limit = tonumber(type(opts) == "table" and opts.limit or nil) or 25
+    \\    local _ = requireLiveSession(self)
+    \\    local cs, cTrunc = takeSlice(self:callers(), limit)
+    \\    local ivs, iTrunc = takeSlice(self:invokes(), limit)
+    \\    local strs, sTrunc = takeSlice(self:usingStrings(), limit)
+    \\    local nums, nTrunc = takeSlice(self:usingNumbers(), limit)
+    \\    local ufs, fTrunc = takeSlice(self:usingFields(), limit)
+    \\    local callerSigs, invokeSigs, fieldUses = {}, {}, {}
+    \\    for i, m in ipairs(cs) do callerSigs[i] = m:signature() end
+    \\    for i, m in ipairs(ivs) do invokeSigs[i] = m:signature() end
+    \\    for i, uf in ipairs(ufs) do
+    \\        fieldUses[i] = { usingType = uf.usingType, signature = uf.field:signature() }
+    \\    end
+    \\    return {
+    \\        descriptor = self._data.descriptor,
+    \\        signature = self:signature(),
+    \\        callers = callerSigs,
+    \\        invokes = invokeSigs,
+    \\        usingStrings = strs,
+    \\        usingNumbers = nums,
+    \\        usingFields = fieldUses,
+    \\        truncated = cTrunc or iTrunc or sTrunc or nTrunc or fTrunc,
+    \\    }
+    \\end
+    \\
+    \\function MethodMT:info(opts)
+    \\    opts = opts or {}
+    \\    local d = self._data
+    \\    local out = {
+    \\        descriptor = d.descriptor,
+    \\        className = d.className,
+    \\        name = d.name,
+    \\        returnType = d.returnType,
+    \\        paramTypes = d.paramTypes,
+    \\        paramCount = d.paramCount,
+    \\        modifiers = d.modifiers or 0,
+    \\        accessFlags = d.accessFlags or 0,
+    \\        isConstructor = d.isConstructor == true,
+    \\        isStatic = bit.band(d.modifiers or 0, 0x0008) ~= 0,
+    \\        signature = self:signature(),
+    \\    }
+    \\    local s = opts.loadDex and requireLiveSession(self) or liveSessionOrNil(self)
+    \\    if s or opts.xrefs == true then
+    \\        local xr = self:xrefs({ limit = opts.limit or 15 })
+    \\        out.callers = xr.callers
+    \\        out.invokes = xr.invokes
+    \\        out.usingStrings = xr.usingStrings
+    \\        out.usingFields = xr.usingFields
+    \\        out.truncated = xr.truncated
+    \\    end
+    \\    if opts.smali == true then
+    \\        out.smali = self:smali({ maxLines = opts.maxLines or 80 })
+    \\    end
+    \\    return out
+    \\end
+    \\MethodMT.summary = MethodMT.info
+    \\
+    \\function MethodMT:snippet(opts)
+    \\    opts = opts or {}
+    \\    local lines = {
+    \\        "Method: " .. self:signature(),
+    \\        "Descriptor: " .. tostring(self._data.descriptor),
+    \\    }
+    \\    local s = opts.loadDex and requireLiveSession(self) or liveSessionOrNil(self)
+    \\    if s or opts.xrefs == true then
+    \\        local xr = self:xrefs({ limit = opts.limit or 10 })
+    \\        if #xr.usingStrings > 0 then
+    \\            lines[#lines + 1] = "UsingStrings: " .. table.concat(xr.usingStrings, ", ")
+    \\        end
+    \\        if #xr.callers > 0 then
+    \\            lines[#lines + 1] = "Callers (" .. #xr.callers .. "): " .. table.concat(xr.callers, "; ")
+    \\        end
+    \\        if #xr.invokes > 0 then
+    \\            lines[#lines + 1] = "Invokes (" .. #xr.invokes .. "): " .. table.concat(xr.invokes, "; ")
+    \\        end
+    \\    end
+    \\    local maxLines = opts.maxLines ~= nil and tonumber(opts.maxLines) or 60
+    \\    lines[#lines + 1] = self:smali({ maxLines = maxLines })
+    \\    return table.concat(lines, "\n")
     \\end
     \\
     \\wrapMethod = function(data, session)
@@ -834,6 +1043,62 @@ const LUA_DEX_SCRIPT =
     \\    return jsonDecode(getBridge().getFieldAnnotationsJson(s._id, self._data.descriptor))
     \\end
     \\
+    \\function FieldMT:xrefs(opts)
+    \\    local limit = tonumber(type(opts) == "table" and opts.limit or nil) or 25
+    \\    local _ = requireLiveSession(self)
+    \\    local rs, rTrunc = takeSlice(self:readers(), limit)
+    \\    local ws, wTrunc = takeSlice(self:writers(), limit)
+    \\    local rSigs, wSigs = {}, {}
+    \\    for i, m in ipairs(rs) do rSigs[i] = m:signature() end
+    \\    for i, m in ipairs(ws) do wSigs[i] = m:signature() end
+    \\    return {
+    \\        descriptor = self._data.descriptor,
+    \\        signature = self:signature(),
+    \\        readers = rSigs,
+    \\        writers = wSigs,
+    \\        truncated = rTrunc or wTrunc,
+    \\    }
+    \\end
+    \\
+    \\function FieldMT:info(opts)
+    \\    opts = opts or {}
+    \\    local d = self._data
+    \\    local out = {
+    \\        descriptor = d.descriptor,
+    \\        className = d.className,
+    \\        name = d.name,
+    \\        type = d.type,
+    \\        modifiers = d.modifiers or 0,
+    \\        accessFlags = d.accessFlags or 0,
+    \\        isStatic = bit.band(d.modifiers or 0, 0x0008) ~= 0,
+    \\        signature = self:signature(),
+    \\    }
+    \\    local s = opts.loadDex and requireLiveSession(self) or liveSessionOrNil(self)
+    \\    if s or opts.xrefs == true then
+    \\        local xr = self:xrefs({ limit = opts.limit or 15 })
+    \\        out.readers = xr.readers
+    \\        out.writers = xr.writers
+    \\        out.truncated = xr.truncated
+    \\    end
+    \\    return out
+    \\end
+    \\FieldMT.summary = FieldMT.info
+    \\
+    \\function FieldMT:snippet(opts)
+    \\    opts = opts or {}
+    \\    local lines = {
+    \\        "Field: " .. self:signature(),
+    \\        "Descriptor: " .. tostring(self._data.descriptor),
+    \\    }
+    \\    local s = opts.loadDex and requireLiveSession(self) or liveSessionOrNil(self)
+    \\    if s or opts.xrefs == true then
+    \\        local xr = self:xrefs({ limit = opts.limit or 10 })
+    \\        if #xr.readers > 0 then lines[#lines + 1] = "Readers (" .. #xr.readers .. "): " .. table.concat(xr.readers, "; ") end
+    \\        if #xr.writers > 0 then lines[#lines + 1] = "Writers (" .. #xr.writers .. "): " .. table.concat(xr.writers, "; ") end
+    \\    end
+    \\    return table.concat(lines, "\n")
+    \\end
+    \\
     \\wrapField = function(data, session)
     \\    if not data then return nil end
     \\    return setmetatable({ _data = data, _session = session }, FieldMT)
@@ -870,6 +1135,18 @@ const LUA_DEX_SCRIPT =
     \\            end
     \\        end
     \\        list = filtered
+    \\    end
+    \\
+    \\    local off = tonumber(post.offset) or 0
+    \\    local lim = tonumber(post.limit) or 0
+    \\    if off > 0 or lim > 0 then
+    \\        local sliced = {}
+    \\        local startIdx = math.max(1, off + 1)
+    \\        local endIdx = lim > 0 and math.min(#list, startIdx + lim - 1) or #list
+    \\        for i = startIdx, endIdx do
+    \\            sliced[#sliced + 1] = list[i]
+    \\        end
+    \\        list = sliced
     \\    end
     \\
     \\    return list, {
@@ -950,36 +1227,39 @@ const LUA_DEX_SCRIPT =
     \\
     \\function SessionMT:findClasses(q, mode)
     \\    assertOpen(self)
-    \\    local clean, post = prepareQuery(q)
+    \\    local m = mode or "all"
+    \\    local clean, post = prepareQuery(q, m)
     \\    local rawList = jsonDecode(getBridge().findClassesJson(self._id, jsonEncode(clean)))
     \\    local wrapped = {}
     \\    for i, item in ipairs(rawList) do wrapped[i] = wrapClass(item, self) end
     \\    local items, stats = applyPostFilter(wrapped, post)
-    \\    return pickOrDiagnose("class", items, post, stats, clean, mode or "all")
+    \\    return pickOrDiagnose("class", items, post, stats, clean, m)
     \\end
     \\function SessionMT:findClass(q) return self:findClasses(q, "single") end
     \\function SessionMT:tryFindClass(q) return self:findClasses(q, "try") end
     \\
     \\function SessionMT:findMethods(q, mode)
     \\    assertOpen(self)
-    \\    local clean, post = prepareQuery(q)
+    \\    local m = mode or "all"
+    \\    local clean, post = prepareQuery(q, m)
     \\    local rawList = jsonDecode(getBridge().findMethodsJson(self._id, jsonEncode(clean)))
     \\    local wrapped = {}
     \\    for i, item in ipairs(rawList) do wrapped[i] = wrapMethod(item, self) end
     \\    local items, stats = applyPostFilter(wrapped, post)
-    \\    return pickOrDiagnose("method", items, post, stats, clean, mode or "all")
+    \\    return pickOrDiagnose("method", items, post, stats, clean, m)
     \\end
     \\function SessionMT:findMethod(q) return self:findMethods(q, "single") end
     \\function SessionMT:tryFindMethod(q) return self:findMethods(q, "try") end
     \\
     \\function SessionMT:findFields(q, mode)
     \\    assertOpen(self)
-    \\    local clean, post = prepareQuery(q)
+    \\    local m = mode or "all"
+    \\    local clean, post = prepareQuery(q, m)
     \\    local rawList = jsonDecode(getBridge().findFieldsJson(self._id, jsonEncode(clean)))
     \\    local wrapped = {}
     \\    for i, item in ipairs(rawList) do wrapped[i] = wrapField(item, self) end
     \\    local items, stats = applyPostFilter(wrapped, post)
-    \\    return pickOrDiagnose("field", items, post, stats, clean, mode or "all")
+    \\    return pickOrDiagnose("field", items, post, stats, clean, m)
     \\end
     \\function SessionMT:findField(q) return self:findFields(q, "single") end
     \\function SessionMT:tryFindField(q) return self:findFields(q, "try") end
@@ -993,16 +1273,19 @@ const LUA_DEX_SCRIPT =
     \\local function normalizeBatchQuery(q)
     \\    assert(type(q) == "table", "batchFind expects a query table")
     \\    if q.groups ~= nil then
-    \\        return sanitizeForJson(q)
+    \\        local clean = sanitizeForJson(q)
+    \\        if clean.limit == nil and defaultQueryLimit > 0 then clean.limit = defaultQueryLimit end
+    \\        return clean
     \\    end
     \\    local clean = { groups = {} }
     \\    for k, v in pairs(q) do
-    \\        if BATCH_SCOPE_KEYS[k] then
+    \\        if BATCH_SCOPE_KEYS[k] or k == "limit" or k == "offset" then
     \\            clean[k] = sanitizeForJson(v)
     \\        else
     \\            clean.groups[k] = sanitizeForJson(v)
     \\        end
     \\    end
+    \\    if clean.limit == nil and defaultQueryLimit > 0 then clean.limit = defaultQueryLimit end
     \\    return clean
     \\end
     \\
@@ -1160,6 +1443,14 @@ const LUA_DEX_SCRIPT =
     \\    return out
     \\end
     \\
+    \\function Dex.setDefaultLimit(n)
+    \\    defaultQueryLimit = tonumber(n) or 0
+    \\end
+    \\
+    \\function Dex.getDefaultLimit()
+    \\    return defaultQueryLimit
+    \\end
+    \\
     \\function Dex.cached(key, opts_or_fn, fn_or_nil)
     \\    assert(type(key) == "string" and #key > 0, "Dex.cached(key, [opts,] fn) requires non-empty string key")
     \\    local opts, builderFn
@@ -1170,27 +1461,46 @@ const LUA_DEX_SCRIPT =
     \\    end
     \\    assert(type(builderFn) == "function", "Dex.cached(key, [opts,] fn) requires a builder function")
     \\
+    \\    -- 自动将 builderFn 字节码哈希与显式 opts.version 纳入缓存指纹，防止修改查找规则后命中旧缓存
+    \\    local tagParts = {}
+    \\    if type(opts) == "table" and opts.version ~= nil then
+    \\        tagParts[#tagParts + 1] = "v:" .. tostring(opts.version)
+    \\    end
+    \\    local autoInv = not (type(opts) == "table" and opts.autoInvalidate == false)
+    \\    if autoInv then
+    \\        local okDump, dumped = pcall(string.dump, builderFn, true)
+    \\        if okDump and type(dumped) == "string" then
+    \\            local okHash, h = pcall(function() return require("Crypto").sha256(dumped) end)
+    \\            if okHash and type(h) == "string" then
+    \\                tagParts[#tagParts + 1] = "fn:" .. h
+    \\            end
+    \\        end
+    \\    end
+    \\    local cacheTag = table.concat(tagParts, "|")
+    \\
     \\    local Bridge = getBridge()
     \\    local force = (type(opts) == "table" and opts.force == true)
     \\    if not force then
-    \\        local cachedJson = Bridge.readCacheJson(key)
+    \\        local cachedJson = Bridge.readCacheJsonWithTag(key, cacheTag)
     \\        if cachedJson ~= nil then
     \\            return deserializeCacheVal(jsonDecode(cachedJson))
     \\        end
     \\    end
     \\
     \\    local openOpts = opts
-    \\    if type(opts) == "table" and opts.force ~= nil then
+    \\    if type(opts) == "table" and (opts.force ~= nil or opts.version ~= nil or opts.autoInvalidate ~= nil) then
     \\        openOpts = {}
     \\        for k, v in pairs(opts) do
-    \\            if k ~= "force" then openOpts[k] = v end
+    \\            if k ~= "force" and k ~= "version" and k ~= "autoInvalidate" then
+    \\                openOpts[k] = v
+    \\            end
     \\        end
     \\    end
     \\
     \\    local res = Dex.with(openOpts, builderFn)
     \\    if res ~= nil then
     \\        local encoded = serializeCacheVal(res)
-    \\        Bridge.writeCacheJson(key, jsonEncode(encoded))
+    \\        Bridge.writeCacheJsonWithTag(key, jsonEncode(encoded), cacheTag)
     \\    end
     \\    return res
     \\end

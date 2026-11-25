@@ -90,35 +90,40 @@ internal object JavaHooker {
         exceptionModeName: String?,
         hookTagId: String?,
     ): XposedInterface.HookHandle {
-        val xp = requireXposed()
-        val builder = xp.hook(exec)
-            .setPriority(priority)
+        try {
+            val xp = requireXposed()
+            val builder = xp.hook(exec)
+                .setPriority(priority)
 
-        if (!exceptionModeName.isNullOrEmpty()) {
-            val mode = when (exceptionModeName.uppercase()) {
-                "PROTECTIVE" -> XposedInterface.ExceptionMode.PROTECTIVE
-                "PASSTHROUGH" -> XposedInterface.ExceptionMode.PASSTHROUGH
-                else -> XposedInterface.ExceptionMode.DEFAULT
+            if (!exceptionModeName.isNullOrEmpty()) {
+                val mode = when (exceptionModeName.uppercase()) {
+                    "PROTECTIVE" -> XposedInterface.ExceptionMode.PROTECTIVE
+                    "PASSTHROUGH" -> XposedInterface.ExceptionMode.PASSTHROUGH
+                    else -> XposedInterface.ExceptionMode.DEFAULT
+                }
+                builder.setExceptionMode(mode)
             }
-            builder.setExceptionMode(mode)
-        }
-        if (!hookTagId.isNullOrEmpty()) {
-            builder.setId(hookTagId)
-        }
-
-        val retType: Class<*> = when (exec) {
-            is Method -> exec.returnType
-            else -> Void.TYPE
-        }
-
-        return builder.intercept { chain ->
-            val ctx = ChainContext(chain)
-            try {
-                val res = JavaBridge.nativeInvokeHook(hookId, ctx)
-                TypeCodec.coerceHookReturn(res, retType)
-            } finally {
-                ctx.invalidate()
+            if (!hookTagId.isNullOrEmpty()) {
+                builder.setId(hookTagId)
             }
+
+            val retType: Class<*> = when (exec) {
+                is Method -> exec.returnType
+                else -> Void.TYPE
+            }
+
+            return builder.intercept { chain ->
+                val ctx = ChainContext(chain)
+                try {
+                    val res = JavaBridge.nativeInvokeHook(hookId, ctx)
+                    TypeCodec.coerceHookReturn(res, retType)
+                } finally {
+                    ctx.invalidate()
+                }
+            }
+        } catch (t: Throwable) {
+            android.util.Log.e("Splyra", "[Java.hook] installHook failed for ${exec.declaringClass.name}.${exec.name}", t)
+            throw t
         }
     }
 

@@ -1683,6 +1683,37 @@ const LUA_IL2CPP_OO_SCRIPT =
     \\    return Il2Cpp._classDumpCs(self.ptr)
     \\end
     \\
+    \\function ClassMT:info(opts)
+    \\    opts = opts or {}
+    \\    local limit = tonumber(opts.limit) or 20
+    \\    local allFields = Il2Cpp._classFields(self.ptr) or {}
+    \\    local allMethods = Il2Cpp._classMethods(self.ptr) or {}
+    \\    local fieldsOut, methodsOut = {}, {}
+    \\    local fCap = (limit > 0) and math.min(#allFields, limit) or #allFields
+    \\    local mCap = (limit > 0) and math.min(#allMethods, limit) or #allMethods
+    \\    for i = 1, fCap do
+    \\        local f = allFields[i]
+    \\        fieldsOut[i] = string.format("%s %s (offset=0x%x)", tostring(f.type), tostring(f.name), f.offset or 0)
+    \\    end
+    \\    for i = 1, mCap do
+    \\        local m = allMethods[i]
+    \\        methodsOut[i] = string.format("%s %s (params=%d)", tostring(m.returnType), tostring(m.name), m.paramCount or 0)
+    \\    end
+    \\    return {
+    \\        name = self.name,
+    \\        namespace = self.namespace,
+    \\        fullName = self.fullName,
+    \\        image = self.image,
+    \\        parent = self.parent and self.parent.fullName or nil,
+    \\        fieldCount = #allFields,
+    \\        methodCount = #allMethods,
+    \\        fields = fieldsOut,
+    \\        methods = methodsOut,
+    \\        truncated = (#allFields > fCap) or (#allMethods > mCap),
+    \\    }
+    \\end
+    \\ClassMT.summary = ClassMT.info
+    \\
     \\--- 批量追踪类下全部函数（可传入方法名子串过滤）
     \\function ClassMT:trace(opts_or_filter)
     \\    local opts = type(opts_or_filter) == "string" and { filter = opts_or_filter } or (opts_or_filter or {})
