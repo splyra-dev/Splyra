@@ -65,8 +65,9 @@ val buildZigNative = tasks.register<Exec>("buildZigNative") {
 
     commandLine("zig", "build", "-Doptimize=ReleaseFast")
 
-    // 【核心：增量检测输入】只要 build.zig 或 src 下任意 .zig/.h 文件变动，Gradle 就会触发重编
+    // 【核心：增量检测输入】只要 build.zig、splyra.map 或 src 下任意 .zig/.h 文件变动，Gradle 就会触发重编
     inputs.file("src/main/native/build.zig")
+    inputs.file("src/main/native/splyra.map")
     inputs.dir("src/main/native/src")
 
     // 【核心：声明输出目录】如果输入没变且 jniLibs 存在，Gradle 自动跳过 (UP-TO-DATE)

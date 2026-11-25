@@ -2,6 +2,7 @@ const std = @import("std");
 const jni = @import("head/jni.zig");
 const lua = @import("head/luajit.zig");
 const lsp = @import("head/lsposed.zig");
+const bionic = @import("head/bionic.zig");
 const log = @import("libs/log.zig");
 
 const lua_engine = @import("runtime/lua_engine.zig");
@@ -19,8 +20,8 @@ const memory = @import("memory/mod.zig");
 
 const TAG: [*:0]const u8 = "Splyra";
 
-// ==================== 1. JNI 入口（SplyraModule） ====================
-export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeStartEngine(
+// ==================== 1. JNI 入口（SplyraModule / JavaBridge） ====================
+fn nativeStartEngine(
     env: [*c]jni.JNIEnv,
     thiz: jni.jobject,
     script_bytes: jni.jbyteArray,
@@ -64,7 +65,7 @@ export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeStartEngine(
     lua_engine.runStartupScript(L, bytes_ptr[0..@intCast(len)]);
 }
 
-export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeInitLogFile(
+fn nativeInitLogFile(
     env: [*c]jni.JNIEnv,
     cls: jni.jclass,
     jpath: jni.jstring,
@@ -83,7 +84,7 @@ export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeInitLogFile(
     return 0;
 }
 
-export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeInvokeMainCallback(
+fn nativeInvokeMainCallback(
     env: [*c]jni.JNIEnv,
     cls: jni.jclass,
     callback_id: jni.jint,
@@ -93,7 +94,7 @@ export fn Java_com_kulipai_splyra_loader_SplyraModule_nativeInvokeMainCallback(
     sys_lib.invokeMainCallback(callback_id);
 }
 
-export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeInvokeHook(
+fn nativeInvokeHook(
     env: [*c]jni.JNIEnv,
     cls: jni.jclass,
     hook_id: jni.jlong,
@@ -103,7 +104,7 @@ export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeInvokeHook(
     return java_lib.onNativeInvokeHook(env, hook_id, chain_ctx);
 }
 
-export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeInvokeProxy(
+fn nativeInvokeProxy(
     env: [*c]jni.JNIEnv,
     cls: jni.jclass,
     callback_id: jni.jlong,
@@ -114,7 +115,7 @@ export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeInvokeProxy(
     return java_lib.onNativeInvokeProxy(env, callback_id, method_name, args);
 }
 
-export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeReleaseCallback(
+fn nativeReleaseCallback(
     env: [*c]jni.JNIEnv,
     cls: jni.jclass,
     callback_id: jni.jlong,
@@ -124,7 +125,7 @@ export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeReleaseCallback(
     java_lib.onNativeReleaseCallback(callback_id);
 }
 
-export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeOnPackageLoaded(
+fn nativeOnPackageLoaded(
     env: [*c]jni.JNIEnv,
     cls: jni.jclass,
     pkg_name: jni.jstring,
@@ -136,7 +137,7 @@ export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeOnPackageLoaded(
     java_lib.onNativePackageLoaded(env, pkg_name, is_first != 0, default_loader, app_info);
 }
 
-export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeOnPackageReady(
+fn nativeOnPackageReady(
     env: [*c]jni.JNIEnv,
     cls: jni.jclass,
     pkg_name: jni.jstring,
@@ -150,7 +151,7 @@ export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeOnPackageReady(
     java_lib.onNativePackageReady(env, pkg_name, is_first != 0, loader, default_loader, app_info, app_component_factory);
 }
 
-export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeOnSystemServerStarting(
+fn nativeOnSystemServerStarting(
     env: [*c]jni.JNIEnv,
     cls: jni.jclass,
     loader: jni.jobject,
@@ -159,7 +160,7 @@ export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeOnSystemServerStarting
     java_lib.onNativeSystemServerStarting(env, loader);
 }
 
-export fn Java_com_kulipai_splyra_bridge_JavaBridge_nativeOnApplicationCreate(
+fn nativeOnApplicationCreate(
     env: [*c]jni.JNIEnv,
     cls: jni.jclass,
     app: jni.jobject,
@@ -193,7 +194,7 @@ export fn native_init(entries: ?*const lsp.NativeAPIEntries) callconv(.c) lsp.Na
 }
 
 // ==================== 3. MainActivity 演示接口 ====================
-export fn Java_com_kulipai_splyra_MainActivity_stringFromZig(
+fn mainActivityStringFromZig(
     env: [*c]jni.JNIEnv,
     thiz: jni.jobject,
 ) callconv(.c) jni.jstring {
@@ -216,7 +217,148 @@ export fn Java_com_kulipai_splyra_MainActivity_stringFromZig(
     return env.*.*.NewStringUTF.?(env, "Hello from Pure Zig! (LuaJIT init failed)");
 }
 
-// ==================== 4. 聚合全部子模块单元测试 ====================
+// ==================== 4. JNI 动态注册入口 (JNI_OnLoad) ====================
+const splyra_module_methods = [_]jni.JNINativeMethod{
+    .{
+        .name = "nativeStartEngine",
+        .signature = "([BLjava/lang/String;)V",
+        .fnPtr = @ptrCast(@constCast(&nativeStartEngine)),
+    },
+    .{
+        .name = "nativeInvokeMainCallback",
+        .signature = "(I)V",
+        .fnPtr = @ptrCast(@constCast(&nativeInvokeMainCallback)),
+    },
+};
+
+const java_bridge_methods = [_]jni.JNINativeMethod{
+    .{
+        .name = "nativeInitLogFile",
+        .signature = "(Ljava/lang/String;I)Z",
+        .fnPtr = @ptrCast(@constCast(&nativeInitLogFile)),
+    },
+    .{
+        .name = "nativeInvokeHook",
+        .signature = "(JLcom/kulipai/splyra/bridge/ChainContext;)Ljava/lang/Object;",
+        .fnPtr = @ptrCast(@constCast(&nativeInvokeHook)),
+    },
+    .{
+        .name = "nativeInvokeProxy",
+        .signature = "(JLjava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;",
+        .fnPtr = @ptrCast(@constCast(&nativeInvokeProxy)),
+    },
+    .{
+        .name = "nativeReleaseCallback",
+        .signature = "(J)V",
+        .fnPtr = @ptrCast(@constCast(&nativeReleaseCallback)),
+    },
+    .{
+        .name = "nativeOnPackageLoaded",
+        .signature = "(Ljava/lang/String;ZLjava/lang/ClassLoader;Landroid/content/pm/ApplicationInfo;)V",
+        .fnPtr = @ptrCast(@constCast(&nativeOnPackageLoaded)),
+    },
+    .{
+        .name = "nativeOnPackageReady",
+        .signature = "(Ljava/lang/String;ZLjava/lang/ClassLoader;Ljava/lang/ClassLoader;Landroid/content/pm/ApplicationInfo;Ljava/lang/Object;)V",
+        .fnPtr = @ptrCast(@constCast(&nativeOnPackageReady)),
+    },
+    .{
+        .name = "nativeOnSystemServerStarting",
+        .signature = "(Ljava/lang/ClassLoader;)V",
+        .fnPtr = @ptrCast(@constCast(&nativeOnSystemServerStarting)),
+    },
+    .{
+        .name = "nativeOnApplicationCreate",
+        .signature = "(Landroid/app/Application;)V",
+        .fnPtr = @ptrCast(@constCast(&nativeOnApplicationCreate)),
+    },
+};
+
+const main_activity_methods = [_]jni.JNINativeMethod{
+    .{
+        .name = "stringFromZig",
+        .signature = "()Ljava/lang/String;",
+        .fnPtr = @ptrCast(@constCast(&mainActivityStringFromZig)),
+    },
+};
+
+const RegisterResult = enum { registered, not_found, failed };
+
+fn isSelfAppProcess() bool {
+    const fd = bionic.open("/proc/self/cmdline", bionic.O_RDONLY);
+    if (fd < 0) return false;
+    defer _ = bionic.close(fd);
+
+    var buf: [128]u8 = undefined;
+    const n = bionic.read(fd, &buf, buf.len);
+    if (n <= 0) return false;
+
+    const raw = buf[0..@intCast(n)];
+    const name = if (std.mem.indexOfScalar(u8, raw, 0)) |nul| raw[0..nul] else raw;
+    return std.mem.eql(u8, name, "com.kulipai.splyra") or std.mem.startsWith(u8, name, "com.kulipai.splyra:");
+}
+
+fn registerClass(env: [*c]jni.JNIEnv, class_name: [*:0]const u8, methods: []const jni.JNINativeMethod) RegisterResult {
+    const find_class = env.*.*.FindClass orelse return .failed;
+    const register_natives = env.*.*.RegisterNatives orelse return .failed;
+
+    const cls = find_class(env, class_name);
+    if (cls == null) {
+        if (env.*.*.ExceptionCheck) |exc_check| {
+            if (exc_check(env) != 0) {
+                if (env.*.*.ExceptionClear) |exc_clear| exc_clear(env);
+            }
+        }
+        return .not_found;
+    }
+    defer if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, cls);
+
+    if (register_natives(env, cls, methods.ptr, @intCast(methods.len)) != jni.JNI_OK) {
+        if (env.*.*.ExceptionCheck) |exc_check| {
+            if (exc_check(env) != 0) {
+                if (env.*.*.ExceptionClear) |exc_clear| exc_clear(env);
+            }
+        }
+        log.e(TAG, "RegisterNatives failed for {s}", .{std.mem.span(class_name)});
+        return .failed;
+    }
+    return .registered;
+}
+
+export fn JNI_OnLoad(vm: [*c]jni.JavaVM, reserved: ?*anyopaque) callconv(.c) jni.jint {
+    _ = reserved;
+    if (vm == null) return jni.JNI_ERR;
+    const get_env = vm.*.*.GetEnv orelse return jni.JNI_ERR;
+
+    var raw_env: ?*anyopaque = null;
+    if (get_env(vm, &raw_env, jni.JNI_VERSION_1_6) != jni.JNI_OK or raw_env == null) {
+        return jni.JNI_ERR;
+    }
+    const env: [*c]jni.JNIEnv = @ptrCast(@alignCast(raw_env.?));
+
+    const splyra_res = registerClass(env, "com/kulipai/splyra/loader/SplyraModule", &splyra_module_methods);
+    if (splyra_res == .failed) return jni.JNI_ERR;
+
+    if (splyra_res == .registered) {
+        if (registerClass(env, "com/kulipai/splyra/bridge/JavaBridge", &java_bridge_methods) != .registered) {
+            log.e(TAG, "JavaBridge registration failed", .{});
+            return jni.JNI_ERR;
+        }
+    }
+
+    if (splyra_res == .not_found or isSelfAppProcess()) {
+        const main_res = registerClass(env, "com/kulipai/splyra/MainActivity", &main_activity_methods);
+        if (splyra_res == .not_found and main_res != .registered) {
+            log.e(TAG, "MainActivity registration failed", .{});
+            return jni.JNI_ERR;
+        }
+        if (main_res == .failed) return jni.JNI_ERR;
+    }
+
+    return jni.JNI_VERSION_1_6;
+}
+
+// ==================== 5. 聚合全部子模块单元测试 ====================
 test {
     _ = @import("core/sync.zig");
     _ = @import("runtime/module_registry.zig");

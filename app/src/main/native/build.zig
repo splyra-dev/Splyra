@@ -17,6 +17,8 @@ const targets = [_]TargetInfo{
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug info and symbol table (default: true for non-Debug)") orelse
+        (optimize != .debug);
 
     // 读取 NDK 路径：优先使用 -Dndk=... 参数，其次读环境变量，最后回退到系统默认安装路径
     const ndk_path = b.option([]const u8, "ndk", "Android NDK path") orelse
@@ -39,6 +41,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
         });
 
         // 静态链接对应架构的 libluajit.a
@@ -73,6 +76,10 @@ pub fn build(b: *std.Build) void {
         });
 
         lib.bundle_compiler_rt = true;
+        lib.setVersionScript(b.path("splyra.map"));
+        lib.link_function_sections = true;
+        lib.link_data_sections = true;
+        lib.link_gc_sections = true;
 
         if (t.arch == .x86) {
             lib.link_z_notext = true;
