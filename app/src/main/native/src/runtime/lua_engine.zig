@@ -97,22 +97,14 @@ fn luaPrint(L: ?*lua.struct_lua_State) callconv(.c) c_int {
 
         var len: usize = 0;
         const str = lua.lua_tolstring(L, -1, &len);
+        // 固定缓冲区写满时静默截断，绝不能提前 break：否则下方的栈清理会错位（double-pop）
         if (str != null) {
-            writer.writeAll(str[0..len]) catch {
-                lua.lua_pop(L, 1);
-                break;
-            };
+            _ = writer.writeAll(str[0..len]) catch {};
         } else {
-            writer.writeAll("<non-string>") catch {
-                lua.lua_pop(L, 1);
-                break;
-            };
+            _ = writer.writeAll("<non-string>") catch {};
         }
         if (i + 1 < n) {
-            writer.writeByte(' ') catch {
-                lua.lua_pop(L, 1);
-                break;
-            };
+            writer.writeByte(' ') catch {};
         }
 
         lua.lua_pop(L, 1);

@@ -15,6 +15,7 @@ import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
 import java.io.File
 import java.lang.ref.WeakReference
+import java.lang.reflect.AnnotatedElement
 import java.lang.reflect.Array as JArray
 import java.lang.reflect.Constructor
 import java.lang.reflect.Executable
@@ -27,6 +28,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.regex.Pattern
 
 /**
  * Splyra Java Bridge（被 Zig JNI 层直接调用）：
@@ -51,6 +53,10 @@ object JavaBridge {
 
     @Volatile
     private var packageReady = false
+
+    private val regexCache = object : LinkedHashMap<String, Pattern>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pattern>?): Boolean = size > 128
+    }
 
     // ==================== 供 Kotlin 回调进 Zig / Lua 的 JNI 原语 ====================
     @JvmStatic
@@ -489,6 +495,187 @@ object JavaBridge {
             list.add(f)
         }
         return list.toTypedArray()
+    }
+
+    private fun collectClassHierarchy(cls: Class<*>, scope: Int): List<Class<*>> {
+        if (scope <= 0) return listOf(cls)
+        val visited = LinkedHashSet<Class<*>>()
+        val superChain = ArrayList<Class<*>>()
+        var cur: Class<*>? = cls
+        while (cur != null) {
+            if (visited.add(cur)) {
+                superChain.add(cur)
+            }
+            cur = try {
+                cur.superclass
+            } catch (_: LinkageError) {
+                break
+            }
+        }
+        if (scope == 1) return superChain
+
+        val queue = ArrayDeque<Class<*>>()
+        for (c in superChain) {
+            val ifaces = try {
+                c.interfaces
+            } catch (_: LinkageError) {
+                continue
+            }
+            for (iface in ifaces) {
+                if (visited.add(iface)) {
+                    queue.addLast(iface)
+                }
+            }
+        }
+        val out = ArrayList<Class<*>>(superChain.size + queue.size)
+        out.addAll(superChain)
+        while (queue.isNotEmpty()) {
+            val iface = queue.removeFirst()
+            out.add(iface)
+            val parents = try {
+                iface.interfaces
+            } catch (_: LinkageError) {
+                continue
+            }
+            for (p in parents) {
+                if (visited.add(p)) {
+                    queue.addLast(p)
+                }
+            }
+        }
+        return out
+    }
+
+    @JvmStatic
+    fun getClassMethodsInScope(cls: Class<*>, scope: Int): Array<Method> {
+        val list = ArrayList<Method>()
+        for (c in collectClassHierarchy(cls, scope)) {
+            val declared = if (c === cls) {
+                c.declaredMethods
+            } else {
+                try {
+                    c.declaredMethods
+                } catch (_: LinkageError) {
+                    continue
+                }
+            }
+            for (m in declared) {
+                runCatching { m.isAccessible = true }
+                list.add(m)
+            }
+        }
+        return list.toTypedArray()
+    }
+
+    @JvmStatic
+    fun getClassFieldsInScope(cls: Class<*>, scope: Int): Array<Field> {
+        val list = ArrayList<Field>()
+        for (c in collectClassHierarchy(cls, scope)) {
+            val declared = if (c === cls) {
+                c.declaredFields
+            } else {
+                try {
+                    c.declaredFields
+                } catch (_: LinkageError) {
+                    continue
+                }
+            }
+            for (f in declared) {
+                runCatching { f.isAccessible = true }
+                list.add(f)
+            }
+        }
+        return list.toTypedArray()
+    }
+
+    @JvmStatic
+    fun getClassSuperChain(cls: Class<*>): Array<Class<*>> {
+        val list = ArrayList<Class<*>>()
+        var cur: Class<*>? = try {
+            cls.superclass
+        } catch (_: LinkageError) {
+            null
+        }
+        while (cur != null) {
+            list.add(cur)
+            cur = try {
+                cur.superclass
+            } catch (_: LinkageError) {
+                null
+            }
+        }
+        return list.toTypedArray()
+    }
+
+    @JvmStatic
+    fun getClassInterfaces(cls: Class<*>): Array<Class<*>> {
+        val visited = LinkedHashSet<Class<*>>()
+        val queue = ArrayDeque<Class<*>>()
+        var cur: Class<*>? = cls
+        while (cur != null) {
+            val ifaces = try {
+                cur.interfaces
+            } catch (_: LinkageError) {
+                null
+            }
+            if (ifaces != null) {
+                for (iface in ifaces) {
+                    if (visited.add(iface)) {
+                        queue.addLast(iface)
+                    }
+                }
+            }
+            cur = try {
+                cur.superclass
+            } catch (_: LinkageError) {
+                null
+            }
+        }
+        val out = ArrayList<Class<*>>(queue.size)
+        while (queue.isNotEmpty()) {
+            val iface = queue.removeFirst()
+            out.add(iface)
+            val parents = try {
+                iface.interfaces
+            } catch (_: LinkageError) {
+                continue
+            }
+            for (p in parents) {
+                if (visited.add(p)) {
+                    queue.addLast(p)
+                }
+            }
+        }
+        return out.toTypedArray()
+    }
+
+    @JvmStatic
+    fun getAnnotations(elem: AnnotatedElement): Array<String> {
+        val anns = try {
+            elem.annotations
+        } catch (_: Throwable) {
+            try {
+                elem.declaredAnnotations
+            } catch (_: Throwable) {
+                return emptyArray()
+            }
+        }
+        val out = ArrayList<String>(anns.size)
+        for (a in anns) {
+            try {
+                out.add(a.annotationClass.java.name)
+            } catch (_: Throwable) {
+            }
+        }
+        return out.toTypedArray()
+    }
+
+    @JvmStatic
+    fun regexMatches(pattern: String, input: String): Boolean {
+        val compiled = synchronized(regexCache) {
+            regexCache.getOrPut(pattern) { Pattern.compile(pattern) }
+        }
+        return compiled.matcher(input).find()
     }
 
     @JvmStatic

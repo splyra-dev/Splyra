@@ -69,6 +69,12 @@ var mid_find_nested_class: jni.jmethodID = null;
 var mid_get_class_methods: jni.jmethodID = null;
 var mid_get_class_ctors: jni.jmethodID = null;
 var mid_get_class_fields: jni.jmethodID = null;
+var mid_get_methods_in_scope: jni.jmethodID = null;
+var mid_get_fields_in_scope: jni.jmethodID = null;
+var mid_get_super_chain: jni.jmethodID = null;
+var mid_get_interfaces: jni.jmethodID = null;
+var mid_get_annotations: jni.jmethodID = null;
+var mid_regex_matches: jni.jmethodID = null;
 var mid_resolve_overload: jni.jmethodID = null;
 var mid_new_instance: jni.jmethodID = null;
 var mid_invoke_method: jni.jmethodID = null;
@@ -252,6 +258,12 @@ pub fn initJniBridge(env: [*c]jni.JNIEnv, thiz: jni.jobject) void {
         mid_get_class_methods = getStaticMid(env, b, "getClassMethods", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;II)[Ljava/lang/reflect/Method;");
         mid_get_class_ctors = getStaticMid(env, b, "getClassConstructors", "(Ljava/lang/Class;)[Ljava/lang/reflect/Constructor;");
         mid_get_class_fields = getStaticMid(env, b, "getClassFields", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)[Ljava/lang/reflect/Field;");
+        mid_get_methods_in_scope = getStaticMid(env, b, "getClassMethodsInScope", "(Ljava/lang/Class;I)[Ljava/lang/reflect/Method;");
+        mid_get_fields_in_scope = getStaticMid(env, b, "getClassFieldsInScope", "(Ljava/lang/Class;I)[Ljava/lang/reflect/Field;");
+        mid_get_super_chain = getStaticMid(env, b, "getClassSuperChain", "(Ljava/lang/Class;)[Ljava/lang/Class;");
+        mid_get_interfaces = getStaticMid(env, b, "getClassInterfaces", "(Ljava/lang/Class;)[Ljava/lang/Class;");
+        mid_get_annotations = getStaticMid(env, b, "getAnnotations", "(Ljava/lang/reflect/AnnotatedElement;)[Ljava/lang/String;");
+        mid_regex_matches = getStaticMid(env, b, "regexMatches", "(Ljava/lang/String;Ljava/lang/String;)Z");
         mid_resolve_overload = getStaticMid(env, b, "resolveMethodOverload", "(Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/reflect/Executable;");
         mid_new_instance = getStaticMid(env, b, "newInstance", "(Ljava/lang/Class;[Ljava/lang/Object;)Ljava/lang/Object;");
         mid_invoke_method = getStaticMid(env, b, "invokeMethod", "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Object;Z)Ljava/lang/Object;");
@@ -1062,6 +1074,70 @@ fn l_raw_get_fields(L: ?*lua.lua_State) callconv(.c) c_int {
     return pushJObjectArrayToLua(L, env, arr, true);
 }
 
+fn l_raw_get_methods_in_scope(L: ?*lua.lua_State) callconv(.c) c_int {
+    const env = requireBridge(L);
+    _ = env.*.*.PushLocalFrame.?(env, 32);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
+    const scope: jni.jint = if (lua.lua_isnoneornil(L, 2)) 0 else @intCast(lua.lua_tointeger(L, 2));
+    const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_methods_in_scope, cls, scope);
+    raiseJavaExceptionIfAny(L, env);
+    return pushJObjectArrayToLua(L, env, arr, true);
+}
+
+fn l_raw_get_fields_in_scope(L: ?*lua.lua_State) callconv(.c) c_int {
+    const env = requireBridge(L);
+    _ = env.*.*.PushLocalFrame.?(env, 32);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
+    const scope: jni.jint = if (lua.lua_isnoneornil(L, 2)) 0 else @intCast(lua.lua_tointeger(L, 2));
+    const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_fields_in_scope, cls, scope);
+    raiseJavaExceptionIfAny(L, env);
+    return pushJObjectArrayToLua(L, env, arr, true);
+}
+
+fn l_raw_get_super_chain(L: ?*lua.lua_State) callconv(.c) c_int {
+    const env = requireBridge(L);
+    _ = env.*.*.PushLocalFrame.?(env, 32);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
+    const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_super_chain, cls);
+    raiseJavaExceptionIfAny(L, env);
+    return pushJObjectArrayToLua(L, env, arr, true);
+}
+
+fn l_raw_get_interfaces(L: ?*lua.lua_State) callconv(.c) c_int {
+    const env = requireBridge(L);
+    _ = env.*.*.PushLocalFrame.?(env, 32);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
+    const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_interfaces, cls);
+    raiseJavaExceptionIfAny(L, env);
+    return pushJObjectArrayToLua(L, env, arr, true);
+}
+
+fn l_raw_get_annotations(L: ?*lua.lua_State) callconv(.c) c_int {
+    const env = requireBridge(L);
+    _ = env.*.*.PushLocalFrame.?(env, 32);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+    const elem = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected AnnotatedElement ref");
+    const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_annotations, elem);
+    raiseJavaExceptionIfAny(L, env);
+    return pushJObjectArrayToLua(L, env, arr, false);
+}
+
+fn l_raw_regex_matches(L: ?*lua.lua_State) callconv(.c) c_int {
+    const env = requireBridge(L);
+    _ = env.*.*.PushLocalFrame.?(env, 16);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+    const jpat = optJString(L, env, 1) orelse return lua.luaL_error(L, "regex pattern string required");
+    const jin = optJString(L, env, 2) orelse return lua.luaL_error(L, "input string required");
+    const ok = env.*.*.CallStaticBooleanMethod.?(env, g_bridge_cls, mid_regex_matches, jpat, jin);
+    raiseJavaExceptionIfAny(L, env);
+    lua.lua_pushboolean(L, if (ok != 0) 1 else 0);
+    return 1;
+}
+
 fn l_raw_resolve_overload(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
     _ = env.*.*.PushLocalFrame.?(env, 32);
@@ -1465,6 +1541,7 @@ fn l_raw_chain_proceed_with(L: ?*lua.lua_State) callconv(.c) c_int {
 const LUA_JAVA_OO_SCRIPT =
     \\local Java = ...
     \\local Log = require("Log")
+    \\local bit = require("bit")
     \\
     \\local ClassMT = {}
     \\local MethodMT = {}
@@ -1479,6 +1556,7 @@ const LUA_JAVA_OO_SCRIPT =
     \\
     \\local pendingPerform = {}
     \\local execMetaCache = setmetatable({}, { __mode = "k" })
+    \\local annotCache = setmetatable({}, { __mode = "k" })
     \\local instState = setmetatable({}, { __mode = "k" })
     \\
     \\local function isJavaRef(v)
@@ -1518,6 +1596,23 @@ const LUA_JAVA_OO_SCRIPT =
     \\    return s:sub(1, 1):upper() .. s:sub(2)
     \\end
     \\
+    \\local function shallowCopyList(tbl)
+    \\    local out = {}
+    \\    for i = 1, #tbl do
+    \\        out[i] = tbl[i]
+    \\    end
+    \\    return out
+    \\end
+    \\
+    \\local function getAnnotationsCached(ref)
+    \\    if not ref then return {} end
+    \\    local cached = annotCache[ref]
+    \\    if cached then return cached end
+    \\    local raw = Java._getAnnotations(ref)
+    \\    annotCache[ref] = raw
+    \\    return raw
+    \\end
+    \\
     \\describeExecCached = function(execRef)
     \\    local cached = execMetaCache[execRef]
     \\    if cached then return cached end
@@ -1527,17 +1622,610 @@ const LUA_JAVA_OO_SCRIPT =
     \\        params[#params + 1] = info[i]
     \\    end
     \\    local declRef = info[6]
+    \\    local mods = info[3] or 0
     \\    local desc = {
     \\        name = info[1],
     \\        returnType = info[2],
-    \\        modifiers = info[3],
+    \\        modifiers = mods,
     \\        isStatic = info[4] == true,
     \\        isConstructor = info[5] == true,
     \\        declaringClass = isJavaRef(declRef) and wrapClass(declRef) or nil,
     \\        paramTypes = params,
+    \\        paramCount = #params,
+    \\        isPublic = bit.band(mods, 0x0001) ~= 0,
+    \\        isPrivate = bit.band(mods, 0x0002) ~= 0,
+    \\        isProtected = bit.band(mods, 0x0004) ~= 0,
+    \\        isFinal = bit.band(mods, 0x0010) ~= 0,
+    \\        isSynchronized = bit.band(mods, 0x0020) ~= 0,
+    \\        isBridge = bit.band(mods, 0x0040) ~= 0,
+    \\        isVarArgs = bit.band(mods, 0x0080) ~= 0,
+    \\        isNative = bit.band(mods, 0x0100) ~= 0,
+    \\        isAbstract = bit.band(mods, 0x0400) ~= 0,
+    \\        isSynthetic = bit.band(mods, 0x1000) ~= 0,
     \\    }
     \\    execMetaCache[execRef] = desc
     \\    return desc
+    \\end
+    \\
+    \\-- -------- 模糊反射匹配与 KavaRef 风格诊断引擎 --------
+    \\local SHORT_TYPE_ALIAS = {
+    \\    void = "void",
+    \\    boolean = "boolean",
+    \\    bool = "boolean",
+    \\    byte = "byte",
+    \\    short = "short",
+    \\    char = "char",
+    \\    int = "int",
+    \\    long = "long",
+    \\    float = "float",
+    \\    double = "double",
+    \\    String = "java.lang.String",
+    \\    string = "java.lang.String",
+    \\    Object = "java.lang.Object",
+    \\    CharSequence = "java.lang.CharSequence",
+    \\    Class = "java.lang.Class",
+    \\    Throwable = "java.lang.Throwable",
+    \\    Exception = "java.lang.Exception",
+    \\    Runnable = "java.lang.Runnable",
+    \\    List = "java.util.List",
+    \\    ArrayList = "java.util.ArrayList",
+    \\    Map = "java.util.Map",
+    \\    HashMap = "java.util.HashMap",
+    \\    Set = "java.util.Set",
+    \\    Integer = "java.lang.Integer",
+    \\    Long = "java.lang.Long",
+    \\    Float = "java.lang.Float",
+    \\    Double = "java.lang.Double",
+    \\    Boolean = "java.lang.Boolean",
+    \\    Byte = "java.lang.Byte",
+    \\    Short = "java.lang.Short",
+    \\    Character = "java.lang.Character",
+    \\    Context = "android.content.Context",
+    \\    Activity = "android.app.Activity",
+    \\    Application = "android.app.Application",
+    \\    Intent = "android.content.Intent",
+    \\    Bundle = "android.os.Bundle",
+    \\    Handler = "android.os.Handler",
+    \\    Looper = "android.os.Looper",
+    \\    View = "android.view.View",
+    \\    ViewGroup = "android.view.ViewGroup",
+    \\    TextView = "android.widget.TextView",
+    \\    Button = "android.widget.Button",
+    \\    EditText = "android.widget.EditText",
+    \\    Toast = "android.widget.Toast",
+    \\    AttributeSet = "android.util.AttributeSet",
+    \\}
+    \\
+    \\local JVM_PRIMITIVE_CODES = {
+    \\    Z = "boolean", B = "byte", S = "short", C = "char",
+    \\    I = "int", J = "long", F = "float", D = "double", V = "void",
+    \\}
+    \\
+    \\local function jvmNameToCanonical(name)
+    \\    if type(name) ~= "string" then return tostring(name) end
+    \\    if name:sub(1, 1) ~= "[" then return name end
+    \\    local dims = 0
+    \\    local i = 1
+    \\    while name:sub(i, i) == "[" do
+    \\        dims = dims + 1
+    \\        i = i + 1
+    \\    end
+    \\    local rest = name:sub(i)
+    \\    local base
+    \\    if #rest == 1 and JVM_PRIMITIVE_CODES[rest] then
+    \\        base = JVM_PRIMITIVE_CODES[rest]
+    \\    elseif rest:sub(1, 1) == "L" and rest:sub(-1) == ";" then
+    \\        base = rest:sub(2, -2):gsub("/", ".")
+    \\    else
+    \\        base = rest
+    \\    end
+    \\    return base .. string.rep("[]", dims)
+    \\end
+    \\
+    \\local function splitTypeDims(t)
+    \\    local b = t
+    \\    local dims = ""
+    \\    while b:sub(-2) == "[]" do
+    \\        dims = dims .. "[]"
+    \\        b = b:sub(1, -3)
+    \\    end
+    \\    return b, dims
+    \\end
+    \\
+    \\local function normalizeUserType(spec)
+    \\    if isWrapper(spec, ClassMT) then
+    \\        return jvmNameToCanonical(spec.name)
+    \\    end
+    \\    local s = tostring(spec):match("^%s*(.-)%s*$")
+    \\    if s:sub(1, 1) == "[" then
+    \\        return jvmNameToCanonical(s)
+    \\    end
+    \\    local dims = 0
+    \\    while s:sub(-2) == "[]" do
+    \\        dims = dims + 1
+    \\        s = s:sub(1, -3):match("^%s*(.-)%s*$")
+    \\    end
+    \\    local mapped = SHORT_TYPE_ALIAS[s]
+    \\    if mapped then s = mapped end
+    \\    if dims > 0 then
+    \\        return s .. string.rep("[]", dims)
+    \\    end
+    \\    return s
+    \\end
+    \\
+    \\local function matchType(actualJvmName, spec)
+    \\    if spec == nil or spec == "*" then return true end
+    \\    local actualCanon = jvmNameToCanonical(actualJvmName)
+    \\    if type(spec) == "function" then
+    \\        return not not spec(actualCanon, actualJvmName)
+    \\    end
+    \\    if isWrapper(spec, ClassMT) then
+    \\        return actualCanon == jvmNameToCanonical(spec.name)
+    \\    end
+    \\    if type(spec) ~= "string" then
+    \\        return false
+    \\    end
+    \\    local s = spec:match("^%s*(.-)%s*$")
+    \\    if s == "*" then return true end
+    \\    if s:sub(1, 6) == "regex:" then
+    \\        return Java._regexMatches(s:sub(7), actualCanon)
+    \\    end
+    \\    if s:sub(1, 4) == "lua:" then
+    \\        return actualCanon:find(s:sub(5)) ~= nil
+    \\    end
+    \\    local norm = normalizeUserType(s)
+    \\    if actualCanon == norm then return true end
+    \\    local nBase, nDims = splitTypeDims(norm)
+    \\    if not nBase:find("%.", 1, true) then
+    \\        local aBase, aDims = splitTypeDims(actualCanon)
+    \\        if aDims == nDims then
+    \\            if aBase:match("([^.]+)$") == nBase or aBase:match("([^.$]+)$") == nBase then
+    \\                return true
+    \\            end
+    \\        end
+    \\    end
+    \\    return false
+    \\end
+    \\
+    \\local function matchString(actual, spec)
+    \\    if spec == nil then return true end
+    \\    if type(spec) == "function" then
+    \\        return not not spec(actual)
+    \\    end
+    \\    if type(spec) ~= "string" then return false end
+    \\    if spec:sub(1, 6) == "regex:" then
+    \\        return Java._regexMatches(spec:sub(7), actual)
+    \\    end
+    \\    if spec:sub(1, 4) == "lua:" then
+    \\        return actual:find(spec:sub(5)) ~= nil
+    \\    end
+    \\    return actual == spec
+    \\end
+    \\
+    \\local function matchParams(actualParams, specParams)
+    \\    local m = #actualParams
+    \\    local n = #specParams
+    \\    if n == 0 then return m == 0 end
+    \\    local memo = {}
+    \\    local function solve(ai, si)
+    \\        if si > n then return ai > m end
+    \\        local key = ai * (n + 2) + si
+    \\        local cached = memo[key]
+    \\        if cached ~= nil then return cached end
+    \\        local sp = specParams[si]
+    \\        local ok = false
+    \\        if sp == ".." then
+    \\            if solve(ai, si + 1) then
+    \\                ok = true
+    \\            elseif ai <= m and solve(ai + 1, si) then
+    \\                ok = true
+    \\            end
+    \\        else
+    \\            if ai <= m and matchType(actualParams[ai], sp) then
+    \\                ok = solve(ai + 1, si + 1)
+    \\            end
+    \\        end
+    \\        memo[key] = ok
+    \\        return ok
+    \\    end
+    \\    return solve(1, 1)
+    \\end
+    \\
+    \\local function matchParamCount(actualCount, spec)
+    \\    if type(spec) == "number" then
+    \\        return actualCount == spec
+    \\    end
+    \\    if type(spec) == "table" then
+    \\        local lo = spec.min
+    \\        if lo == nil then lo = spec[1] end
+    \\        local hi = spec.max
+    \\        if hi == nil then hi = spec[2] end
+    \\        if lo ~= nil and actualCount < lo then return false end
+    \\        if hi ~= nil and actualCount > hi then return false end
+    \\        return true
+    \\    end
+    \\    error("invalid paramCount filter: expected number or { min=..., max=... }", 4)
+    \\end
+    \\
+    \\local MOD_TABLES = {
+    \\    exec = {
+    \\        public = 0x0001, private = 0x0002, protected = 0x0004,
+    \\        static = 0x0008, final = 0x0010, synchronized = 0x0020,
+    \\        bridge = 0x0040, varargs = 0x0080, native = 0x0100,
+    \\        interface = 0x0200, abstract = 0x0400, strict = 0x0800,
+    \\        strictfp = 0x0800, synthetic = 0x1000,
+    \\    },
+    \\    field = {
+    \\        public = 0x0001, private = 0x0002, protected = 0x0004,
+    \\        static = 0x0008, final = 0x0010, volatile = 0x0040,
+    \\        transient = 0x0080, synthetic = 0x1000, enum = 0x4000,
+    \\    },
+    \\    execOrder = {
+    \\        { 0x0001, "public" }, { 0x0002, "private" }, { 0x0004, "protected" },
+    \\        { 0x0008, "static" }, { 0x0010, "final" }, { 0x0400, "abstract" },
+    \\        { 0x0020, "synchronized" }, { 0x0100, "native" }, { 0x0800, "strictfp" },
+    \\        { 0x0040, "[bridge]" }, { 0x0080, "[varargs]" }, { 0x1000, "[synthetic]" },
+    \\    },
+    \\    fieldOrder = {
+    \\        { 0x0001, "public" }, { 0x0002, "private" }, { 0x0004, "protected" },
+    \\        { 0x0008, "static" }, { 0x0010, "final" },
+    \\        { 0x0040, "volatile" }, { 0x0080, "transient" },
+    \\        { 0x4000, "enum" }, { 0x1000, "[synthetic]" },
+    \\    },
+    \\}
+    \\
+    \\local function formatModifiers(mods, kind)
+    \\    mods = mods or 0
+    \\    local order = (kind == "field") and MOD_TABLES.fieldOrder or MOD_TABLES.execOrder
+    \\    local parts = {}
+    \\    for _, entry in ipairs(order) do
+    \\        if bit.band(mods, entry[1]) ~= 0 then
+    \\            parts[#parts + 1] = entry[2]
+    \\        end
+    \\    end
+    \\    return table.concat(parts, " ")
+    \\end
+    \\
+    \\local function parseModifiers(spec, kind)
+    \\    if type(spec) == "number" then
+    \\        return { mask = spec, req = 0, forbid = 0, reqPkg = nil }
+    \\    end
+    \\    local tokens = {}
+    \\    if type(spec) == "string" then
+    \\        for tok in spec:gmatch("[^%s,]+") do
+    \\            tokens[#tokens + 1] = tok
+    \\        end
+    \\    elseif type(spec) == "table" then
+    \\        for i = 1, #spec do
+    \\            tokens[#tokens + 1] = tostring(spec[i])
+    \\        end
+    \\    else
+    \\        error("invalid modifiers filter: expected string, table, or bitmask number", 4)
+    \\    end
+    \\    local map = (kind == "field") and MOD_TABLES.field or MOD_TABLES.exec
+    \\    local req, forbid, reqPkg = 0, 0, nil
+    \\    for _, rawTok in ipairs(tokens) do
+    \\        local neg = false
+    \\        local tok = rawTok
+    \\        local firstChar = tok:sub(1, 1)
+    \\        if firstChar == "!" or firstChar == "-" then
+    \\            neg = true
+    \\            tok = tok:sub(2)
+    \\        end
+    \\        local low = tok:lower()
+    \\        if low == "package" or low == "package-private" or low == "package_private" then
+    \\            if neg then reqPkg = false else reqPkg = true end
+    \\        else
+    \\            local bitVal = map[low]
+    \\            if not bitVal then
+    \\                error("unknown modifier token '" .. rawTok .. "' for " .. tostring(kind), 4)
+    \\            end
+    \\            if neg then
+    \\                forbid = bit.bor(forbid, bitVal)
+    \\            else
+    \\                req = bit.bor(req, bitVal)
+    \\            end
+    \\        end
+    \\    end
+    \\    return { mask = nil, req = req, forbid = forbid, reqPkg = reqPkg }
+    \\end
+    \\
+    \\local function matchModifiers(mods, parsed)
+    \\    mods = mods or 0
+    \\    if parsed.mask ~= nil then
+    \\        return bit.band(mods, parsed.mask) == parsed.mask
+    \\    end
+    \\    if parsed.req ~= 0 and bit.band(mods, parsed.req) ~= parsed.req then
+    \\        return false
+    \\    end
+    \\    if parsed.forbid ~= 0 and bit.band(mods, parsed.forbid) ~= 0 then
+    \\        return false
+    \\    end
+    \\    if parsed.reqPkg ~= nil then
+    \\        local isPkg = (bit.band(mods, 0x0007) == 0)
+    \\        if parsed.reqPkg ~= isPkg then return false end
+    \\    end
+    \\    return true
+    \\end
+    \\
+    \\local function matchAnnotations(ref, annSpec)
+    \\    local required
+    \\    if type(annSpec) == "string" or isWrapper(annSpec, ClassMT) then
+    \\        required = { annSpec }
+    \\    elseif type(annSpec) == "table" then
+    \\        required = annSpec
+    \\    else
+    \\        error("invalid annotations filter: expected string, JavaClass, or array", 4)
+    \\    end
+    \\    if #required == 0 then return true end
+    \\    local actuals = getAnnotationsCached(ref)
+    \\    for i = 1, #required do
+    \\        local reqSpec = required[i]
+    \\        local found = false
+    \\        for j = 1, #actuals do
+    \\            if matchType(actuals[j], reqSpec) then
+    \\                found = true
+    \\                break
+    \\            end
+    \\        end
+    \\        if not found then return false end
+    \\    end
+    \\    return true
+    \\end
+    \\
+    \\local function formatFilterVal(v)
+    \\    local t = type(v)
+    \\    if t == "string" then return string.format("%q", v) end
+    \\    if t == "boolean" or t == "number" then return tostring(v) end
+    \\    if t == "function" then return "<function>" end
+    \\    if isWrapper(v, ClassMT) then return tostring(v.name) end
+    \\    if t == "table" then
+    \\        if v.min ~= nil or v.max ~= nil then
+    \\            local p = {}
+    \\            if v.min ~= nil then p[#p + 1] = "min=" .. tostring(v.min) end
+    \\            if v.max ~= nil then p[#p + 1] = "max=" .. tostring(v.max) end
+    \\            return "{ " .. table.concat(p, ", ") .. " }"
+    \\        end
+    \\        local parts = {}
+    \\        local lim = math.min(#v, 10)
+    \\        for i = 1, lim do
+    \\            parts[i] = formatFilterVal(v[i])
+    \\        end
+    \\        if #v > lim then parts[#parts + 1] = "..." end
+    \\        return "{ " .. table.concat(parts, ", ") .. " }"
+    \\    end
+    \\    return tostring(v)
+    \\end
+    \\
+    \\local ALLOWED_FILTER_KEYS = {
+    \\    method = {
+    \\        name = true, returnType = true, params = true, paramCount = true,
+    \\        modifiers = true, isStatic = true, superclass = true, annotations = true,
+    \\        where = true, optional = true, index = true, last = true,
+    \\    },
+    \\    field = {
+    \\        name = true, type = true, modifiers = true, isStatic = true,
+    \\        superclass = true, annotations = true, where = true, optional = true,
+    \\        index = true, last = true,
+    \\    },
+    \\    constructor = {
+    \\        params = true, paramCount = true, modifiers = true, annotations = true,
+    \\        where = true, optional = true, index = true, last = true,
+    \\    },
+    \\}
+    \\
+    \\local function normalizeAndValidateFilter(kind, rawFilter)
+    \\    if rawFilter == nil then return {} end
+    \\    if type(rawFilter) == "string" then
+    \\        if kind == "constructor" then
+    \\            error("findConstructor expects a filter table or param type list", 4)
+    \\        end
+    \\        return { name = rawFilter }
+    \\    end
+    \\    if type(rawFilter) ~= "table" then
+    \\        error("filter must be a string or table", 4)
+    \\    end
+    \\    local f = {}
+    \\    local allowed = ALLOWED_FILTER_KEYS[kind]
+    \\    local arrLen = #rawFilter
+    \\    local hasShorthand = (kind == "constructor" and rawFilter[1] ~= nil and rawFilter.params == nil)
+    \\    if hasShorthand then
+    \\        local p = {}
+    \\        for i = 1, arrLen do p[i] = rawFilter[i] end
+    \\        f.params = p
+    \\    end
+    \\    for k, v in pairs(rawFilter) do
+    \\        if type(k) == "number" and hasShorthand and k >= 1 and k <= arrLen and k == math.floor(k) then
+    \\            -- consumed by constructor shorthand params
+    \\        elseif allowed[k] then
+    \\            f[k] = v
+    \\        else
+    \\            error(string.format("unknown filter key '%s' in %s finder", tostring(k), kind), 4)
+    \\        end
+    \\    end
+    \\    return f
+    \\end
+    \\
+    \\local function runMemberFind(cls, kind, rawFilter, mode)
+    \\    local filter = normalizeAndValidateFilter(kind, rawFilter)
+    \\
+    \\    local scope, scopeName = 0, "declared"
+    \\    local sc = filter.superclass
+    \\    if sc == nil or sc == false then
+    \\        scope, scopeName = 0, "declared"
+    \\    elseif sc == true then
+    \\        scope, scopeName = 1, "superclass"
+    \\    elseif sc == "interfaces" or sc == "all" then
+    \\        scope, scopeName = 2, "superclass+interfaces"
+    \\    else
+    \\        error("invalid superclass option (expected false, true, or 'interfaces'): " .. tostring(sc), 4)
+    \\    end
+    \\
+    \\    local candidates = {}
+    \\    if kind == "method" then
+    \\        local raw = Java._getMethodsInScope(cls._ref, scope)
+    \\        for i = 1, #raw do
+    \\            local execRef = raw[i]
+    \\            candidates[i] = wrapMethod(cls, { execRef }, describeExecCached(execRef).name)
+    \\        end
+    \\    elseif kind == "field" then
+    \\        local raw = Java._getFieldsInScope(cls._ref, scope)
+    \\        for i = 1, #raw do
+    \\            candidates[i] = wrapField(raw[i])
+    \\        end
+    \\    else
+    \\        local raw = Java._getCtors(cls._ref)
+    \\        for i = 1, #raw do
+    \\            candidates[i] = wrapMethod(cls, { raw[i] }, "$init")
+    \\        end
+    \\    end
+    \\
+    \\    local total = #candidates
+    \\    local lastNonEmpty = candidates
+    \\    local steps = {}
+    \\    local failedStepIdx = nil
+    \\
+    \\    local function applyStep(label, valStr, matchFn, isWhere)
+    \\        local nextList = {}
+    \\        local errCount = 0
+    \\        local firstErr = nil
+    \\        for i = 1, #candidates do
+    \\            local item = candidates[i]
+    \\            if isWhere then
+    \\                local ok, res = pcall(matchFn, item)
+    \\                if not ok then
+    \\                    errCount = errCount + 1
+    \\                    if not firstErr then firstErr = tostring(res) end
+    \\                elseif res then
+    \\                    nextList[#nextList + 1] = item
+    \\                end
+    \\            else
+    \\                if matchFn(item) then
+    \\                    nextList[#nextList + 1] = item
+    \\                end
+    \\            end
+    \\        end
+    \\        local note = nil
+    \\        if errCount > 0 then
+    \\            note = string.format("[!] %d error(s): %s", errCount, firstErr)
+    \\        end
+    \\        local idx = #steps + 1
+    \\        if #candidates > 0 and #nextList == 0 and not failedStepIdx then
+    \\            lastNonEmpty = candidates
+    \\            failedStepIdx = idx
+    \\        end
+    \\        steps[idx] = { label = label, val = valStr, count = #nextList, note = note }
+    \\        candidates = nextList
+    \\    end
+    \\
+    \\    if kind ~= "constructor" and filter.name ~= nil then
+    \\        local pat = filter.name
+    \\        applyStep("name", formatFilterVal(pat), function(item)
+    \\            return matchString(item.name, pat)
+    \\        end, false)
+    \\    end
+    \\    if kind ~= "constructor" and filter.isStatic ~= nil then
+    \\        local wantStat = not not filter.isStatic
+    \\        applyStep("isStatic", tostring(wantStat), function(item)
+    \\            return item.isStatic == wantStat
+    \\        end, false)
+    \\    end
+    \\    if filter.modifiers ~= nil then
+    \\        local modKind = (kind == "field") and "field" or "exec"
+    \\        local parsedMod = parseModifiers(filter.modifiers, modKind)
+    \\        applyStep("modifiers", formatFilterVal(filter.modifiers), function(item)
+    \\            return matchModifiers(item.modifiers, parsedMod)
+    \\        end, false)
+    \\    end
+    \\    if kind == "method" and filter.returnType ~= nil then
+    \\        local rtSpec = filter.returnType
+    \\        applyStep("returnType", formatFilterVal(rtSpec), function(item)
+    \\            return matchType(item.returnType, rtSpec)
+    \\        end, false)
+    \\    elseif kind == "field" and filter.type ~= nil then
+    \\        local tySpec = filter.type
+    \\        applyStep("type", formatFilterVal(tySpec), function(item)
+    \\            return matchType(item.type, tySpec)
+    \\        end, false)
+    \\    end
+    \\    if kind ~= "field" and filter.paramCount ~= nil then
+    \\        local pcSpec = filter.paramCount
+    \\        applyStep("paramCount", formatFilterVal(pcSpec), function(item)
+    \\            return matchParamCount(item.paramCount, pcSpec)
+    \\        end, false)
+    \\    end
+    \\    if kind ~= "field" and filter.params ~= nil then
+    \\        local pSpec = filter.params
+    \\        if type(pSpec) ~= "table" then
+    \\            error("params filter must be a table of type names or wildcards ('*', '..')", 4)
+    \\        end
+    \\        applyStep("params", formatFilterVal(pSpec), function(item)
+    \\            return matchParams(item.paramTypes, pSpec)
+    \\        end, false)
+    \\    end
+    \\    if filter.annotations ~= nil then
+    \\        local aSpec = filter.annotations
+    \\        applyStep("annotations", formatFilterVal(aSpec), function(item)
+    \\            return matchAnnotations(item._ref, aSpec)
+    \\        end, false)
+    \\    end
+    \\    if filter.where ~= nil then
+    \\        if type(filter.where) ~= "function" then
+    \\            error("where filter must be a function(member)", 4)
+    \\        end
+    \\        applyStep("where", "<function>", filter.where, true)
+    \\    end
+    \\
+    \\    if mode == "all" then
+    \\        return candidates
+    \\    end
+    \\
+    \\    local pickIdx
+    \\    if filter.index ~= nil then
+    \\        pickIdx = filter.index
+    \\        if pickIdx < 0 then pickIdx = #candidates + pickIdx + 1 end
+    \\    elseif filter.last == true then
+    \\        pickIdx = #candidates
+    \\    else
+    \\        pickIdx = 1
+    \\    end
+    \\    if pickIdx >= 1 and pickIdx <= #candidates then
+    \\        return candidates[pickIdx]
+    \\    end
+    \\    if mode == "try" or filter.optional == true then
+    \\        return nil
+    \\    end
+    \\
+    \\    local fnName = "Java.find" .. capitalize(kind)
+    \\    local lines = {}
+    \\    lines[#lines + 1] = string.format("[%s] No matching %s found on %s (scope=%s, total=%d)", fnName, kind, tostring(cls.name), scopeName, total)
+    \\    if #steps > 0 then
+    \\        lines[#lines + 1] = "  Filter breakdown:"
+    \\        for i, st in ipairs(steps) do
+    \\            local mark = (i == failedStepIdx) and " <-- narrowed to 0 here!" or ""
+    \\            local noteStr = st.note and (" " .. st.note) or ""
+    \\            lines[#lines + 1] = string.format("    - %s = %s -> %d matched%s%s", st.label, st.val, st.count, mark, noteStr)
+    \\        end
+    \\    end
+    \\    if #candidates > 0 and filter.index ~= nil then
+    \\        lines[#lines + 1] = string.format("    - index = %d -> out of range (matched %d)", filter.index, #candidates)
+    \\        lastNonEmpty = candidates
+    \\    end
+    \\    if #lastNonEmpty > 0 then
+    \\        local maxShow = math.min(#lastNonEmpty, 8)
+    \\        lines[#lines + 1] = string.format("  Last non-empty candidates (showing %d of %d):", maxShow, #lastNonEmpty)
+    \\        local ownerName = cls.name
+    \\        for i = 1, maxShow do
+    \\            local it = lastNonEmpty[i]
+    \\            local decl = it.declaringClass
+    \\            local suffix = ""
+    \\            if decl and decl.name ~= ownerName then
+    \\                suffix = " [in " .. tostring(decl.simpleName) .. "]"
+    \\            end
+    \\            lines[#lines + 1] = string.format("    %d. %s%s", i, it:signature(), suffix)
+    \\        end
+    \\    end
+    \\    error(table.concat(lines, "\n"), 4)
     \\end
     \\
     \\-- -------- Chain & HookDispatcher --------
@@ -1738,12 +2426,21 @@ const LUA_JAVA_OO_SCRIPT =
     \\    local info = rawget(self, "_info")
     \\    if not info then
     \\        local d = Java._describeField(self._ref)
+    \\        local mods = d[3] or 0
     \\        info = {
     \\            name = d[1],
     \\            type = d[2],
-    \\            modifiers = d[3],
+    \\            modifiers = mods,
     \\            isStatic = d[4] == true,
     \\            declaringClass = isJavaRef(d[5]) and wrapClass(d[5]) or nil,
+    \\            isPublic = bit.band(mods, 0x0001) ~= 0,
+    \\            isPrivate = bit.band(mods, 0x0002) ~= 0,
+    \\            isProtected = bit.band(mods, 0x0004) ~= 0,
+    \\            isFinal = bit.band(mods, 0x0010) ~= 0,
+    \\            isVolatile = bit.band(mods, 0x0040) ~= 0,
+    \\            isTransient = bit.band(mods, 0x0080) ~= 0,
+    \\            isSynthetic = bit.band(mods, 0x1000) ~= 0,
+    \\            isEnum = bit.band(mods, 0x4000) ~= 0,
     \\        }
     \\        rawset(self, "_info", info)
     \\    end
@@ -1752,6 +2449,16 @@ const LUA_JAVA_OO_SCRIPT =
     \\
     \\function FieldMT:__tostring()
     \\    return string.format("JavaField<%s %s>", tostring(self.type), tostring(self.name))
+    \\end
+    \\
+    \\function FieldMT:annotations()
+    \\    return shallowCopyList(getAnnotationsCached(self._ref))
+    \\end
+    \\
+    \\function FieldMT:signature()
+    \\    local modStr = formatModifiers(self.modifiers, "field")
+    \\    local prefix = (#modStr > 0) and (modStr .. " ") or ""
+    \\    return prefix .. jvmNameToCanonical(self.type) .. " " .. tostring(self.name)
     \\end
     \\
     \\function FieldMT:get(obj)
@@ -1979,6 +2686,38 @@ const LUA_JAVA_OO_SCRIPT =
     \\    return wrapResult(Java._invokeOrigin(execRef, thisObj_or_firstArg, args))
     \\end
     \\
+    \\function MethodMT:annotations()
+    \\    local execs = rawget(self, "_execs")
+    \\    local first = execs and execs[1]
+    \\    if not first then return {} end
+    \\    return shallowCopyList(getAnnotationsCached(first))
+    \\end
+    \\
+    \\function MethodMT:signature()
+    \\    local execs = rawget(self, "_execs")
+    \\    local first = execs and execs[1]
+    \\    if not first then return "<empty JavaMethod>" end
+    \\    local d = describeExecCached(first)
+    \\    local modStr = formatModifiers(d.modifiers, "exec")
+    \\    local pList = {}
+    \\    for i, pt in ipairs(d.paramTypes) do
+    \\        pList[i] = jvmNameToCanonical(pt)
+    \\    end
+    \\    local prefix = (#modStr > 0) and (modStr .. " ") or ""
+    \\    local core
+    \\    if d.isConstructor then
+    \\        local declName = d.declaringClass and d.declaringClass.simpleName or "$init"
+    \\        core = prefix .. declName .. "(" .. table.concat(pList, ", ") .. ")"
+    \\    else
+    \\        local retCanon = jvmNameToCanonical(d.returnType)
+    \\        core = prefix .. retCanon .. " " .. tostring(d.name) .. "(" .. table.concat(pList, ", ") .. ")"
+    \\    end
+    \\    if #execs > 1 then
+    \\        core = core .. string.format(" (+%d overloads)", #execs - 1)
+    \\    end
+    \\    return core
+    \\end
+    \\
     \\wrapMethod = function(owner, execs, name, loader)
     \\    return setmetatable({
     \\        _owner = owner,
@@ -2072,39 +2811,69 @@ const LUA_JAVA_OO_SCRIPT =
     \\end
     \\
     \\function ClassMT:methods(filter)
-    \\    local nameF, retF, pcF, statF = nil, nil, -1, nil
-    \\    if type(filter) == "string" then
-    \\        nameF = filter
-    \\    elseif type(filter) == "table" then
-    \\        nameF = filter.name
-    \\        retF = filter.returnType
-    \\        if filter.paramCount ~= nil then pcF = filter.paramCount end
-    \\        statF = filter.isStatic
-    \\    end
-    \\    local raw = Java._getMethods(self._ref, nameF, retF, pcF, statF)
+    \\    return runMemberFind(self, "method", filter, "all")
+    \\end
+    \\
+    \\function ClassMT:findMethods(filter)
+    \\    return runMemberFind(self, "method", filter, "all")
+    \\end
+    \\
+    \\function ClassMT:findMethod(filter)
+    \\    return runMemberFind(self, "method", filter, "single")
+    \\end
+    \\
+    \\function ClassMT:tryFindMethod(filter)
+    \\    return runMemberFind(self, "method", filter, "try")
+    \\end
+    \\
+    \\function ClassMT:fields(filter)
+    \\    return runMemberFind(self, "field", filter, "all")
+    \\end
+    \\
+    \\function ClassMT:findFields(filter)
+    \\    return runMemberFind(self, "field", filter, "all")
+    \\end
+    \\
+    \\function ClassMT:findField(filter)
+    \\    return runMemberFind(self, "field", filter, "single")
+    \\end
+    \\
+    \\function ClassMT:tryFindField(filter)
+    \\    return runMemberFind(self, "field", filter, "try")
+    \\end
+    \\
+    \\function ClassMT:findConstructors(filter)
+    \\    return runMemberFind(self, "constructor", filter, "all")
+    \\end
+    \\
+    \\function ClassMT:findConstructor(filter)
+    \\    return runMemberFind(self, "constructor", filter, "single")
+    \\end
+    \\
+    \\function ClassMT:tryFindConstructor(filter)
+    \\    return runMemberFind(self, "constructor", filter, "try")
+    \\end
+    \\
+    \\function ClassMT:superChain()
+    \\    local raw = Java._getSuperChain(self._ref)
     \\    local out = {}
-    \\    for i, execRef in ipairs(raw) do
-    \\        local d = describeExecCached(execRef)
-    \\        out[i] = wrapMethod(self, { execRef }, d.name)
+    \\    for i = 1, #raw do
+    \\        out[i] = wrapClass(raw[i])
     \\    end
     \\    return out
     \\end
     \\
-    \\function ClassMT:fields(filter)
-    \\    local nameF, typeF, statF = nil, nil, nil
-    \\    if type(filter) == "string" then
-    \\        nameF = filter
-    \\    elseif type(filter) == "table" then
-    \\        nameF = filter.name
-    \\        typeF = filter.type
-    \\        statF = filter.isStatic
-    \\    end
-    \\    local raw = Java._getFields(self._ref, nameF, typeF, statF)
+    \\function ClassMT:interfaces()
+    \\    local raw = Java._getInterfaces(self._ref)
     \\    local out = {}
-    \\    for i, fldRef in ipairs(raw) do
-    \\        out[i] = wrapField(fldRef)
+    \\    for i = 1, #raw do
+    \\        out[i] = wrapClass(raw[i])
     \\    end
     \\    return out
+    \\end
+    \\
+    \\function ClassMT:annotations()
+    \\    return shallowCopyList(getAnnotationsCached(self._ref))
     \\end
     \\
     \\function ClassMT:deoptimizeAll()
@@ -2473,6 +3242,12 @@ fn luaopen_java(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "_getMethods", .func = l_raw_get_methods },
         .{ .name = "_getCtors", .func = l_raw_get_ctors },
         .{ .name = "_getFields", .func = l_raw_get_fields },
+        .{ .name = "_getMethodsInScope", .func = l_raw_get_methods_in_scope },
+        .{ .name = "_getFieldsInScope", .func = l_raw_get_fields_in_scope },
+        .{ .name = "_getSuperChain", .func = l_raw_get_super_chain },
+        .{ .name = "_getInterfaces", .func = l_raw_get_interfaces },
+        .{ .name = "_getAnnotations", .func = l_raw_get_annotations },
+        .{ .name = "_regexMatches", .func = l_raw_regex_matches },
         .{ .name = "_resolveOverload", .func = l_raw_resolve_overload },
         .{ .name = "_newInstance", .func = l_raw_new_instance },
         .{ .name = "_invokeMethod", .func = l_raw_invoke_method },

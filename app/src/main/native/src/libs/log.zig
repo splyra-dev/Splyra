@@ -149,10 +149,11 @@ fn writeFormattedLineLocked(ts_ms: i64, prio: c_int, tag: []const u8, body: []co
     var stack_line: [1024]u8 = undefined;
     const total_len = prefix.len + body.len + 1;
     if (total_len <= stack_line.len) {
-        @memcpy(stack_line[0..prefix.len], prefix);
-        if (body.len > 0) @memcpy(stack_line[prefix.len .. prefix.len + body.len], body);
-        stack_line[prefix.len + body.len] = '\n';
-        g_file_bytes_written += writeRawAll(g_log_fd, stack_line[0..total_len]);
+        const dst = stack_line[0..];
+        @memcpy(dst[0..prefix.len], prefix);
+        if (body.len > 0) @memcpy(dst[prefix.len..][0..body.len], body);
+        dst[prefix.len + body.len] = '\n';
+        g_file_bytes_written += writeRawAll(g_log_fd, dst[0..total_len]);
     } else {
         g_file_bytes_written += writeRawAll(g_log_fd, prefix);
         g_file_bytes_written += writeRawAll(g_log_fd, body);
@@ -185,10 +186,14 @@ fn pushRingLine(priority: c_int, tag: [*:0]const u8, msg: []const u8) void {
     slot.buf[2] = ']';
     slot.buf[3] = ' ';
 
-    const max_body = RING_LINE_MAX - 4;
-    const copy_len = @min(msg.len, max_body);
+    // 注意：这里显式用 slice 赋值而非 @min + 索引切片。LLVM 曾把
+    // `@memcpy(buf[4..4+copy_len], ...)` 的 copy_len 强度削减为 `(4+copy_len) & 511`，
+    // 当 copy_len == 508（即 4+508 == 512）时回绕成 0，len 变成 0xFFFF_FFFC 触发 SEGV。
+    // 用 dst slice + 显式长度规避该错误优化，同时保证不越过 buf 边界。
+    const dst = slot.buf[4..];
+    const copy_len = if (msg.len < dst.len) msg.len else dst.len;
     if (copy_len > 0) {
-        @memcpy(slot.buf[4 .. 4 + copy_len], msg[0..copy_len]);
+        @memcpy(dst[0..copy_len], msg[0..copy_len]);
     }
     slot.len = @intCast(4 + copy_len);
     g_ring_lock.unlock();
@@ -350,9 +355,10 @@ pub fn printRaw(priority: c_int, tag: [*:0]const u8, msg: []const u8) void {
 
     var stack_buf: [1024]u8 = undefined;
     if (msg.len < stack_buf.len) {
-        @memcpy(stack_buf[0..msg.len], msg);
-        stack_buf[msg.len] = 0;
-        _ = __android_log_print(priority, tag, "%s", @as([*:0]const u8, @ptrCast(&stack_buf)));
+        const dst = stack_buf[0..];
+        @memcpy(dst[0..msg.len], msg);
+        dst[msg.len] = 0;
+        _ = __android_log_print(priority, tag, "%s", @as([*:0]const u8, @ptrCast(dst.ptr)));
         return;
     }
 
