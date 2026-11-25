@@ -5,18 +5,33 @@
 ## CLI
 
 ```bash
+./splyra doctor [-p <pkg>]                      # 环境自检：adb/luajit/设备/su/模块/LSPosed/作用域
+./splyra --version                              # CLI 版本（与 APK 版本相互独立）
 ./splyra info                                   # 框架/作用域/已附加进程
 ./splyra -p <pkg> -s a.lua                      # 推 + 重启 + 跟日志
 ./splyra -p <pkg> -s a.lua --no-log             # 推 + 重启，自己抓日志（推荐）
-./splyra -p <pkg> -s a.lua -r                   # 热重载，不杀进程
-./splyra -p <pkg> -s a.lua -b                   # 编译 .luac 再推
+./splyra -p <pkg> -s a.lua -b                   # 编译 .luac 再推（自动匹配目标 ABI 位宽）
+./splyra -p <pkg> -s a.lua -b --arch 32         # 显式指定 32 位，与目标 ABI 冲突会拒绝
+./splyra -p <pkg> -s a.lua -r                   # 模块热重载（仅更新模块 APK 后有效，不重跑 Lua）
+./splyra -p <pkg> -s a.lua --force              # 跳过作用域/ABI 预检（慎用）
+./splyra -p <pkg> -s a.lua --tmp                # 强制用 /data/local/tmp 而非 RemoteFile
 ./splyra repl -p <pkg>                          # 交互式 Lua 终端
-./splyra eval -p <pkg> -f a.lua                 # 向已运行进程注入
+./splyra eval -p <pkg> -f a.lua                 # 向已运行进程注入（改脚本后热跑用这个）
+./splyra eval -p <pkg> "return 1+1" --timeout 30
+./splyra eval --json -p <pkg> "return 1+1"      # 严格单行 JSON，AI/自动化推荐
 ./splyra scope add <pkg>                        # 加入 LSPosed 作用域
+./splyra logs show -p <pkg> -n 100              # 会话日志末尾 100 行（完整原文）
+./splyra logs pull -p <pkg> --all               # 拉取全部会话日志
+./splyra logs clean -p <pkg> --keep 3           # 仅保留最近 3 份
+./splyra scripts                                # 查看 RemoteFile 托管脚本
 ./splyra log -t Splyra,MyTag                    # 跟踪多 tag
 ```
 
-`-p` 别名仅：`0x8 0x9 0xa 0xb`。其余写完整包名。
+**`-p` 支持动态匹配**：按「精确 → 末段精确 → 后缀 → 子串」在 LSPosed 作用域与已安装列表中查找，`-p 0x5` 会命中 `com.ad2001.frida0x5`。多候选时会列出并报错，此时写全名。
+
+**预检**：`-s`/`push` 在推脚本和 `force-stop` 前会校验「已安装」+「在作用域内」，不通过直接中止（退出码 1）。
+
+**退出码**：统一 `0` 成功 / `1` 失败，`--json` 与非 JSON 一致。
 
 ## 读日志
 
@@ -28,6 +43,23 @@ adb logcat -d -s Splyra | grep "\[mytag\]"
 ```
 
 所有 `print`/`Log.*` 输出 tag 恒为 **`Splyra`**。
+
+截断标记对照：
+- `... [truncated]` → 环形缓冲单条超 512 B
+- `... [logcat truncated; see session .log]` → logcat 单条超 ~940 B，完整内容在会话 `.log`
+- 出现 `\0` → 原文含 NUL 字节，已转义（正常）
+
+长文本 / hexdump / 大 JSON 一律用 `./splyra logs show` 看，别依赖 logcat。
+
+## 死循环保护
+
+`eval` 带指令计数看门狗（约 2 亿条 VM 指令）：
+
+```
+eval aborted: exceeded 200M Lua VM instructions (possible infinite loop)
+```
+
+看到它说明代码有死循环，不是连接问题。中止后 JIT 与 hook 会自动还原，可立即再 eval。
 
 ## 生命周期
 

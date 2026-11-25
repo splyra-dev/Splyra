@@ -85,7 +85,8 @@ fn luaPrint(L: ?*lua.struct_lua_State) callconv(.c) c_int {
     defer hook_manager.leaveLibcBypass();
 
     var buffer: [4096]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
+    var pos: usize = 0;
+    var truncated = false;
 
     const n: usize = @intCast(lua.lua_gettop(L) + 1);
     _ = lua.lua_getglobal(L, "tostring");
@@ -97,21 +98,41 @@ fn luaPrint(L: ?*lua.struct_lua_State) callconv(.c) c_int {
 
         var len: usize = 0;
         const str = lua.lua_tolstring(L, -1, &len);
-        // 固定缓冲区写满时静默截断，绝不能提前 break：否则下方的栈清理会错位（double-pop）
-        if (str != null) {
-            _ = writer.writeAll(str[0..len]) catch {};
+        // 固定缓冲区写满时截断并标记，绝不能提前 break：否则下方的栈清理会错位（double-pop）
+        const piece: []const u8 = if (str != null) str[0..len] else "<non-string>";
+        const space = buffer.len - pos;
+        if (piece.len <= space) {
+            if (piece.len > 0) {
+                @memcpy(buffer[pos..][0..piece.len], piece);
+                pos += piece.len;
+            }
         } else {
-            _ = writer.writeAll("<non-string>") catch {};
+            if (space > 0) {
+                @memcpy(buffer[pos..][0..space], piece[0..space]);
+                pos = buffer.len;
+            }
+            truncated = true;
         }
         if (i + 1 < n) {
-            writer.writeByte(' ') catch {};
+            if (pos < buffer.len) {
+                buffer[pos] = ' ';
+                pos += 1;
+            } else {
+                truncated = true;
+            }
         }
 
         lua.lua_pop(L, 1);
     }
 
     lua.lua_pop(L, 1);
-    const msg = writer.buffered();
+    if (truncated) {
+        const suf = "... [truncated]";
+        if (pos >= suf.len) {
+            @memcpy(buffer[pos - suf.len .. pos], suf);
+        }
+    }
+    const msg = buffer[0..pos];
     log.d(TAG, "{s}", .{msg});
     repl_eval.capturePrint(msg);
     return 0;

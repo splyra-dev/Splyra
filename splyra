@@ -7,6 +7,7 @@ Splyra CLI (splyra) - Android Native + LuaJIT Dynamic Hook & REPL Tool
 import os
 import sys
 import json
+import base64
 import subprocess
 import argparse
 import time
@@ -19,6 +20,8 @@ import tempfile
 import threading
 from datetime import datetime
 from collections import deque
+
+__version__ = "1.0.0"
 
 MODULE_PKG = "com.kulipai.splyra"
 RECEIVER = f"{MODULE_PKG}/.cli.CliReceiver"
@@ -34,6 +37,7 @@ SAFE_QUERY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 # 单次 CLI 调用内缓存，避免重复 ADB 往返或重复打印自动匹配提示
 _PKG_RESOLVE_CACHE = {}
+_MODULE_INFO_CACHE = None
 _SCOPE_CACHE = None
 _INSTALLED_CACHE = None
 _SU_AVAILABLE_CACHE = None
@@ -41,8 +45,9 @@ _JSON_MODE = False
 
 
 def reset_runtime_caches():
-    global _SCOPE_CACHE, _INSTALLED_CACHE, _SU_AVAILABLE_CACHE, _JSON_MODE
+    global _MODULE_INFO_CACHE, _SCOPE_CACHE, _INSTALLED_CACHE, _SU_AVAILABLE_CACHE, _JSON_MODE
     _PKG_RESOLVE_CACHE.clear()
+    _MODULE_INFO_CACHE = None
     _SCOPE_CACHE = None
     _INSTALLED_CACHE = None
     _SU_AVAILABLE_CACHE = None
@@ -80,6 +85,14 @@ def default_remote_path(pkg=None, is_luac=False):
     return f"/data/local/tmp/splyra_{pkg}.{ext}" if pkg else (
         DEFAULT_REMOTE_LUAC if is_luac else DEFAULT_REMOTE_LUA
     )
+
+
+def remote_script_name(pkg=None, is_luac=False):
+    ext = "luac" if is_luac else "lua"
+    return f"splyra_{pkg}.{ext}" if pkg else f"splyra_default.{ext}"
+
+
+INLINE_B64_MAX_RAW = 32 * 1024
 
 
 class Color:
@@ -186,6 +199,7 @@ def parse_info_response(text):
         "raw": text or "",
         "api_version": None,
         "framework": "",
+        "remote_file": None,
         "scope": [],
         "targets": [],
     }
@@ -204,6 +218,8 @@ def parse_info_response(text):
                 pass
         elif key == "framework":
             info["framework"] = val
+        elif key == "remotefile":
+            info["remote_file"] = val.lower().startswith("supported")
         elif key == "scope":
             if val and val.lower() not in ("none", "(empty)"):
                 info["scope"] = [item.strip() for item in val.split(",") if item.strip()]
@@ -234,12 +250,90 @@ def send_module_broadcast(action, extras=None):
     return out
 
 
+# ==================== LSPosed RemoteFile 传输与管理 ====================
+
+def push_via_remote_file(raw_bytes, name, stale_name=None):
+    extras = {"op": "push", "name": name}
+    if stale_name and stale_name != name:
+        extras["stale"] = stale_name
+
+    stage_remote = None
+    tmp_local = None
+    try:
+        if len(raw_bytes) <= INLINE_B64_MAX_RAW:
+            extras["data_b64"] = base64.b64encode(raw_bytes).decode("ascii")
+        else:
+            stage_dir = f"/sdcard/Android/media/{MODULE_PKG}"
+            stage_remote = f"{stage_dir}/.stage_{os.getpid()}_{int(time.time() * 1000)}.bin"
+            adb_shell_argv("mkdir", "-p", stage_dir, check=False)
+            tf = tempfile.NamedTemporaryFile(prefix="splyra_stage_", delete=False)
+            tmp_local = tf.name
+            tf.write(raw_bytes)
+            tf.close()
+            out, err = adb_cmd("push", tmp_local, stage_remote)
+            if out is None:
+                return False, f"staging push failed: {err}"
+            extras["stage_path"] = stage_remote
+
+        res = send_module_broadcast("com.kulipai.splyra.ACTION_SCRIPT", extras)
+        if res and res.startswith("OK:"):
+            return True, res
+        return False, res or "no broadcast response"
+    finally:
+        if tmp_local and os.path.exists(tmp_local):
+            try:
+                os.unlink(tmp_local)
+            except OSError:
+                pass
+        if stage_remote:
+            adb_shell_argv("rm", "-f", stage_remote, check=False)
+
+
+def list_remote_scripts():
+    res = send_module_broadcast("com.kulipai.splyra.ACTION_SCRIPT", {"op": "list"})
+    if not res:
+        return None, "no broadcast response"
+    if res.startswith("B64:"):
+        try:
+            raw_json = base64.b64decode(res[4:]).decode("utf-8")
+            return json.loads(raw_json), None
+        except Exception as e:
+            return None, f"decode error: {e}"
+    if res.startswith("["):
+        try:
+            return json.loads(res), None
+        except Exception as e:
+            return None, f"json parse error: {e}"
+    return None, res
+
+
+def delete_remote_script(name, stale_name=None):
+    extras = {"op": "rm", "name": name}
+    if stale_name and stale_name != name:
+        extras["stale"] = stale_name
+    res = send_module_broadcast("com.kulipai.splyra.ACTION_SCRIPT", extras)
+    return bool(res and res.startswith("OK:")), res
+
+
+def clear_remote_scripts():
+    res = send_module_broadcast("com.kulipai.splyra.ACTION_SCRIPT", {"op": "clear"})
+    return bool(res and res.startswith("OK:")), res
+
+
+def get_module_info(force_refresh=False):
+    global _MODULE_INFO_CACHE
+    if _MODULE_INFO_CACHE is not None and not force_refresh:
+        return _MODULE_INFO_CACHE
+    res = send_module_broadcast("com.kulipai.splyra.ACTION_INFO")
+    _MODULE_INFO_CACHE = parse_info_response(res)
+    return _MODULE_INFO_CACHE
+
+
 def get_scope_packages():
     global _SCOPE_CACHE
     if _SCOPE_CACHE is not None:
         return _SCOPE_CACHE
-    res = send_module_broadcast("com.kulipai.splyra.ACTION_INFO")
-    _SCOPE_CACHE = parse_info_response(res)["scope"]
+    _SCOPE_CACHE = get_module_info()["scope"]
     return _SCOPE_CACHE
 
 
@@ -310,6 +404,78 @@ def resolve_package(pkg, strict_exist=True):
             "    请使用 `./splyra info` 查看作用域，或传入完整包名 (如 com.example.app)。"
         )
     return raw
+
+
+def validate_target_package(pkg, require_scope=True, force=False):
+    """校验目标应用是否已安装，并在启动/热重载前校验是否在 LSPosed 作用域内"""
+    pm_out, pm_err = adb_shell_argv("pm", "path", pkg, check=False)
+    if not pm_out or "package:" not in pm_out:
+        detail = f" ({pm_err})" if pm_err else ""
+        abort_cli(f"设备上未安装目标应用: {pkg}{detail}（请检查包名或运行 `adb shell pm list packages`）")
+
+    if require_scope and not force:
+        info = get_module_info()
+        if info["api_version"] is not None and pkg not in info["scope"]:
+            abort_cli(
+                f"目标应用 {pkg} 尚未加入 Splyra 的 LSPosed 作用域，已中止以防误杀进程与残留脚本。\n"
+                f"    修复: 运行 `./splyra scope add {pkg}`（或加 `--force` 强制跳过作用域检查）。"
+            )
+
+
+def _abi_to_arch(abi):
+    if not abi or abi == "null":
+        return None
+    a = abi.strip().lower()
+    if a in ("armeabi-v7a", "armeabi", "x86"):
+        return "32"
+    if a in ("arm64-v8a", "x86_64"):
+        return "64"
+    return None
+
+
+def detect_target_arch(pkg):
+    """探测目标应用的运行时指令集位宽 ('32' / '64' / None)"""
+    if not pkg:
+        return None
+    dump_out, _ = adb_shell_argv("dumpsys", "package", pkg, check=False)
+    arch = _abi_to_arch(_extract_primary_abi(dump_out))
+    if arch:
+        return arch
+    abilist, _ = adb_shell_argv("getprop", "ro.product.cpu.abilist", check=False)
+    if abilist:
+        for item in abilist.split(","):
+            arch = _abi_to_arch(item)
+            if arch:
+                return arch
+    return None
+
+
+def resolve_bytecode_arch(pkg, explicit_arch=None, precompiled_bytes=None, force=False):
+    """结合目标 ABI 自动匹配或严格校验 .luac 字节码位宽"""
+    target_arch = detect_target_arch(pkg) if pkg else None
+
+    if precompiled_bytes is not None and len(precompiled_bytes) >= 5 and precompiled_bytes.startswith(LUAJIT_BC_MAGIC):
+        bc_arch = "64" if (precompiled_bytes[4] & 0x08) != 0 else "32"
+        if target_arch and bc_arch != target_arch and not force:
+            abort_cli(
+                f"字节码位宽不兼容: 文件为 {bc_arch}-bit .luac，但目标 {pkg} 运行在 {target_arch}-bit ABI"
+                f"（请重新用 `--arch {target_arch}` 编译，或加 `--force` 强制推送）。"
+            )
+        return bc_arch
+
+    if explicit_arch:
+        if target_arch and explicit_arch != target_arch and not force:
+            abort_cli(
+                f"字节码位宽冲突: 指定 `--arch {explicit_arch}`，但目标 {pkg} 运行在 {target_arch}-bit ABI"
+                f"（请改用 `--arch {target_arch}`、去掉 `--arch` 自动匹配，或加 `--force` 强制推送）。"
+            )
+        return explicit_arch
+
+    if target_arch:
+        if target_arch == "32":
+            log_info(f"自动匹配目标 ABI 位宽: 32-bit ({pkg})")
+        return target_arch
+    return "64"
 
 
 # ==================== REPL Socket 通信层 ====================
@@ -394,22 +560,27 @@ def cmd_info(args):
     if not json_mode:
         log_info("正在查询 Splyra & LSPosed 运行状态 (API 102)...")
     res = send_module_broadcast("com.kulipai.splyra.ACTION_INFO")
+    info = parse_info_response(res)
+    ok = bool(res and "ERROR:" not in res and info["api_version"] is not None)
     if json_mode:
-        info = parse_info_response(res)
-        ok = bool(res and "ERROR:" not in res and info["api_version"] is not None)
         emit_json({
             "ok": ok,
             "apiVersion": info["api_version"],
             "framework": info["framework"],
+            "remoteFile": info["remote_file"],
             "scope": info["scope"],
             "targets": info["targets"],
             "raw": info["raw"],
         }, exit_code=0 if ok else 1)
         return
-    if res:
+    if ok:
         print(f"\n{Color.BOLD}{res}{Color.RESET}\n")
+    elif res:
+        log_error(res)
+        sys.exit(1)
     else:
-        log_warn("未获取到返回数据，请检查 Splyra 是否在 LSPosed 中启用！(或运行 `./splyra doctor`)")
+        log_error("未获取到返回数据，请检查 Splyra 是否在 LSPosed 中启用！(或运行 `./splyra doctor`)")
+        sys.exit(1)
 
 
 def cmd_reload(args):
@@ -418,8 +589,19 @@ def cmd_reload(args):
     log_info(f"正在触发模块热重载 (Hot Reload) -> {pkg or '全部运行中目标'}...")
     extras = {"package": pkg} if pkg else {}
     res = send_module_broadcast("com.kulipai.splyra.ACTION_RELOAD", extras)
-    if res:
+    if res and res.startswith("SUCCESS:"):
         log_success(res)
+        return True
+    log_error(res or "未获取到热重载响应，请检查 Splyra 模块是否已启用！")
+    if "UNSUPPORTED" in (res or "") or getattr(args, "script", None):
+        target_hint = pkg or "<pkg>"
+        print(
+            f"{Color.YELLOW}提示: API 102 热重载仅适用于更新 Splyra 模块 APK 后；"
+            f"若需不重启 App 执行新 Lua 脚本，请使用 `./splyra eval -p {target_hint} -f <script.lua>`，"
+            f"或去掉 `-r` 冷重启生效。{Color.RESET}",
+            file=sys.stderr,
+        )
+    return False
 
 
 def cmd_scope(args):
@@ -427,19 +609,23 @@ def cmd_scope(args):
     sub = args.scope_action
     if sub == "list" or not sub:
         res = send_module_broadcast("com.kulipai.splyra.ACTION_INFO")
-        if res:
-            for line in res.splitlines():
-                if "Scope" in line:
-                    print(f"{Color.GREEN}{line}{Color.RESET}")
+        if not res or "ERROR:" in res:
+            log_error(res or "获取作用域失败，请检查 Splyra 模块是否已在 LSPosed 中启用！")
+            sys.exit(1)
+        for line in res.splitlines():
+            if "Scope" in line:
+                print(f"{Color.GREEN}{line}{Color.RESET}")
     elif sub == "add":
         pkg = resolve_package(args.target_package)
         if not pkg:
             log_error("请指定要申请作用域的包名: splyra scope add <package>")
-            return
+            sys.exit(1)
         log_info(f"正在向 LSPosed 动态申请添加作用域: {pkg} (请看手机弹窗)...")
         res = send_module_broadcast("com.kulipai.splyra.ACTION_SCOPE", {"package": pkg})
-        if res:
-            log_success(res)
+        if not res or "ERROR:" in res or "Failed:" in res:
+            log_error(res or "动态申请作用域失败，未收到模块响应！")
+            sys.exit(1)
+        log_success(res)
 
 
 def find_luajit_bin():
@@ -513,30 +699,40 @@ def cmd_compile(args):
     """离线使用标准 `luajit -b` 编译 .lua 为 .luac 字节码"""
     src = args.input
     dst = args.output or (os.path.splitext(src)[0] + ".luac")
+    arch = getattr(args, "arch", None) or "64"
     size = compile_lua_to_luac(
         src,
         dst,
-        arch=args.arch,
+        arch=arch,
         keep_debug=args.keep_debug,
     )
-    log_success(f"编译完成: {src} -> {dst} ({args.arch}-bit LuaJIT bytecode, {size}B)")
+    log_success(f"编译完成: {src} -> {dst} ({arch}-bit LuaJIT bytecode, {size}B)")
 
 
 def cmd_push(args):
-    """仅推送脚本"""
+    """推送脚本（默认优先写入 LSPosed RemoteFile，不支持或显式 --tmp/--dest 时写入 /data/local/tmp）"""
     src = args.script
     if not os.path.exists(src):
         log_error(f"本地脚本不存在: {src}")
         return False
 
     with open(src, "rb") as f:
-        head = f.read(4)
+        head = f.read(8)
     already_bc = is_bytecode_script(src, head)
     want_luac = getattr(args, "luac", False) and not already_bc
     is_luac = already_bc or want_luac
 
     pkg = resolve_package(getattr(args, "package", None))
+    explicit_arch = getattr(args, "arch", None)
+    force = bool(getattr(args, "force", False))
+    arch = None
+    if already_bc:
+        resolve_bytecode_arch(pkg, explicit_arch=explicit_arch, precompiled_bytes=head, force=force)
+    elif want_luac:
+        arch = resolve_bytecode_arch(pkg, explicit_arch=explicit_arch, force=force)
+
     custom_dest = getattr(args, "dest", None)
+    force_tmp = bool(getattr(args, "tmp", False))
     dst = custom_dest or default_remote_path(pkg, is_luac=is_luac)
 
     tmp_luac = None
@@ -546,10 +742,28 @@ def cmd_push(args):
             tmpf = tempfile.NamedTemporaryFile(prefix="splyra_push_", suffix=".luac", delete=False)
             tmp_luac = tmpf.name
             tmpf.close()
-            arch = getattr(args, "arch", "64")
             size = compile_lua_to_luac(src, tmp_luac, arch=arch)
             log_info(f"已编译为 {arch}-bit LuaJIT .luac ({size}B)")
             push_src = tmp_luac
+
+        if not custom_dest and not force_tmp:
+            with open(push_src, "rb") as pf:
+                payload_bytes = pf.read()
+            rname = remote_script_name(pkg, is_luac=is_luac)
+            r_stale = remote_script_name(pkg, is_luac=not is_luac)
+            log_info(f"推送脚本 (RemoteFile): {src} -> {rname}")
+            ok_rf, msg_rf = push_via_remote_file(payload_bytes, rname, stale_name=r_stale)
+            if ok_rf:
+                if pkg:
+                    adb_shell_argv(
+                        "rm", "-f",
+                        default_remote_path(pkg, is_luac=False),
+                        default_remote_path(pkg, is_luac=True),
+                        check=False,
+                    )
+                log_success(f"推送完成 (RemoteFile: {rname}, {len(payload_bytes)}B)")
+                return True
+            log_warn(f"RemoteFile 推送不可用 ({msg_rf})，自动回退到 /data/local/tmp")
 
         log_info(f"推送脚本: {src} -> {dst}")
         out, err = adb_cmd("push", push_src, dst)
@@ -563,6 +777,12 @@ def cmd_push(args):
             stale = default_remote_path(pkg, is_luac=not is_luac)
             if stale != dst:
                 adb_shell_argv("rm", "-f", stale, check=False)
+            if force_tmp and pkg:
+                # 清除同包 RemoteFile，防止旧 RemoteFile 优先级高于新推送的 --tmp 文件
+                delete_remote_script(
+                    remote_script_name(pkg, is_luac=True),
+                    remote_script_name(pkg, is_luac=False),
+                )
         log_success("推送完成 (777 权限已就绪)")
         return True
     finally:
@@ -631,15 +851,18 @@ def cmd_run(args):
     pkg = resolve_package(args.package)
     if not pkg:
         log_error("必须指定目标应用包名 (-p)！例如: splyra -p 0x9 -s a.lua")
-        return
+        sys.exit(1)
+
+    validate_target_package(pkg, require_scope=True, force=bool(getattr(args, "force", False)))
 
     if args.script:
         if not cmd_push(args):
-            return
+            sys.exit(1)
 
     if args.reload:
-        log_info(f"⚡ 使用 API 102 热重载目标进程: {pkg}")
-        cmd_reload(args)
+        log_info(f"⚡ 触发 API 102 模块热重载: {pkg}")
+        if not cmd_reload(args):
+            sys.exit(1)
         if not args.no_log:
             tags = args.tag.split(",") if args.tag else DEFAULT_LOG_TAGS
             log_info(
@@ -662,7 +885,17 @@ def cmd_run(args):
         )
 
     log_info(f"正在拉起目标应用: {pkg}")
-    adb_shell_argv("monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", check=False)
+    m_out, m_err = adb_shell_argv("monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", check=True)
+    m_comb = f"{m_out or ''}\n{m_err or ''}".lower()
+    if m_out is None or "monkey aborted" in m_comb or "no activities found" in m_comb:
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        detail = (m_err or m_out or "").strip()
+        log_error(f"拉起目标应用失败: {pkg}" + (f" ({detail})" if detail else ""))
+        sys.exit(1)
     log_success(f"目标已拉起: {pkg}")
 
     if not args.no_log and proc:
@@ -673,18 +906,25 @@ def cmd_run(args):
         cmd_log(args, proc)
 
 
-def read_script_payload(fpath, compile_luac=False, arch="64"):
+def read_script_payload(fpath, compile_luac=False, arch="64", pkg=None, explicit_arch=None, force=False):
     """读取本地 .lua 或 .luac 脚本（按需编译为标准 LuaJIT 字节码）返回 utf-8 str 或 bytes"""
     with open(fpath, "rb") as f:
         raw = f.read()
     if is_bytecode_script(fpath, raw):
+        if pkg is not None or explicit_arch is not None:
+            resolve_bytecode_arch(pkg, explicit_arch=explicit_arch, precompiled_bytes=raw[:8], force=force)
         return raw
     if compile_luac:
+        resolved_arch = (
+            resolve_bytecode_arch(pkg, explicit_arch=explicit_arch, force=force)
+            if (pkg is not None or explicit_arch is not None)
+            else (arch or "64")
+        )
         tmpf = tempfile.NamedTemporaryFile(prefix="splyra_eval_", suffix=".luac", delete=False)
         tmp_path = tmpf.name
         tmpf.close()
         try:
-            compile_lua_to_luac(fpath, tmp_path, arch=arch)
+            compile_lua_to_luac(fpath, tmp_path, arch=resolved_arch)
             with open(tmp_path, "rb") as ef:
                 return ef.read()
         finally:
@@ -707,7 +947,7 @@ def cmd_eval(args):
     if not setup_adb_forward(port, remote):
         if json_mode:
             emit_json({"ok": False, "status": None, "result": None, "raw": "", "error": f"adb forward failed for {remote}"}, exit_code=1)
-        return
+        sys.exit(1)
 
     if args.file:
         if not os.path.exists(args.file):
@@ -715,11 +955,13 @@ def cmd_eval(args):
             if json_mode:
                 emit_json({"ok": False, "status": None, "result": None, "raw": "", "error": msg}, exit_code=1)
             log_error(msg)
-            return
+            sys.exit(1)
         code = read_script_payload(
             args.file,
             compile_luac=getattr(args, "luac", False),
-            arch=getattr(args, "arch", "64"),
+            pkg=pkg,
+            explicit_arch=getattr(args, "arch", None),
+            force=bool(getattr(args, "force", False)),
         )
     else:
         code = args.code
@@ -729,7 +971,7 @@ def cmd_eval(args):
         if json_mode:
             emit_json({"ok": False, "status": None, "result": None, "raw": "", "error": msg}, exit_code=1)
         log_error(msg)
-        return
+        sys.exit(1)
 
     try:
         status, output = send_lua_eval(port, code, remote=remote if pkg else None, read_timeout=timeout_sec)
@@ -758,6 +1000,7 @@ def cmd_eval(args):
                 log_success("执行成功 (无返回值)")
         else:
             log_error(f"Lua 执行出错:\n{output}")
+            sys.exit(1)
     except (TimeoutError, socket.timeout):
         if json_mode:
             emit_json({
@@ -768,20 +1011,24 @@ def cmd_eval(args):
                 "error": f"Evaluation timed out after {timeout_sec:g}s (target hung, infinite loop, or long Dex scan)",
             }, exit_code=1)
         print_eval_timeout_error(timeout_sec)
+        sys.exit(1)
     except ConnectionRefusedError:
         msg = f"连接 127.0.0.1:{port} ({remote}) 被拒绝！请确认目标进程已启动且已启用 Splyra 模块。"
         if json_mode:
             emit_json({"ok": False, "status": None, "result": None, "raw": "", "error": msg}, exit_code=1)
         log_error(msg + "\n    可运行 `./splyra doctor` 自检。")
+        sys.exit(1)
     except ConnectionResetError:
         msg = "与目标 REPL Socket 的连接被重置（目标进程可能已崩溃或重启）。"
         if json_mode:
             emit_json({"ok": False, "status": None, "result": None, "raw": "", "error": msg}, exit_code=1)
         log_error(msg + " 可用 `./splyra log` 查看。")
+        sys.exit(1)
     except Exception as e:
         if json_mode:
             emit_json({"ok": False, "status": None, "result": None, "raw": "", "error": str(e)}, exit_code=1)
         log_error(f"通信失败: {e}")
+        sys.exit(1)
 
 
 def wait_for_repl(port, timeout_sec=5.0, remote=None):
@@ -803,25 +1050,47 @@ def cmd_repl(args):
     script = getattr(args, "script", None)
     package = getattr(args, "package", None)
     pkg = resolve_package(package) if package else None
+    if pkg:
+        validate_target_package(pkg, require_scope=True, force=bool(getattr(args, "force", False)))
     remote = f"localabstract:splyra_ipc_{pkg}" if pkg else "localabstract:splyra_repl"
     if not setup_adb_forward(port, remote):
-        return
+        sys.exit(1)
 
     cleared_during_launch = False
     if script:
         if not cmd_push(args):
-            return
+            sys.exit(1)
     elif pkg and not getattr(args, "reload", False):
-        # 未传 -l/-s 脚本时写入空脚本占位，避免误执行全局 /data/local/tmp/a.lua 且不覆盖其他包脚本
-        dst = getattr(args, "dest", None) or default_remote_path(pkg)
-        stale_luac = default_remote_path(pkg, is_luac=True)
-        q_dst = shlex.quote(dst)
-        q_stale = shlex.quote(stale_luac)
-        adb_shell_script(f": > {q_dst} && chmod 777 {q_dst} && rm -f {q_stale}", check=False)
+        # 未传 -l/-s 脚本时写入空脚本占位，避免误执行全局默认脚本且不覆盖其他包脚本
+        use_tmp = bool(getattr(args, "tmp", False)) or bool(getattr(args, "dest", None))
+        placed_remote = False
+        if not use_tmp:
+            rname = remote_script_name(pkg, is_luac=False)
+            r_stale = remote_script_name(pkg, is_luac=True)
+            placed_remote, _ = push_via_remote_file(b"", rname, stale_name=r_stale)
+            if placed_remote:
+                adb_shell_argv(
+                    "rm", "-f",
+                    default_remote_path(pkg, is_luac=False),
+                    default_remote_path(pkg, is_luac=True),
+                    check=False,
+                )
+        if not placed_remote:
+            dst = getattr(args, "dest", None) or default_remote_path(pkg)
+            stale_luac = default_remote_path(pkg, is_luac=True)
+            q_dst = shlex.quote(dst)
+            q_stale = shlex.quote(stale_luac)
+            adb_shell_script(f": > {q_dst} && chmod 777 {q_dst} && rm -f {q_stale}", check=False)
+            if use_tmp and not getattr(args, "dest", None):
+                delete_remote_script(
+                    remote_script_name(pkg, is_luac=True),
+                    remote_script_name(pkg, is_luac=False),
+                )
 
     if pkg:
         if getattr(args, "reload", False):
-            cmd_reload(args)
+            if not cmd_reload(args):
+                sys.exit(1)
         else:
             log_info(f"正在停止旧进程: {pkg}")
             adb_shell_argv("am", "force-stop", pkg, check=False)
@@ -829,7 +1098,12 @@ def cmd_repl(args):
                 adb_cmd("logcat", "-c", check=False)
                 cleared_during_launch = True
             log_info(f"正在拉起目标应用: {pkg}")
-            adb_shell_argv("monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", check=False)
+            m_out, m_err = adb_shell_argv("monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", check=True)
+            m_comb = f"{m_out or ''}\n{m_err or ''}".lower()
+            if m_out is None or "monkey aborted" in m_comb or "no activities found" in m_comb:
+                detail = (m_err or m_out or "").strip()
+                log_error(f"拉起目标应用失败: {pkg}" + (f" ({detail})" if detail else ""))
+                sys.exit(1)
             log_info("等待目标进程 REPL 监听就绪...")
             if wait_for_repl(port, timeout_sec=5.0, remote=remote):
                 log_success(f"{pkg} REPL 已连接就绪！")
@@ -923,7 +1197,7 @@ def cmd_repl(args):
                         "  .log [n]       显示最近 n 条 Splyra 日志（默认 30 条）\n"
                         "  .reload [pkg]  触发 API 102 热重载\n"
                         "  .exit          退出交互终端\n"
-                        "  其它任何输入    直接发送给目标进程 LuaJIT 执行 (如: Native.VERSION)"
+                        "  其它任何输入    直接发送给目标进程 LuaJIT 执行 (如: return require('Sys').pid())"
                     )
                 continue
             if cmd.startswith(".log"):
@@ -1227,7 +1501,7 @@ def cmd_logs(args):
             if json_mode:
                 emit_json({"ok": False, "error": f"未找到 {pkg} 的持久化日志文件"}, exit_code=1)
             log_warn(f"未找到 {pkg} 的持久化日志文件。")
-            return
+            sys.exit(1)
         chosen = select_log_entry(entries, target)
         if not chosen:
             abort_cli(f"未找到指定日志 '{target}'（共有 {len(entries)} 个文件，请用 `#1`~`#{len(entries)}` 或文件名）。")
@@ -1257,7 +1531,7 @@ def cmd_logs(args):
             if json_mode:
                 emit_json({"ok": False, "error": f"未找到 {pkg} 的持久化日志文件"}, exit_code=1)
             log_warn(f"未找到 {pkg} 的持久化日志文件。")
-            return
+            sys.exit(1)
         if getattr(args, "all", False):
             targets = entries
         else:
@@ -1293,9 +1567,12 @@ def cmd_logs(args):
             else:
                 log_error(f"拉取失败 {entry['path']}: {err}")
         if json_mode:
-            emit_json({"ok": pulled == len(dest_files), "action": "pull", "package": pkg, "pulled": pulled, "total": len(dest_files), "out": out_path})
+            emit_json({"ok": pulled == len(dest_files), "action": "pull", "package": pkg, "pulled": pulled, "total": len(dest_files), "out": out_path},
+                      exit_code=0 if pulled == len(dest_files) else 1)
             return
         log_success(f"已拉取 {pulled}/{len(dest_files)} 个日志文件到: {out_path}")
+        if pulled < len(dest_files):
+            sys.exit(1)
         return
 
     if action in ("clean", "rm"):
@@ -1363,6 +1640,71 @@ def cmd_logs(args):
             emit_json({"ok": True, "action": "clean", "package": pkg, "deleted": deleted, "freedBytes": freed})
         else:
             log_success(f"已清理 {pkg} 的 {deleted} 个日志文件，释放 {format_human_size(freed)}。")
+
+
+# ==================== RemoteFile 脚本管理 (`splyra scripts`) ====================
+
+def cmd_scripts(args):
+    """管理 LSPosed RemoteFile 托管的持久化启动脚本"""
+    json_mode = getattr(args, "json", False)
+    set_json_mode(json_mode)
+    action = getattr(args, "scripts_action", "list") or "list"
+    raw_pkg = getattr(args, "package", None)
+    pkg = resolve_package(raw_pkg) if raw_pkg else None
+    target = getattr(args, "target", None)
+
+    if action == "list":
+        files, err = list_remote_scripts()
+        if files is None:
+            abort_cli(f"获取 RemoteFile 列表失败: {err}")
+        if pkg:
+            prefix = f"splyra_{pkg}."
+            files = [f for f in files if f.get("name", "").startswith(prefix)]
+        if json_mode:
+            emit_json({"ok": True, "action": "list", "package": pkg, "files": files})
+            return
+        if not files:
+            log_warn("RemoteFile 目录中暂无匹配的脚本。" if pkg else "RemoteFile 目录中暂无脚本。")
+            return
+        log_info(f"RemoteFile 共有 {len(files)} 个文件：")
+        for f in files:
+            sz = f.get("size", -1)
+            sz_str = format_human_size(sz) if isinstance(sz, int) and sz >= 0 else "?"
+            print(f"  {Color.GREEN}{f['name']}{Color.RESET}  {Color.CYAN}{sz_str}{Color.RESET}")
+        return
+
+    if action == "rm":
+        if pkg:
+            ok, msg = delete_remote_script(
+                remote_script_name(pkg, is_luac=False),
+                remote_script_name(pkg, is_luac=True),
+            )
+            if not ok:
+                abort_cli(f"删除 RemoteFile 失败: {msg}")
+            if json_mode:
+                emit_json({"ok": True, "action": "rm", "package": pkg, "message": msg})
+            else:
+                log_success(f"已清理 {pkg} 的 RemoteFile 脚本 ({msg})")
+            return
+        if target:
+            ok, msg = delete_remote_script(target)
+            if not ok:
+                abort_cli(f"删除 RemoteFile '{target}' 失败: {msg}")
+            if json_mode:
+                emit_json({"ok": True, "action": "rm", "target": target, "message": msg})
+            else:
+                log_success(f"已删除 RemoteFile: {target} ({msg})")
+            return
+        abort_cli("请指定 `-p <pkg>` 或脚本文件名: splyra scripts rm -p 0x5")
+
+    if action == "clear":
+        ok, msg = clear_remote_scripts()
+        if not ok:
+            abort_cli(f"清空 RemoteFile 失败: {msg}")
+        if json_mode:
+            emit_json({"ok": True, "action": "clear", "message": msg})
+        else:
+            log_success(f"已清空全部 splyra_* RemoteFile 脚本 ({msg})")
 
 
 # ==================== 环境与目标自检 (`splyra doctor`) ====================
@@ -1520,6 +1862,10 @@ def cmd_doctor(args):
                 f"LibXposed API 版本为 {info['api_version']}（热重载/动态作用域等能力要求 API 102+）",
                 "建议升级 LSPosed 框架至支持 LibXposed API 102 的版本",
             )
+        if info["remote_file"] is True:
+            check_ok("RemoteFile 能力受支持（优先使用 Binder FD 交付脚本，突破严格 SELinux 与系统应用限制）")
+        elif info["remote_file"] is False:
+            check_warn("当前框架不支持 RemoteFile (PROP_CAP_REMOTE)，将自动回退到 /data/local/tmp 交付脚本")
         check_ok(f"当前模块作用域 ({len(scope_list)} 个): {', '.join(scope_list) if scope_list else '(空)'}")
 
     # 7. Target package checks (if -p specified)
@@ -1590,8 +1936,21 @@ def cmd_doctor(args):
             else:
                 check_warn(f"目标进程当前未运行", f"运行 `./splyra -p {pkg} -s <script.lua>` 拉起注入")
 
-            # 脚本部署检查
+            # 脚本部署检查（RemoteFile + /data/local/tmp 双路径）
             found_scripts = []
+            rf_files, _ = list_remote_scripts()
+            if rf_files:
+                wanted = {
+                    remote_script_name(pkg, is_luac=True),
+                    remote_script_name(pkg, is_luac=False),
+                    remote_script_name(None, is_luac=True),
+                    remote_script_name(None, is_luac=False),
+                }
+                for rf in rf_files:
+                    if rf.get("name") in wanted:
+                        sz = rf.get("size", -1)
+                        sz_str = format_human_size(sz) if isinstance(sz, int) and sz >= 0 else "?"
+                        found_scripts.append(f"[RemoteFile] {rf['name']} ({sz_str})")
             for cand in (
                 default_remote_path(pkg, is_luac=True),
                 default_remote_path(pkg, is_luac=False),
@@ -1604,7 +1963,7 @@ def cmd_doctor(args):
             if found_scripts:
                 check_ok("已检测到部署脚本:\n         " + "\n         ".join(found_scripts))
             else:
-                check_warn(f"未在 /data/local/tmp 发现 {pkg} 的脚本文件", f"使用 `./splyra -p {pkg} -s <script.lua>` 推送运行")
+                check_warn(f"尚未发现 {pkg} 的启动脚本", f"使用 `./splyra -p {pkg} -s <script.lua>` 推送运行")
 
             # 持久化日志目录检查
             pkg_logs = collect_pkg_logs(pkg)
@@ -1626,9 +1985,10 @@ def main():
         epilog="""常用示例:
   splyra doctor                 自检本机 adb、设备、LSPosed 与模块状态 (支持 -p <pkg>)
   splyra -p 0x9 -s a.lua        自动匹配包名并推送运行，实时输出 Splyra 日志 (不阻塞加 --no-log)
-  splyra -p 0x9 -s a.lua -b     编译为标准 LuaJIT .luac 字节码并推送运行 (加快加载)
+  splyra -p 0x9 -s a.lua -b     自动按目标 ABI 编译 .luac 字节码并推送运行 (加快加载)
   splyra compile a.lua          离线编译 a.lua -> a.luac (默认 64 位，32 位加 --arch 32)
-  splyra -p 0x9 -s a.lua -r     推送脚本并使用 API 102 热重载 (不杀 App)
+  splyra reload [pkg]           触发 API 102 模块热重载（仅适用于更新模块 APK 后）
+  splyra eval -p 0x9 -f a.lua   不重启 App 向运行中目标注入执行新 Lua 脚本
   splyra eval -p 0x9 "return 1 + 1"  按进程 IPC 套接字向目标发送一行 Lua 代码执行
   splyra repl -p 0x9            进入按包隔离的交互式 Lua 终端 (@splyra_ipc_<pkg>)
   splyra logs list [-p 0x9]     查看/管理持久化在手机端的历史会话日志文件 (show/pull/clean)
@@ -1638,16 +1998,19 @@ def main():
 """,
     )
 
+    parser.add_argument("--version", action="version", version=f"splyra {__version__}")
     parser.add_argument("-p", "--package", help="目标应用包名，或片段名 (自动在 LSPosed 作用域与已安装应用中唯一匹配)")
     parser.add_argument("-s", "-l", "--script", "--lua", help="本地 Lua/.luac 脚本路径")
     parser.add_argument("-b", "--luac", action="store_true", help="推送/执行前自动用 luajit -b 编译为 .luac 字节码")
-    parser.add_argument("--arch", choices=["64", "32"], default="64", help="字节码目标位宽 (默认: 64)")
-    parser.add_argument("-r", "--reload", action="store_true", help="使用 API 102 热重载模式")
+    parser.add_argument("--arch", choices=["64", "32"], default=None, help="字节码目标位宽 (不指定则按目标 ABI 自动匹配，compile 默认 64)")
+    parser.add_argument("--force", action="store_true", help="强制跳过作用域与字节码 ABI 冲突校验")
+    parser.add_argument("-r", "--reload", action="store_true", help="触发 API 102 模块热重载（仅适用于更新模块 APK 后；热运行脚本请用 eval -f）")
     parser.add_argument("-e", "--eval", dest="top_eval", help="直接发送一段 Lua 代码在目标进程运行")
     parser.add_argument("--json", action="store_true", help="以结构化 JSON 格式输出（适用于 eval / info / doctor / logs）")
     parser.add_argument("--timeout", type=float, default=60.0, help="eval 请求读取响应超时时间（秒，默认: 60）")
     parser.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help=f"REPL 本地转发端口 (默认: {DEFAULT_REPL_PORT})")
-    parser.add_argument("--dest", help=f"推送路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua/.luac，无包名时为 {DEFAULT_REMOTE_LUA})")
+    parser.add_argument("--dest", help=f"强制推送到设备具体路径 (默认优先使用 LSPosed RemoteFile；无包名回退路径为 {DEFAULT_REMOTE_LUA})")
+    parser.add_argument("--tmp", action="store_true", help="强制使用 /data/local/tmp 推送而非 LSPosed RemoteFile")
     parser.add_argument("--no-log", action="store_true", help="启动后不自动追踪日志")
     parser.add_argument("--no-clear", action="store_true", help="启动时不清空旧 logcat")
     parser.add_argument("-c", "--clear", action="store_true", help="清空 logcat")
@@ -1667,10 +2030,12 @@ def main():
     p_run.add_argument("-p", "--package-opt", dest="package", help="目标包名或片段")
     p_run.add_argument("-s", "-l", "--script-opt", dest="script", help="本地 Lua/.luac 脚本")
     p_run.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="推送前编译为 .luac 字节码")
-    p_run.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认: 64)")
+    p_run.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认自动匹配)")
+    p_run.add_argument("--force", action="store_true", default=argparse.SUPPRESS, help="强制跳过作用域与 ABI 校验")
     p_run.add_argument("-r", "--reload", action="store_true", help="热重载模式")
     p_run.add_argument("--no-log", action="store_true", default=argparse.SUPPRESS, help="不跟踪日志")
     p_run.add_argument("--no-clear", action="store_true", default=argparse.SUPPRESS, help="启动时不清空旧 logcat")
+    p_run.add_argument("--tmp", action="store_true", default=argparse.SUPPRESS, help="强制使用 /data/local/tmp 推送而非 RemoteFile")
     p_run.add_argument("-t", "--tag", default=argparse.SUPPRESS, help="日志 Tag")
 
     p_info = subparsers.add_parser("info", help="查看 Splyra & LSPosed 状态")
@@ -1683,12 +2048,20 @@ def main():
     p_scope.add_argument("scope_action", choices=["list", "add"], default="list", nargs="?")
     p_scope.add_argument("target_package", nargs="?", help="包名或片段")
 
-    p_push = subparsers.add_parser("push", help="仅推送本地脚本到手机端")
+    p_push = subparsers.add_parser("push", help="推送本地脚本到手机端（默认优先 LSPosed RemoteFile）")
     p_push.add_argument("script", help="本地 Lua/.luac 脚本路径")
-    p_push.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名（用于默认路径 /data/local/tmp/splyra_<pkg>.lua/.luac）")
+    p_push.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名（按包名隔离存储）")
     p_push.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="推送前编译为 .luac 字节码")
-    p_push.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认: 64)")
-    p_push.add_argument("--dest", default=argparse.SUPPRESS, help=f"手机端目标路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua/.luac，无包名时为 {DEFAULT_REMOTE_LUA})")
+    p_push.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认自动匹配)")
+    p_push.add_argument("--force", action="store_true", default=argparse.SUPPRESS, help="强制跳过 ABI 校验")
+    p_push.add_argument("--dest", default=argparse.SUPPRESS, help=f"强制推送到手机端路径 (跳过 RemoteFile)")
+    p_push.add_argument("--tmp", action="store_true", default=argparse.SUPPRESS, help="强制使用 /data/local/tmp 推送而非 RemoteFile")
+
+    p_scripts = subparsers.add_parser("scripts", help="管理 LSPosed RemoteFile 托管脚本 (list/rm/clear)")
+    p_scripts.add_argument("scripts_action", choices=["list", "rm", "clear"], default="list", nargs="?", help="操作类型")
+    p_scripts.add_argument("target", nargs="?", help="rm 时的 RemoteFile 文件名")
+    p_scripts.add_argument("-p", "--package", default=argparse.SUPPRESS, help="按目标包名过滤或删除")
+    p_scripts.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 格式输出")
 
     p_log = subparsers.add_parser("log", help="实时监听 Logcat 日志 (管理持久化会话日志文件请用 `splyra logs`)")
     p_log.add_argument("-c", "--clear", action="store_true", help="清空历史 logcat")
@@ -1721,7 +2094,8 @@ def main():
     p_eval.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名或片段")
     p_eval.add_argument("-f", "--file", help="本地 Lua 或 .luac 文件路径")
     p_eval.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="对 -f 指定文件先编译为 .luac 再发送")
-    p_eval.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认: 64)")
+    p_eval.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认自动匹配)")
+    p_eval.add_argument("--force", action="store_true", default=argparse.SUPPRESS, help="强制跳过 ABI 校验")
     p_eval.add_argument("--timeout", type=float, default=argparse.SUPPRESS, help="请求等待超时时间（秒，默认: 60）")
     p_eval.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 格式输出")
     p_eval.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help="REPL 本地转发端口")
@@ -1730,9 +2104,11 @@ def main():
     p_repl.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名或片段 (自动匹配并拉起)")
     p_repl.add_argument("-s", "-l", "--script", "--lua", default=argparse.SUPPRESS, help="进入 REPL 前先推送 Lua/.luac 脚本")
     p_repl.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="推送前编译为 .luac 字节码")
-    p_repl.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认: 64)")
+    p_repl.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认自动匹配)")
+    p_repl.add_argument("--force", action="store_true", default=argparse.SUPPRESS, help="强制跳过作用域与 ABI 校验")
     p_repl.add_argument("-r", "--reload", action="store_true", default=argparse.SUPPRESS, help="使用 API 102 热重载模式")
-    p_repl.add_argument("--dest", default=argparse.SUPPRESS, help=f"脚本推送路径 (默认按包名隔离: /data/local/tmp/splyra_<pkg>.lua/.luac，无包名时为 {DEFAULT_REMOTE_LUA})")
+    p_repl.add_argument("--dest", default=argparse.SUPPRESS, help=f"强制使用指定本地路径 (默认优先 RemoteFile)")
+    p_repl.add_argument("--tmp", action="store_true", default=argparse.SUPPRESS, help="强制使用 /data/local/tmp 而非 RemoteFile")
     p_repl.add_argument("--no-log", action="store_true", default=argparse.SUPPRESS, help="关闭 REPL 实时后台日志输出")
     p_repl.add_argument("--no-clear", action="store_true", default=argparse.SUPPRESS, help="启动时不清空旧 logcat")
     p_repl.add_argument("-t", "--tag", default=argparse.SUPPRESS, help="日志 Tag (逗号分隔)")
@@ -1749,17 +2125,21 @@ def main():
         cmd_doctor(args)
         return
 
-    if args.subcommand in ("info", "reload", "scope", "push", "log", "logs", "run", "eval", "repl") or args.top_eval or args.package or args.script:
+    if args.subcommand in ("info", "reload", "scope", "push", "scripts", "log", "logs", "run", "eval", "repl") or args.top_eval or args.package or args.script:
         ensure_device()
 
     if args.subcommand == "info":
         cmd_info(args)
     elif args.subcommand == "reload":
-        cmd_reload(args)
+        if not cmd_reload(args):
+            sys.exit(1)
     elif args.subcommand == "scope":
         cmd_scope(args)
     elif args.subcommand == "push":
-        cmd_push(args)
+        if not cmd_push(args):
+            sys.exit(1)
+    elif args.subcommand == "scripts":
+        cmd_scripts(args)
     elif args.subcommand == "log":
         cmd_log(args)
     elif args.subcommand == "logs":

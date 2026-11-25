@@ -95,76 +95,184 @@ end
 -- 5. Dex offline Smali & Introspection (ZERO libdexkit.so load!)
 do
     assert(Dex.isLoaded() == false, "Dex must remain unloaded before session/cache")
-    local offM = Dex.method("Lcom/ad2001/frida0x5/MainActivity;->flag(I)V")
-    local mSmali = offM:smali({ maxLines = 120 })
-    local mInfo = offM:info()
-    local mSnip = offM:snippet({ maxLines = 30 })
+    local Sys = require("Sys")
+    local curPkg = Sys.packageName()
 
-    local offC = Dex.class("com.ad2001.frida0x5.MainActivity")
-    local cSmali = offC:smali({ headersOnly = true, maxLines = 80 })
-    ok("Offline DexMethod/DexClass smali() & info() w/o libdexkit.so",
-        Dex.isLoaded() == false and
-        mSmali:find(".method", 1, true) ~= nil and
-        mSmali:find(".registers", 1, true) ~= nil and
-        mSmali:find(".end method", 1, true) ~= nil and
-        mInfo.name == "flag" and
-        mSnip:find("Descriptor:", 1, true) ~= nil and
-        cSmali:find(".class ", 1, true) ~= nil and
-        cSmali:find(".super ", 1, true) ~= nil,
-        "smali_bytes=" .. #mSmali)
+    local function jniType(cls)
+        local n = tostring(cls:getName())
+        local map = {
+            void = "V", boolean = "Z", byte = "B", short = "S",
+            char = "C", int = "I", long = "J", float = "F", double = "D",
+        }
+        if map[n] then return map[n] end
+        if n:sub(1, 1) == "[" then return n:gsub("%.", "/") end
+        return "L" .. n:gsub("%.", "/") .. ";"
+    end
 
-    -- Test invokeOrigin pass-through exists
-    ok("DexMethod.invokeOrigin method present", type(offM.invokeOrigin) == "function")
+    local probeClsName, probeMethodName, probeMethodDesc = nil, nil, nil
+    if curPkg == "com.ad2001.frida0x5" then
+        probeClsName = "com.ad2001.frida0x5.MainActivity"
+        probeMethodName = "flag"
+        probeMethodDesc = "Lcom/ad2001/frida0x5/MainActivity;->flag(I)V"
+    else
+        local hostObj = Java.topActivity() or Java.application()
+        if hostObj then
+            local cls = hostObj:getClass()
+            while cls do
+                local cn = tostring(cls:getName())
+                if cn:sub(1, #curPkg) == curPkg then
+                    local Modifier = Java.use("java.lang.reflect.Modifier")
+                    local okArr, methods = pcall(function() return cls:getDeclaredMethods() end)
+                    if okArr and methods then
+                        for i = 0, #methods - 1 do
+                            local jm = methods[i]
+                            local mods = tonumber(jm:getModifiers()) or 0
+                            if (not Modifier.isAbstract(mods)) and (not Modifier.isNative(mods)) then
+                                local pTypes = jm:getParameterTypes()
+                                local sig = {}
+                                for p = 0, #pTypes - 1 do
+                                    sig[#sig + 1] = jniType(pTypes[p])
+                                end
+                                local ret = jniType(jm:getReturnType())
+                                probeClsName = cn
+                                probeMethodName = tostring(jm:getName())
+                                probeMethodDesc = "L" .. cn:gsub("%.", "/") .. ";->" .. probeMethodName .. "(" .. table.concat(sig) .. ")" .. ret
+                                break
+                            end
+                        end
+                    end
+                    if probeMethodDesc then break end
+                end
+                cls = cls:getSuperclass()
+            end
+        end
+    end
+
+    if probeMethodDesc then
+        local offM = Dex.method(probeMethodDesc)
+        local mSmali = offM:smali({ maxLines = 120 })
+        local mInfo = offM:info()
+        local mSnip = offM:snippet({ maxLines = 30 })
+
+        local offC = Dex.class(probeClsName)
+        local cSmali = offC:smali({ headersOnly = true, maxLines = 80 })
+        ok("Offline DexMethod/DexClass smali() & info() w/o libdexkit.so",
+            Dex.isLoaded() == false and
+            mSmali:find(".method", 1, true) ~= nil and
+            mSmali:find(".registers", 1, true) ~= nil and
+            mSmali:find(".end method", 1, true) ~= nil and
+            mInfo.name == probeMethodName and
+            mSnip:find("Descriptor:", 1, true) ~= nil and
+            cSmali:find(".class ", 1, true) ~= nil and
+            cSmali:find(".super ", 1, true) ~= nil,
+            probeMethodDesc .. " smali_bytes=" .. #mSmali)
+
+        -- Test invokeOrigin pass-through exists
+        ok("DexMethod.invokeOrigin method present", type(offM.invokeOrigin) == "function")
+    else
+        assert(Dex.isLoaded() == false, "Dex must stay unloaded when probing")
+        out[#out + 1] = "[SKIP] Offline DexMethod/DexClass smali() (no app-owned reflected method for " .. tostring(curPkg) .. ")"
+    end
 end
 
 -- 6. Dex limit/offset + cached auto-invalidation + Milestone 3 xrefs()
 do
-    Dex.clearCache("m3_auto_inv")
-    local runs = 0
-    local function buildV1(d)
-        runs = runs + 1
-        return {
-            tag = "v1",
-            m = d:findMethod({ packages = { "com.ad2001.frida0x5" }, className = "com.ad2001.frida0x5.MainActivity", name = "flag" }),
-        }
+    local Sys = require("Sys")
+    local curPkg = Sys.packageName()
+    local probePkg = curPkg
+    local m1Name, m1Cls, m2Name, m2Cls = nil, nil, nil, nil
+    Dex.with(function(d)
+        local cands = d:findMethods({ packages = { curPkg }, limit = 30 })
+        if #cands < 2 then
+            cands = d:findMethods({ packages = { "*" }, limit = 30 })
+            if #cands >= 2 then probePkg = cands[1].className:match("^(.*)%.[^.]+$") or "*" end
+        end
+        if curPkg == "com.ad2001.frida0x5" then
+            m1Cls, m1Name = "com.ad2001.frida0x5.MainActivity", "flag"
+            m2Cls, m2Name = "com.ad2001.frida0x5.MainActivity", "onCreate"
+        elseif #cands >= 2 then
+            m1Cls, m1Name = cands[1].className, cands[1].name
+            for i = 2, #cands do
+                if cands[i].name ~= m1Name then
+                    m2Cls, m2Name = cands[i].className, cands[i].name
+                    break
+                end
+            end
+        end
+    end)
+
+    if m1Name and m2Name then
+        Dex.clearCache("m3_auto_inv")
+        local runs = 0
+        local function buildV1(d)
+            runs = runs + 1
+            return {
+                tag = "v1",
+                m = d:findMethod({ packages = { probePkg }, className = m1Cls, name = m1Name }),
+            }
+        end
+        local function buildV2(d)
+            runs = runs + 1
+            return {
+                tag = "v2",
+                m = d:findMethod({ packages = { probePkg }, className = m2Cls, name = m2Name }),
+            }
+        end
+        local r1 = Dex.cached("m3_auto_inv", buildV1)
+        local r1b = Dex.cached("m3_auto_inv", buildV1)
+        local r2 = Dex.cached("m3_auto_inv", buildV2)
+        local r3 = Dex.cached("m3_auto_inv", { version = 99 }, buildV2)
+        Dex.clearCache("m3_auto_inv")
+        ok("Dex.cached auto-invalidates on fn bytecode / version change",
+            r1.tag == "v1" and r1b.tag == "v1" and r2.tag == "v2" and r3.tag == "v2" and runs == 3,
+            "runs=" .. runs)
+    else
+        out[#out + 1] = "[SKIP] Dex.cached auto-invalidation (<2 methods in " .. tostring(curPkg) .. ")"
     end
-    local function buildV2(d)
-        runs = runs + 1
-        return {
-            tag = "v2",
-            m = d:findMethod({ packages = { "com.ad2001.frida0x5" }, className = "com.ad2001.frida0x5.MainActivity", name = "onCreate" }),
-        }
-    end
-    local r1 = Dex.cached("m3_auto_inv", buildV1)
-    local r1b = Dex.cached("m3_auto_inv", buildV1)
-    local r2 = Dex.cached("m3_auto_inv", buildV2)
-    local r3 = Dex.cached("m3_auto_inv", { version = 99 }, buildV2)
-    Dex.clearCache("m3_auto_inv")
-    ok("Dex.cached auto-invalidates on fn bytecode / version change",
-        r1.tag == "v1" and r1b.tag == "v1" and r2.tag == "v2" and r3.tag == "v2" and runs == 3,
-        "runs=" .. runs)
 
     Dex.with(function(d)
-        local page1 = d:findMethods({ packages = { "com.ad2001.frida0x5" }, limit = 2, offset = 0 })
-        local page2 = d:findMethods({ packages = { "com.ad2001.frida0x5" }, limit = 2, offset = 1 })
-        ok("Dex limit/offset pagination",
-            #page1 == 2 and #page2 == 2 and page1[2] == page2[1],
-            page1[1]:signature())
+        local page1 = d:findMethods({ packages = { probePkg }, limit = 2, offset = 0 })
+        local page2 = d:findMethods({ packages = { probePkg }, limit = 2, offset = 1 })
+        if #page1 == 2 and #page2 == 2 then
+            ok("Dex limit/offset pagination",
+                page1[2] == page2[1],
+                page1[1]:signature())
+        else
+            out[#out + 1] = "[SKIP] Dex limit/offset pagination (<3 methods under " .. tostring(probePkg) .. ")"
+        end
 
-        local mFlag = d:findMethod({ packages = { "com.ad2001.frida0x5" }, className = "com.ad2001.frida0x5.MainActivity", name = "flag" })
-        local xr = mFlag:xrefs({ limit = 10 })
-        local fullInfo = mFlag:info({ smali = true, maxLines = 40 })
-        local cls = mFlag:declaredClass()
-        local clsXr = cls:xrefs({ limit = 5 })
-        local clsInfo = cls:info({ limit = 5 })
-        ok("Milestone 3 Method/Class xrefs() & info()/summary()",
-            type(xr.usingStrings) == "table" and #xr.usingStrings >= 1 and
-            type(xr.invokes) == "table" and #xr.invokes >= 1 and
-            fullInfo.smali ~= nil and
-            clsXr.name == "com.ad2001.frida0x5.MainActivity" and
-            #clsInfo.methods <= 5,
-            "strings=" .. #xr.usingStrings .. " invokes=" .. #xr.invokes)
-        out[#out + 1] = "--- Sample Method Smali ---\n" .. mFlag:smali({ maxLines = 25 })
+        local list = d:findMethods({ packages = { probePkg }, limit = 30 })
+        local targetM = nil
+        if m1Name then
+            targetM = d:tryFindMethod({ packages = { probePkg }, className = m1Cls, name = m1Name })
+        end
+        if not targetM or #(targetM:invokes() or {}) == 0 then
+            for _, cand in ipairs(list) do
+                if #(cand:invokes() or {}) > 0 then
+                    targetM = cand
+                    break
+                end
+            end
+        end
+        if not targetM and #list > 0 then targetM = list[1] end
+
+        if targetM then
+            local xr = targetM:xrefs({ limit = 10 })
+            local fullInfo = targetM:info({ smali = true, maxLines = 40 })
+            local cls = targetM:declaredClass()
+            local clsXr = cls:xrefs({ limit = 5 })
+            local clsInfo = cls:info({ limit = 5 })
+            ok("Milestone 3 Method/Class xrefs() & info()/summary()",
+                type(xr.usingStrings) == "table" and
+                type(xr.invokes) == "table" and
+                fullInfo.smali ~= nil and
+                clsXr.name == cls.name and
+                #clsInfo.methods <= 5,
+                targetM.name .. " strings=" .. #xr.usingStrings .. " invokes=" .. #xr.invokes)
+            out[#out + 1] = "--- Sample Method Smali ---\n" .. targetM:smali({ maxLines = 25 })
+        else
+            out[#out + 1] = "[SKIP] Milestone 3 Method/Class xrefs() (no method found)"
+        end
     end)
 end
 

@@ -31,7 +31,7 @@ internal data class UiTheme(
             return when (name?.lowercase()) {
                 "light" -> UiTheme(
                     name = "light",
-                    panelBg = 0xF2F8FAFC.toInt(),
+                    panelBg = 0xFFF8FAFC.toInt(),
                     headerBg = 0xFFE2E8F0.toInt(),
                     cardBg = 0xFFFFFFFF.toInt(),
                     textPrimary = 0xFF0F172A.toInt(),
@@ -47,8 +47,8 @@ internal data class UiTheme(
                 )
                 "glass" -> UiTheme(
                     name = "glass",
-                    panelBg = 0xCC131726.toInt(),
-                    headerBg = 0xE01B2138.toInt(),
+                    panelBg = 0xE6131726.toInt(),
+                    headerBg = 0xF01B2138.toInt(),
                     cardBg = 0x4D2A3352.toInt(),
                     textPrimary = 0xFFF8FAFC.toInt(),
                     textSecondary = 0xFFB8C4E0.toInt(),
@@ -63,8 +63,8 @@ internal data class UiTheme(
                 )
                 "cyber" -> UiTheme(
                     name = "cyber",
-                    panelBg = 0xEB0B0F1A.toInt(),
-                    headerBg = 0xF5111829.toInt(),
+                    panelBg = 0xFF0B0F1A.toInt(),
+                    headerBg = 0xFF111829.toInt(),
                     cardBg = 0xCC141E33.toInt(),
                     textPrimary = 0xFFE2F8FF.toInt(),
                     textSecondary = 0xFF7DD3FC.toInt(),
@@ -79,8 +79,8 @@ internal data class UiTheme(
                 )
                 else -> UiTheme( // default: "dark"
                     name = "dark",
-                    panelBg = 0xEB181825.toInt(),
-                    headerBg = 0xF51E1E2E.toInt(),
+                    panelBg = 0xFF181825.toInt(),
+                    headerBg = 0xFF1E1E2E.toInt(),
                     cardBg = 0xCC26263A.toInt(),
                     textPrimary = 0xFFCDD6F4.toInt(),
                     textSecondary = 0xFFA6ADC8.toInt(),

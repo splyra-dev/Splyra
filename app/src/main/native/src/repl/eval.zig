@@ -24,6 +24,17 @@ fn isLuaJitBytecode(code: []const u8) bool {
     return code.len >= 3 and code[0] == 0x1b and code[1] == 'L' and code[2] == 'J';
 }
 
+const EVAL_HOOK_STEP: c_int = 1_000_000;
+const EVAL_MAX_TICKS: u32 = 200;
+threadlocal var tl_eval_ticks: u32 = 0;
+
+fn evalWatchdogHook(L: ?*lua.lua_State, _: [*c]lua.lua_Debug) callconv(.c) void {
+    tl_eval_ticks +%= 1;
+    if (tl_eval_ticks >= EVAL_MAX_TICKS) {
+        _ = lua.luaL_error(L, "eval aborted: exceeded 200M Lua VM instructions (possible infinite loop)");
+    }
+}
+
 // 只收集“当前正在执行 REPL 命令的线程”里产生的 print() 输出，
 // 避免后台其他线程触发的 Hook 日志混进命令行终端里。
 threadlocal var tl_capture_buf: ?*std.ArrayList(u8) = null;
@@ -79,6 +90,15 @@ pub fn evalLuaCode(L: ?*lua.lua_State, allocator: std.mem.Allocator, code: []con
         }
     }
 
+    const prev_hook = lua.lua_gethook(L);
+    const prev_mask = lua.lua_gethookmask(L);
+    const prev_count = lua.lua_gethookcount(L);
+    tl_eval_ticks = 0;
+    _ = lua.luaJIT_setmode(L, 0, lua.LUAJIT_MODE_ENGINE | lua.LUAJIT_MODE_OFF);
+    defer _ = lua.luaJIT_setmode(L, 0, lua.LUAJIT_MODE_ENGINE | lua.LUAJIT_MODE_ON);
+    _ = lua.lua_sethook(L, evalWatchdogHook, lua.LUA_MASKCOUNT, EVAL_HOOK_STEP);
+    defer _ = lua.lua_sethook(L, prev_hook, prev_mask, prev_count);
+
     if (lua.lua_pcall(L, 0, lua.LUA_MULTRET, 0) != lua.LUA_OK) {
         var err_len: usize = 0;
         const err_ptr = lua.lua_tolstring(L, -1, &err_len);
@@ -130,4 +150,21 @@ test "repl.evalLuaCode expression, statement and print capture" {
     const r3 = evalLuaCode(L, alloc, "x * 2");
     defer alloc.free(r3.output);
     try std.testing.expectEqualStrings("84", r3.output);
+}
+
+test "repl.evalLuaCode watchdog aborts infinite loop and recovers VM" {
+    const L = lua.luaL_newstate() orelse return error.LuaInitFailed;
+    defer lua.lua_close(L);
+    lua.luaL_openlibs(L);
+
+    const alloc = std.testing.allocator;
+    const loop_res = evalLuaCode(L, alloc, "while true do end");
+    defer alloc.free(loop_res.output);
+    try std.testing.expectEqual(@as(u8, 1), loop_res.status);
+    try std.testing.expect(std.mem.indexOf(u8, loop_res.output, "infinite loop") != null);
+
+    const recover_res = evalLuaCode(L, alloc, "2 + 2");
+    defer alloc.free(recover_res.output);
+    try std.testing.expectEqual(@as(u8, 0), recover_res.status);
+    try std.testing.expectEqualStrings("4", recover_res.output);
 }

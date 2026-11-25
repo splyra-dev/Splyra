@@ -190,12 +190,17 @@ fn pushRingLine(priority: c_int, tag: [*:0]const u8, msg: []const u8) void {
     // `@memcpy(buf[4..4+copy_len], ...)` 的 copy_len 强度削减为 `(4+copy_len) & 511`，
     // 当 copy_len == 508（即 4+508 == 512）时回绕成 0，len 变成 0xFFFF_FFFC 触发 SEGV。
     // 用 dst slice + 显式长度规避该错误优化，同时保证不越过 buf 边界。
+    const TRUNC_SUFFIX = "... [truncated]";
     const dst = slot.buf[4..];
-    const copy_len = if (msg.len < dst.len) msg.len else dst.len;
-    if (copy_len > 0) {
-        @memcpy(dst[0..copy_len], msg[0..copy_len]);
+    if (msg.len <= dst.len) {
+        if (msg.len > 0) @memcpy(dst[0..msg.len], msg);
+        slot.len = @intCast(4 + msg.len);
+    } else {
+        const keep = dst.len - TRUNC_SUFFIX.len;
+        @memcpy(dst[0..keep], msg[0..keep]);
+        @memcpy(dst[keep..][0..TRUNC_SUFFIX.len], TRUNC_SUFFIX);
+        slot.len = @intCast(4 + dst.len);
     }
-    slot.len = @intCast(4 + copy_len);
     g_ring_lock.unlock();
 
     g_file_lock.lock();
@@ -350,19 +355,69 @@ pub fn copyRingSince(alloc: std.mem.Allocator, since_seq: u64) RingBatch {
     };
 }
 
+const SanitizedMsg = struct {
+    slice: []const u8,
+    owned: ?[]u8,
+
+    fn deinit(self: SanitizedMsg) void {
+        if (self.owned) |buf| allocator.free(buf);
+    }
+};
+
+fn sanitizeNul(msg: []const u8) SanitizedMsg {
+    const first = std.mem.indexOfScalar(u8, msg, 0) orelse {
+        return .{ .slice = msg, .owned = null };
+    };
+    var nul_count: usize = 1;
+    for (msg[first + 1 ..]) |c| {
+        if (c == 0) nul_count += 1;
+    }
+    const buf = allocator.alloc(u8, msg.len + nul_count) catch {
+        return .{ .slice = msg[0..first], .owned = null };
+    };
+    var out_i: usize = 0;
+    for (msg) |c| {
+        if (c == 0) {
+            buf[out_i] = '\\';
+            buf[out_i + 1] = '0';
+            out_i += 2;
+        } else {
+            buf[out_i] = c;
+            out_i += 1;
+        }
+    }
+    return .{ .slice = buf[0..out_i], .owned = buf };
+}
+
 pub fn printRaw(priority: c_int, tag: [*:0]const u8, msg: []const u8) void {
-    pushRingLine(priority, tag, msg);
+    const san = sanitizeNul(msg);
+    defer san.deinit();
+    const clean = san.slice;
+
+    pushRingLine(priority, tag, clean);
+
+    const LOGCAT_SAFE_MAX: usize = 940;
+    const LOGCAT_TRUNC_SUFFIX = " ... [logcat truncated; see session .log]";
+
+    if (clean.len > LOGCAT_SAFE_MAX) {
+        const buf = allocator.allocSentinel(u8, LOGCAT_SAFE_MAX + LOGCAT_TRUNC_SUFFIX.len, 0) catch return;
+        defer allocator.free(buf);
+        @memcpy(buf[0..LOGCAT_SAFE_MAX], clean[0..LOGCAT_SAFE_MAX]);
+        @memcpy(buf[LOGCAT_SAFE_MAX..][0..LOGCAT_TRUNC_SUFFIX.len], LOGCAT_TRUNC_SUFFIX);
+        _ = __android_log_print(priority, tag, "%s", buf.ptr);
+        return;
+    }
 
     var stack_buf: [1024]u8 = undefined;
-    if (msg.len < stack_buf.len) {
+    if (clean.len < stack_buf.len) {
         const dst = stack_buf[0..];
-        @memcpy(dst[0..msg.len], msg);
-        dst[msg.len] = 0;
+        @memcpy(dst[0..clean.len], clean);
+        dst[clean.len] = 0;
         _ = __android_log_print(priority, tag, "%s", @as([*:0]const u8, @ptrCast(dst.ptr)));
         return;
     }
 
-    const heap_msg = allocator.dupeSentinel(u8, msg, 0) catch return;
+    const heap_msg = allocator.dupeSentinel(u8, clean, 0) catch return;
     defer allocator.free(heap_msg);
     _ = __android_log_print(priority, tag, "%s", heap_msg.ptr);
 }
@@ -373,23 +428,29 @@ fn _log_(
     comptime fmt: []const u8,
     args: anytype,
 ) void {
-    const message = std.fmt.allocPrintSentinel(
+    const message = std.fmt.allocPrint(
         allocator,
         fmt,
         args,
-        0,
     ) catch {
         return;
     };
     defer allocator.free(message);
 
-    pushRingLine(priority, tag, message);
+    const san = sanitizeNul(message);
+    defer san.deinit();
+    const clean = san.slice;
+
+    pushRingLine(priority, tag, clean);
+
+    const z_msg = allocator.dupeSentinel(u8, clean, 0) catch return;
+    defer allocator.free(z_msg);
 
     _ = __android_log_print(
         priority,
         tag,
         "%s",
-        message.ptr,
+        z_msg.ptr,
     );
 }
 

@@ -29,7 +29,6 @@ local function run_selfcheck()
     Log.i("Sys ok:", Sys.packageName(), Sys.arch(), "sdk=", Sys.sdkInt(), "bt_len=", #bt)
 
     -- 3. Native Module / Ptr / ELF / Scan / Resolve / Call / fn
-    assert(math.abs(Native.VERSION - 0.5) < 1e-6)
     local libc = Native.module("libc.so") or Native.module("libc.so.6")
     assert(libc ~= nil and libc.base ~= nil and not libc.base:isNull())
     assert(libc:offset(0x10) == libc.base + 0x10)

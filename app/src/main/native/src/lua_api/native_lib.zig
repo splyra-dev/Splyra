@@ -51,8 +51,6 @@ pub fn luaopen_native(L: ?*lua.lua_State) callconv(.c) c_int {
 
     lua.lua_createtable(L, 0, 48);
     const t_idx = lua.lua_gettop(L);
-    lua.lua_pushnumber(L, 0.5);
-    lua.lua_setfield(L, t_idx, "VERSION");
     lua.lua_pushcfunction(L, l_hook);
     lua.lua_setfield(L, t_idx, "hook");
     lua.lua_pushcfunction(L, l_attach);

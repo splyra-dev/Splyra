@@ -259,6 +259,7 @@ object UiBridge {
     fun onActivityResumed(activity: Activity) {
         mainHandler.post {
             if (activity.isFinishing || activity.isDestroyed) return@post
+            val existingBeforeCallbacks = overlays.values.toHashSet()
             if (pendingReadyCallbacks.isNotEmpty()) {
                 val batch = pendingReadyCallbacks.toList()
                 pendingReadyCallbacks.clear()
@@ -271,6 +272,7 @@ object UiBridge {
                 ensureActivityFocusChangedHook(activity)
             }
             for (ov in overlays.values) {
+                if (ov !in existingBeforeCallbacks) continue
                 try {
                     ov.attachToActivity(activity)
                 } catch (t: Throwable) {

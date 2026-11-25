@@ -1,6 +1,6 @@
 # Splyra Lua API 参考手册
 
-本文档覆盖 Splyra 引擎（`Native.VERSION == 0.5`）全部全局函数、内置模块（`Native`、`Log`、`Sys`、`Il2Cpp`、`Java`、`Ui`、`Dex`、`Json`、`Crypto`、`Fs`）、核心对象方法及 `splyra` 命令行用法。
+本文档覆盖 Splyra 引擎的全部全局函数、内置模块（`Native`、`Log`、`Sys`、`Il2Cpp`、`Java`、`Ui`、`Dex`、`Json`、`Crypto`、`Fs`）、核心对象方法及 `splyra` 命令行用法。
 
 ---
 
@@ -8,6 +8,9 @@
 
 - [1. 快速开始与脚本生命周期](#1-快速开始与脚本生命周期)
 - [2. splyra 命令行工具](#2-splyra-命令行工具)
+  - [2.1 安全检查与退出码约定](#21-安全检查与退出码约定)
+  - [2.2 版本](#22-版本)
+  - [2.3 eval 死循环看门狗](#23-eval-死循环看门狗)
 - [3. 全局函数](#3-全局函数)
   - [3.1 `dump(value, [opts_or_depth])`](#dumpvalue-opts_or_depth---string)
 - [4. Native 模块 (`require("Native")`)](#4-native-模块-requirenative)
@@ -21,6 +24,7 @@
   - [4.8 MemoryPatch 对象](#48-memorypatch-对象)
   - [4.9 ResolvedAddr 对象](#49-resolvedaddr-对象)
 - [5. Log 模块 (`require("Log")`)](#5-log-模块-requirelog)
+  - [5.1 长日志与内嵌 NUL 的处理约定](#51-长日志与内嵌-nul-的处理约定)
 - [6. Sys 模块 (`require("Sys")`)](#6-sys-模块-requiresys)
 - [7. Il2Cpp 模块 (`require("Il2Cpp")`)](#7-il2cpp-模块-requireil2cpp)
   - [7.1 初始化、转储与全局查找](#71-初始化转储与全局查找)
@@ -94,7 +98,8 @@ end
 | 命令 | 说明 |
 | :--- | :--- |
 | `./splyra -p 0x8 -l debug.lua` | 推送脚本到按包隔离的 `/data/local/tmp/splyra_<pkg>.lua`（未指定按包脚本时回退 `/data/local/tmp/a.lua`），强停并拉起目标，持续监听 `Splyra` 日志 |
-| `./splyra -p 0x8 -l debug.lua -r` | 推送脚本并触发 LSPosed API 102 热重载（不杀 App） |
+| `./splyra -p 0x8 -l debug.lua -b` | 推送前先用宿主机 LuaJIT 编译为 `.luac`（启动更快）。**未指定 `--arch` 时自动按目标 ABI 选择 32/64 位**；显式 `--arch` 或预编译 `.luac` 的 FR2 头与目标 ABI 冲突时直接拒绝执行，`--force` 可跳过 |
+| `./splyra -p 0x8 -l debug.lua -r` | 触发 LSPosed API 102 **模块热重载**（不杀 App）。注意：这仅适用于**更新 Splyra 模块 APK 后**让新代码生效，不会重新执行 Lua 脚本；失败或框架返回 `UNSUPPORTED` 时退出码为 1。若要在不重启 App 的前提下执行新脚本，请用 `splyra eval -p <pkg> -f <script.lua>`，或去掉 `-r` 冷重启 |
 | `./splyra repl -p 0x8` | 通过按进程隔离的抽象域 Unix 套接字 `@splyra_ipc_<processName>` 连接交互式 LuaJIT REPL（无 `-p` 时回退主进程全局 `@splyra_repl`；彻底不监听 TCP `27042` 以避开反 Frida 端口检测） |
 | `./splyra repl -p 0x8 -l lua/test_0x8.lua` | 推脚本、重启目标并进入交互式 REPL，同时实时滚动打印后台 Logcat |
 | `./splyra repl --no-log` | 进入 REPL 但关闭后台实时日志输出 |
@@ -103,6 +108,47 @@ end
 | `./splyra log -c -t Splyra` | 清空缓冲区并监听指定 Tag 日志 |
 | `./splyra scope list` / `scope add <pkg>` | 查看或申请将包名加入 LSPosed 模块作用域 |
 | `./splyra info` | 查看模块版本、作用域及运行中的目标进程 |
+| `./splyra --version` | 打印 CLI 版本号（如 `splyra 1.0.0`） |
+| `./splyra doctor [-p <pkg>]` | 环境自检：宿主机 adb/luajit、设备连接、su、模块安装、LSPosed 激活、作用域；带 `-p` 时额外检查目标 ABI、IPC 套接字与已部署脚本 |
+| `./splyra logs list/show/pull/clean -p <pkg>` | 持久化会话日志管理：列出 / 查看末尾若干行 / 拉取到本地 / 按保留份数清理 |
+| `./splyra scripts` | 查看 LSPosed RemoteFile 托管的脚本，可 `rm` 或 `clear` |
+
+### 2.1 安全检查与退出码约定
+
+在推送脚本与 `am force-stop` **之前**，CLI 会依次校验：
+
+1. **目标是否已安装**（`pm path`）—— 未安装直接中止，避免误杀无关进程
+2. **是否在 LSPosed 作用域内** —— 未授权时提示 `./splyra scope add <pkg>` 并中止，避免推送脚本残留
+
+两者均可通过 `--force` 显式跳过（`push`/`eval` 的 `--force` 只跳过 ABI 校验）。
+
+**退出码统一为 `0` 成功 / `1` 失败**，且 `--json` 模式与非 JSON 模式一致。以下情况均返回 1：
+
+- Lua 执行报错、执行超时、连接目标失败
+- `-f` 指定的脚本文件不存在
+- 推送失败
+- `run` / `reload` / `info` / `scope` / `logs show|pull` 异常路径
+
+### 2.2 版本
+
+CLI 与模块 APK 各自独立发版，二者**没有版本对应关系**，可任意组合使用。
+
+| 组件 | 获取版本方式 |
+| :--- | :--- |
+| CLI | `./splyra --version`（如 `splyra 1.0.0`） |
+| 模块 APK | `./splyra info`、`./splyra doctor`，或 Android 设置里的应用详情 |
+
+> 引擎不再暴露 `Native.VERSION`。脚本中需要判断能力时，请用 `Sys.sdkInt()`、`Java.xposedInfo()`，或直接探测目标 API 是否存在（如 `if Native.gotHook then ... end`），不要依赖版本号比较。
+
+### 2.3 eval 死循环看门狗
+
+`eval` 执行期间会临时关闭 LuaJIT 的 JIT 编译并挂载指令计数钩子（步长 100 万条、上限 200 次 = **约 2 亿条 VM 指令**）。超过阈值时主动中止并报错：
+
+```
+eval aborted: exceeded 200M Lua VM instructions (possible infinite loop)
+```
+
+钩子退出后会恢复 JIT 引擎与原有 hook，同一进程可立即继续执行后续 eval。这使 `--timeout`（默认 60s）不再是死循环的唯一防线——纯计算型死循环通常在 1~2 秒内被拦下，且不会污染 VM 状态。
 
 REPL 内置指令：`.file <path>`（加载本地脚本执行）、`.log [n]`（查看最近 `n` 条日志）、`.reload [pkg]`（热重载）、`.help`、`.exit`。
 
@@ -122,8 +168,6 @@ print(s)
 ---
 
 ## 4. Native 模块 (`require("Native")`)
-
-`Native.VERSION` 当前为 `0.5`。
 
 ### 4.1 模块与地址解析
 
@@ -272,6 +316,22 @@ Splyra 全端（`Native` 的 `hook`/`attach`/`gotHook`、`Il2Cpp` 的 `mock`/`ho
 | `Log.hexString(ptr_or_bytes, [len=64])` | 仅返回格式化后的 hexdump 字符串（不自动打印），读取失败返回 `nil` |
 
 > **自动会话日志持久化**：每次注入目标应用运行后，Splyra 会在宿主应用首次获取到 `Application` 时自动创建独立会话日志文件（无需额外存储权限，优先保存至 `/sdcard/Android/media/<pkg>/splyra_logs/YYYYMMDD_HHMMSS_pid<PID>.log` 方便系统/MT 文件管理器直接浏览，不可写时回退 `/sdcard/Android/data/<pkg>/files/splyra_logs/`）。底层直接通过 Linux 系统调用实时落盘（防闪退丢日志且免疫 `libc.so` Hook 递归），并自动按时间顺序回放 `Application` 初始化前的早启动日志；单目录最多保留最近 `30` 份历史日志，单文件上限 `16 MB`。
+
+### 5.1 长日志与内嵌 NUL 的处理约定
+
+三个输出通道的容量不同，行为也不同，排查「日志显示不全」时按下表对照：
+
+| 通道 | 容量 | 超限行为 |
+| :--- | :--- | :--- |
+| 会话 `.log` 文件 | 单文件 16 MB | **保留完整原文**，超限后停止写入并在末尾追加提示 |
+| 环形缓冲（UI `Log` 面板） | 单条 512 B | 截断并附加 `... [truncated]` |
+| Logcat | 单条约 940 B（避开 liblog ~1 KB 缓冲区静默截断） | 截断并附加 ` ... [logcat truncated; see session .log]` |
+
+因此当你在 Logcat 里看到 `[logcat truncated; see session .log]` 时，**完整内容一定在会话日志文件中**，用 `./splyra logs show -p <pkg>` 或 `logs pull` 取回。
+
+`print()` 的 4096 字节固定缓冲写满时同样在尾部追加 `... [truncated]`。
+
+**内嵌 NUL 字节**：字符串中出现 `\0`（例如从内存里读出的二进制数据）时，三个通道都会转义为字面量 `\0` 再输出，避免日志被 C 字符串语义提前截断。
 
 ---
 
@@ -620,7 +680,7 @@ end
 | `:theme(name)` / `:accent(hex)` / `:bg(hex)` / `:radius(dp)` | 预设主题（`dark` / `glass` / `light` / `cyber`）与配色微调 |
 | `:width(dp)` / `:height(dp)` / `:size(w, h)` / `:alpha(a)` | 面板尺寸与透明度 |
 | `:snapEdge(bool)` / `:autoDim(alpha, delayMs)` / `:resizable(bool)` / `:expanded(bool)` | 贴边吸附、闲置半透明、右下角缩放与初始展开状态 |
-| `:mountMode("decor" \| "window")` | 挂载模式：默认 `"decor"`（零额外窗口、全量采用标准原生框架控件无自定义 `View` 子类、全控件禁用焦点抢占，兼容强检测与 MIUI/HyperOS）；可选 `"window"`（应用内 `TYPE_APPLICATION_PANEL` + `FLAG_NOT_FOCUSABLE` 子窗口） |
+| `:mountMode("decor" \| "window")` | 挂载模式：默认 `"decor"`（零额外窗口、全量采用标准原生框架控件无自定义 `View` 子类、全控件禁用焦点抢占，兼容强检测与 MIUI/HyperOS）；可选 `"window"`（应用内 `TYPE_APPLICATION_PANEL` + `FLAG_NOT_FOCUSABLE` 子窗口）。<br>在 `onApplicationCreate` / `onActivityResumed` 中切换 `"window"` 是安全的：内部会先剥离上一轮挂载再重新 `addView`，失败时自动回退 `"decor"` 而不会抛 `IllegalStateException` 崩宿主 |
 | `:show()` / `:toBall()` / `:toMini()` / `:hide()` / `:rescue()` / `:rebuild()` / `:close()` | 运行时随时切换三态、急救置顶、重建或销毁 |
 
 ### 9.2 响应式状态、布局控件与修饰器

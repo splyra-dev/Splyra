@@ -3,11 +3,19 @@ package com.kulipai.splyra.cli
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.util.Base64
 import android.util.Log
 import com.kulipai.splyra.app.App
+import io.github.libxposed.service.HotReloadResult
 import io.github.libxposed.service.XposedService
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class CliReceiver : BroadcastReceiver() {
 
@@ -16,6 +24,17 @@ class CliReceiver : BroadcastReceiver() {
         const val ACTION_INFO = "com.kulipai.splyra.ACTION_INFO"
         const val ACTION_RELOAD = "com.kulipai.splyra.ACTION_RELOAD"
         const val ACTION_SCOPE = "com.kulipai.splyra.ACTION_SCOPE"
+        const val ACTION_SCRIPT = "com.kulipai.splyra.ACTION_SCRIPT"
+        private val VALID_REMOTE_NAME = Regex("[A-Za-z0-9._-]+")
+
+        private fun isValidRemoteName(name: String?): Boolean {
+            return !name.isNullOrEmpty() &&
+                name != "." &&
+                name != ".." &&
+                !name.contains('/') &&
+                !name.contains('\\') &&
+                VALID_REMOTE_NAME.matches(name)
+        }
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -42,11 +61,14 @@ class CliReceiver : BroadcastReceiver() {
                 val targets = if (service.apiVersion >= 102) {
                     service.runningTargets.map { "${it.processName}(uid=${it.uid})" }
                 } else emptyList()
+                val hasRemote = (service.frameworkProperties and XposedService.PROP_CAP_REMOTE) != 0L
+                val remoteCount = if (hasRemote) runCatching { service.listRemoteFiles().size }.getOrNull() else null
 
                 val info = buildString {
                     appendLine("--- splyra Module & LSPosed Info ---")
                     appendLine("API Version : ${service.apiVersion}")
                     appendLine("Framework   : ${service.frameworkName} ${service.frameworkVersion} (code: ${service.frameworkVersionCode})")
+                    appendLine("RemoteFile  : ${if (hasRemote) "Supported (${remoteCount ?: "?"} files)" else "Unsupported"}")
                     appendLine("Scope       : ${service.scope.joinToString(", ")}")
                     appendLine("Targets     : ${if (targets.isEmpty()) "None running" else targets.joinToString(", ")}")
                 }
@@ -76,14 +98,51 @@ class CliReceiver : BroadcastReceiver() {
                     return
                 }
 
+                val latch = CountDownLatch(matchedTargets.size)
+                val details = Collections.synchronizedList(ArrayList<String>())
+                val allSucceeded = AtomicBoolean(true)
+                val anyUnsupported = AtomicBoolean(false)
+
                 for (target in matchedTargets) {
                     service.hotReloadModule(target, null) { param, result ->
                         Log.i(TAG, "[CLI] Hot reload finished: ${param.processName} -> $result")
+                        val msgPart = result.message?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+                        details.add("${param.processName}=${result.status}$msgPart")
+                        if (result.status != HotReloadResult.Status.SUCCEEDED) {
+                            allSucceeded.set(false)
+                            if (result.status == HotReloadResult.Status.UNSUPPORTED) {
+                                anyUnsupported.set(true)
+                            }
+                        }
+                        latch.countDown()
                     }
                 }
 
-                setResultCode(0)
-                setResultData("SUCCESS: Triggered hot reload for ${matchedTargets.map { it.processName }}")
+                val done = try {
+                    latch.await(8, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    false
+                }
+
+                val summary = synchronized(details) { details.joinToString("; ") }
+                when {
+                    !done -> {
+                        setResultCode(2)
+                        setResultData("WARN: Hot reload timed out ($summary)")
+                    }
+                    allSucceeded.get() -> {
+                        setResultCode(0)
+                        setResultData("SUCCESS: Hot reloaded $summary")
+                    }
+                    anyUnsupported.get() -> {
+                        setResultCode(3)
+                        setResultData("UNSUPPORTED: $summary")
+                    }
+                    else -> {
+                        setResultCode(1)
+                        setResultData("ERROR: Hot reload failed: $summary")
+                    }
+                }
             }
 
             ACTION_SCOPE -> {
@@ -120,9 +179,142 @@ class CliReceiver : BroadcastReceiver() {
                 setResultData(resultMsg)
             }
 
+            ACTION_SCRIPT -> {
+                handleScriptAction(service, intent)
+            }
+
             else -> {
                 setResultCode(1)
                 setResultData("Unknown action: ${intent.action}")
+            }
+        }
+    }
+
+    private fun handleScriptAction(service: XposedService, intent: Intent) {
+        val hasRemote = (service.frameworkProperties and XposedService.PROP_CAP_REMOTE) != 0L
+        if (!hasRemote) {
+            setResultCode(3)
+            setResultData("UNSUPPORTED: Framework does not support RemoteFile (PROP_CAP_REMOTE)")
+            return
+        }
+
+        when (intent.getStringExtra("op")) {
+            "push" -> {
+                val name = intent.getStringExtra("name")
+                if (!isValidRemoteName(name)) {
+                    setResultCode(1)
+                    setResultData("ERROR: Invalid remote filename: $name")
+                    return
+                }
+                val stale = intent.getStringExtra("stale")
+                val stagePath = intent.getStringExtra("stage_path")
+                val dataB64 = intent.getStringExtra("data_b64")
+                val stageFile = if (!stagePath.isNullOrEmpty()) File(stagePath) else null
+                try {
+                    val bytes: ByteArray = when {
+                        stageFile != null -> {
+                            if (!stageFile.isFile) {
+                                setResultCode(1)
+                                setResultData("ERROR: Staging file not found: $stagePath")
+                                return
+                            }
+                            stageFile.readBytes()
+                        }
+                        dataB64 != null -> {
+                            if (dataB64.isEmpty()) byteArrayOf() else Base64.decode(dataB64, Base64.DEFAULT)
+                        }
+                        else -> {
+                            setResultCode(1)
+                            setResultData("ERROR: Missing data_b64 or stage_path extra")
+                            return
+                        }
+                    }
+
+                    service.openRemoteFile(name!!).use { pfd ->
+                        FileOutputStream(pfd.fileDescriptor).use { fos ->
+                            fos.channel.truncate(0)
+                            fos.channel.position(0)
+                            if (bytes.isNotEmpty()) {
+                                fos.write(bytes)
+                            }
+                            fos.flush()
+                        }
+                    }
+                    if (!stale.isNullOrEmpty() && stale != name && isValidRemoteName(stale)) {
+                        runCatching { service.deleteRemoteFile(stale) }
+                    }
+                    Log.i(TAG, "[CLI] RemoteFile pushed: $name (${bytes.size}B)")
+                    setResultCode(0)
+                    setResultData("OK: wrote $name (${bytes.size}B)")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "[CLI] RemoteFile push failed for $name", t)
+                    setResultCode(1)
+                    setResultData("ERROR: ${t.javaClass.simpleName}: ${t.message}")
+                } finally {
+                    if (stageFile != null) {
+                        runCatching { stageFile.delete() }
+                    }
+                }
+            }
+
+            "list" -> {
+                try {
+                    val files = service.listRemoteFiles().sorted()
+                    val arr = JSONArray()
+                    for (f in files) {
+                        val sz = runCatching { service.openRemoteFile(f).use { it.statSize } }.getOrDefault(-1L)
+                        arr.put(JSONObject().apply {
+                            put("name", f)
+                            put("size", sz)
+                        })
+                    }
+                    val b64 = Base64.encodeToString(arr.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                    setResultCode(0)
+                    setResultData("B64:$b64")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "[CLI] RemoteFile list failed", t)
+                    setResultCode(1)
+                    setResultData("ERROR: ${t.javaClass.simpleName}: ${t.message}")
+                }
+            }
+
+            "rm" -> {
+                val targets = listOfNotNull(intent.getStringExtra("name"), intent.getStringExtra("stale"))
+                    .filter { it.isNotEmpty() }
+                if (targets.isEmpty() || targets.any { !isValidRemoteName(it) }) {
+                    setResultCode(1)
+                    setResultData("ERROR: Invalid remote filename(s)")
+                    return
+                }
+                var deleted = 0
+                for (t in targets.distinct()) {
+                    if (runCatching { service.deleteRemoteFile(t) }.getOrDefault(false)) {
+                        deleted++
+                    }
+                }
+                setResultCode(0)
+                setResultData("OK: deleted $deleted")
+            }
+
+            "clear" -> {
+                try {
+                    var cleared = 0
+                    for (f in service.listRemoteFiles()) {
+                        if (f.startsWith("splyra_") && runCatching { service.deleteRemoteFile(f) }.getOrDefault(false)) {
+                            cleared++
+                        }
+                    }
+                    setResultCode(0)
+                    setResultData("OK: cleared $cleared")
+                } catch (t: Throwable) {
+                    setResultCode(1)
+                    setResultData("ERROR: ${t.javaClass.simpleName}: ${t.message}")
+                }
+            }
+
+            else -> {
+                setResultCode(1)
+                setResultData("ERROR: Unknown ACTION_SCRIPT op: ${intent.getStringExtra("op")}")
             }
         }
     }

@@ -3,6 +3,10 @@ name: splyra-hook
 description: Use this skill when writing or debugging Lua scripts for Splyra, an LSPosed-based Android dynamic hook framework driven by `./splyra` CLI over adb. Covers script lifecycle, Java/Native/Il2Cpp/Dex hook APIs, real-device test workflow, and log reading. Trigger when the user asks to hook an Android app method, dump dex members, patch native code, or run/test a `.lua` script on a connected device.
 metadata:
   author: splyra
+  version: 1.0.0
+  splyra-version: 1.0.0
+  cli-version: 1.0.0
+  last-updated: '2026-11-25'
   keywords:
   - Android
   - LSPosed
@@ -200,6 +204,7 @@ adb logcat -d -s Splyra | grep "\[mytest\]"
 ./splyra doctor          # 一键检查 adb、luajit、设备、su、Splyra APK、LSPosed API 102
 ./splyra doctor -p <pkg> # 额外诊断目标应用 ABI、作用域、IPC 套接字、已部署脚本与持久日志
 ./splyra info            # 看 LSPosed 版本、作用域、已附加进程
+./splyra --version       # 打印 CLI 版本（与模块 APK 版本相互独立）
 ```
 目标包必须已在作用域里，否则 hook 不生效。
 
@@ -212,12 +217,46 @@ adb logcat -d -s Splyra | grep "\[mytest\]"
 ./splyra logs show -p <pkg> -n 100    # 查看最新一次会话日志末尾 100 行（支持 -g 过滤）
 ./splyra logs pull -p <pkg> --all     # 拉取全部会话日志到本地
 ./splyra logs clean -p <pkg> --keep 3 # 仅保留最新 3 份，清理旧日志
-./splyra -p <pkg> -s my_test.lua -r   # 热重载，不杀 App（改脚本快速迭代）
-./splyra -p <pkg> -s my_test.lua -b   # 编译成 .luac 再推，启动更快
+./splyra scripts                      # 查看 LSPosed RemoteFile 托管脚本 (rm/clear)
+./splyra -p <pkg> -s my_test.lua -r   # 触发 API 102 模块热重载（仅适用于更新模块 APK 后；热运行脚本请用 eval -f）
+./splyra -p <pkg> -s my_test.lua -b   # 编译成 .luac 再推（默认通过 RemoteFile 交付，加 --tmp 回退 /data/local/tmp）
 ./splyra repl -p <pkg>                # 交互式 Lua 终端，可边试边调
 ./splyra eval -p <pkg> -f my_test.lua --timeout 120   # 向已运行进程单次注入（支持自定义超时）
 ./splyra eval --json -p <pkg> "return 1+1"            # AI/自动化脚本推荐：严格 JSON 输出
 ```
+
+### 推送前的自动预检
+
+`-s` / `push` 在推送脚本和 `am force-stop` **之前**会做两项检查，任一项不通过就直接中止（退出码 1），不会误杀进程或留下脚本：
+
+1. 目标是否已安装（`pm path`）
+2. 目标是否已在 LSPosed 作用域内 —— 未授权时提示 `./splyra scope add <pkg>`
+
+加 `--force` 可显式跳过。**看到「尚未加入作用域」的报错时不要绕过去**，先执行 `scope add`，否则脚本推过去也不会被执行。
+
+**退出码统一 0/1**（`--json` 与非 JSON 一致）：脚本报错、超时、连接失败、`-f` 文件不存在、推送失败、`run/reload/info/scope/logs` 异常路径全部返回 1。写自动化脚本时直接判 `$?` 即可。
+
+### eval 死循环看门狗
+
+`eval` 期间会临时关掉 JIT 并挂指令计数钩子，**约 2 亿条 VM 指令**时主动中止：
+
+```
+eval aborted: exceeded 200M Lua VM instructions (possible infinite loop)
+```
+
+纯计算死循环通常 1~2 秒被拦下，且会自动恢复 JIT 与原 hook，同一进程可立即执行下一次 eval。所以看到这个报错说明是脚本逻辑写错了，不是连接问题——不要盲目加大 `--timeout`。
+
+### 日志被截断时的判断
+
+三个通道容量不同，看到截断标记时按此定位：
+
+| 看到 | 含义 | 怎么办 |
+|---|---|---|
+| `... [truncated]` | 环形缓冲单条超 512 B | 内容已进会话日志 |
+| `... [logcat truncated; see session .log]` | Logcat 单条超 ~940 B | 用 `logs show -p <pkg>` 看完整内容 |
+| 日志里出现 `\0` | 原文字符串含 NUL 字节，已转义 | 正常行为，不是数据损坏 |
+
+**排查长文本、Hexdump、大 JSON 时优先用 `logs show` 而不是 logcat**——logcat 有 liblog 约 1 KB 的静默截断，会话 `.log` 才是完整原文。
 
 ## 写测试脚本的约定
 
@@ -269,6 +308,13 @@ end
 | hook 后进程立刻崩 | hook 点太早或签名错 | 换 `onPackageReady`，用 `findMethod` 精确锁签名 |
 | 日志打印长文本后进程崩 | 早期版本的日志环形缓冲越界 bug | 升级到最新版 Splyra |
 | `IllegalAccessError: not method descriptor` | `Dex.method` 传了类描述符 | 传完整 `Lcom/x/Y;->flag(I)V` |
+| `eval aborted: exceeded 200M Lua VM instructions` | 脚本里有死循环或超长循环 | 是代码问题，检查循环退出条件；不要加大 `--timeout` |
+| `尚未加入 Splyra 的 LSPosed 作用域，已中止` | 新目标未授权 | `./splyra scope add <pkg>`；确认授权后再推 |
+| `设备上未安装目标应用` | 包名写错或应用已卸载 | `./splyra info` 看已安装/作用域列表 |
+| `-r` 跑完脚本没变化 | `-r` 是模块热重载，不重跑 Lua | 用 `eval -p <pkg> -f <script.lua>`，或去掉 `-r` 冷重启 |
+| `字节码位宽冲突 / 不兼容` | `.luac` 的 32/64 位与目标 ABI 不符 | 去掉 `--arch` 让它自动匹配，或指定 `--arch <目标位宽>` 重编 |
+| `mountMode("window")` 导致崩溃 | 早期版本重复挂载缺陷 | 升级到最新版；现在会自动剥离并回退 `"decor"` |
+| Logcat 里日志被截断 | logcat 单条约 940 B 上限 | 用 `./splyra logs show -p <pkg>` 看完整原文 |
 
 ## 参考
 
@@ -309,4 +355,19 @@ sleep 8
 python3 references/test_splyra_cli.py
 ```
 
-> 注意：`-s` 推送的脚本若留在 `/data/local/tmp/splyra_<pkg>.lua`，**下次启动进程时会自动执行**。测完记得 `adb shell rm -f /data/local/tmp/splyra_<pkg>.lua`，否则会干扰后续的「惰性加载」类断言。
+> **测完必须清理残留脚本，否则会污染后续测试。** `-s` 推送的脚本会在**下次启动进程时自动执行**，有两个存放位置，都要清：
+>
+> ```bash
+> # ① RemoteFile（优先级最高，-s 默认走这里，adb shell rm 清不掉！）
+> ./splyra scripts                              # 列出托管脚本
+> ./splyra scripts rm splyra_<pkg>.lua          # 逐个删除
+> ./splyra scripts clear                        # 或全部清空
+>
+> # ② /data/local/tmp 兜底路径（--tmp 模式或 RemoteFile 不可用时）
+> adb shell rm -f /data/local/tmp/splyra_<pkg>.lua /data/local/tmp/splyra_<pkg>.luac
+> ```
+>
+> **典型症状**：跑 `test_m2_lazy_and_scan.lua` / `test_m3_and_suggestions.lua` 时报
+> `Dex must remain unloaded before session/cache`，但确认没调用过 Dex。这说明启动时执行了旧脚本并加载了 DexKit。
+> 用 `adb logcat -d | grep -ci dexkit` 验证——正常应为 `0`，非 0 就是有残留脚本。
+> **只清 `/data/local/tmp` 是不够的**，RemoteFile 里的脚本优先级更高，很容易漏。

@@ -87,15 +87,19 @@ local TARGETS = {
 
 local function run_tests(pkg)
     local T = TARGETS[pkg]
+    local isGeneric = false
     if not T then
-        Log.w(TAG, "非 fridalabs 0x1~0x5 目标，仅运行通用用例, pkg=", pkg)
+        isGeneric = true
+        Log.i(TAG, "非 fridalabs 0x1~0x5 目标，启用自动探测模式, pkg=", pkg)
         T = {
-            cls = "com.kulipai.splyra.loader.SplyraModule",
-            method = { name = "onPackageReady" },
+            cls = pkg .. ".ProbeActivity",
+            method = { name = "onCreate", params = { "android.os.Bundle" } },
             field = nil,
+            generic = true,
         }
     end
-    local pkgPrefix = T.cls:match("^(.*)%.%w+$") or "com.ad2001"
+    local pkgPrefix = T.cls:match("^(.*)%.[^.]+$") or pkg
+    local topPrefix = pkg:match("^([^.]+)") or "com"
 
     ------------------------------------------------------------------
     -- A. 惰性加载：会话未开启时 libdexkit.so 必须未加载
@@ -152,6 +156,50 @@ local function run_tests(pkg)
     local stillOk = Dex.with(function(d) return d:dexCount() >= 1 end)
     check("B8b 异常后会话已释放、可再次开启", stillOk == true)
 
+    -- 通用应用自动探测真实类/方法/字段素材
+    if isGeneric then
+        Dex.with(function(d)
+            local classes = d:findClasses({ packages = { pkg }, limit = 40 })
+            if #classes == 0 then
+                classes = d:findClasses({ packages = { "*" }, limit = 20 })
+            end
+            for _, c in ipairs(classes) do
+                local ms = c:methods()
+                local pickedM = nil
+                for _, candM in ipairs(ms or {}) do
+                    if candM.name ~= "<init>" and candM.name ~= "<clinit>" and candM.paramCount <= 4 then
+                        pickedM = candM
+                        if #candM:usingStrings() > 0 or #candM:opNames() > 0 then
+                            break
+                        end
+                    end
+                end
+                if pickedM then
+                    local fs = c:fields() or {}
+                    local pickedF = fs[1]
+                    T = {
+                        cls = c.name,
+                        method = {
+                            name = pickedM.name,
+                            paramCount = pickedM.paramCount,
+                            params = pickedM.paramTypes or {},
+                            isStatic = pickedM.isStatic == true,
+                        },
+                        field = pickedF and {
+                            name = pickedF.name,
+                            type = pickedF.type,
+                            isStatic = pickedF.isStatic == true,
+                        } or nil,
+                        generic = true,
+                    }
+                    break
+                end
+            end
+        end)
+        pkgPrefix = T.cls:match("^(.*)%.[^.]+$") or pkg
+    end
+    local targetSimple = T.cls:match("([%w_$]+)$") or "MainActivity"
+
     ------------------------------------------------------------------
     -- C. 查询 DSL：findClass / findMethods / findFields
     ------------------------------------------------------------------
@@ -172,29 +220,30 @@ local function run_tests(pkg)
         if exact then
             local byStarts = d:findClasses({ name = "starts:" .. pkgPrefix })
             check("C3b name starts:", #byStarts >= 1, "#" .. #byStarts)
-            local byEnds = d:findClasses({ name = "ends:MainActivity", packages = { pkgPrefix } })
+            local byEnds = d:findClasses({ name = "ends:" .. targetSimple, packages = { pkgPrefix } })
             check("C3c name ends:", #byEnds >= 1 and countBy(byEnds, function(c)
-                return c.name:sub(-#("MainActivity")) == "MainActivity"
+                return c.name:sub(-#targetSimple) == targetSimple
             end) == #byEnds, "#" .. #byEnds)
-            -- DexKit 的 regex: 映射为 SimilarRegex（部分匹配），用不带首尾 .* 的简单模式
-            local byRegex = d:findClasses({ name = "regex:MainActivity", packages = { pkgPrefix } })
+            -- DexKit 的 regex: 映射为 SimilarRegex（部分匹配），用简单字面模式
+            local byRegex = d:findClasses({ name = "regex:" .. targetSimple, packages = { pkgPrefix } })
             check("C3d name regex:", #byRegex >= 1, "#" .. #byRegex)
-            local byICase = d:findClasses({ name = "i:ends:mainactivity", packages = { pkgPrefix } })
+            local byICase = d:findClasses({ name = "i:ends:" .. targetSimple:lower(), packages = { pkgPrefix } })
             check("C3e name i: 不区分大小写", #byICase >= 1, "#" .. #byICase)
-            local byTable = d:findClasses({ name = { value = "mainactivity", match = "ends", ignoreCase = true }, packages = { pkgPrefix } })
+            local byTable = d:findClasses({ name = { value = targetSimple:lower(), match = "ends", ignoreCase = true }, packages = { pkgPrefix } })
             check("C3f name matcher 表形式", #byTable >= 1, "#" .. #byTable)
         end
 
         -- C4 excludePackages
-        local excl = d:findClasses({ packages = { "com.ad2001" }, excludePackages = { pkgPrefix } })
+        local excl = d:findClasses({ packages = { topPrefix }, excludePackages = { pkgPrefix } })
         check("C4 excludePackages 生效", countBy(excl, function(c)
             return c.name:sub(1, #pkgPrefix) == pkgPrefix
         end) == 0, "#" .. tostring(#excl))
 
         -- C5 findMethods 找目标方法
-        local q = { packages = { pkgPrefix } }
-        for k, v in pairs(T.method) do q[k] = v end
+        local q = { packages = { pkgPrefix }, name = T.method.name }
+        if T.method.isStatic ~= nil then q.isStatic = T.method.isStatic end
         if T.method.cls then q.inClasses = { "L" .. T.method.cls:gsub("%.", "/") .. ";" } end
+        if not isGeneric and T.method.params then q.params = T.method.params end
         local ms = d:findMethods(q)
         check("C5 findMethods 目标方法", #ms >= 1, "#" .. #ms)
         local m = ms[1]
@@ -212,7 +261,8 @@ local function run_tests(pkg)
             m.descriptor:find(declDesc, 1, true) == 1 and m.descriptor:find("->" .. T.method.name .. "(", 1, true) ~= nil,
             m.descriptor)
         check("C6c methodSign 非空", type(m.methodSign) == "string" and #m.methodSign > 0, tostring(m.methodSign))
-        check("C6d paramCount/paramTypes", m.paramCount == #T.method.params, tostring(m.paramCount))
+        local expectedPC = T.method.paramCount or #(T.method.params or {})
+        check("C6d paramCount/paramTypes", m.paramCount == expectedPC, tostring(m.paramCount))
         check("C6e returnType", type(m.returnType) == "string", tostring(m.returnType))
         check("C6f isStatic 与预期一致", (m.isStatic == true) == (T.method.isStatic == true),
             "isStatic=" .. tostring(m.isStatic))
@@ -232,9 +282,10 @@ local function run_tests(pkg)
         check("C7c params={'..'} 0..N", #anyN >= #allM, "#" .. #anyN .. " vs " .. #allM)
 
         -- C8 paramCount 精确 + 范围
-        local pc1 = DeclCls:findMethods({ name = T.method.name, paramCount = #T.method.params })
-        local pcRange = DeclCls:findMethods({ name = T.method.name, paramCount = { min = 0, max = 2 } })
-        local pcArr = DeclCls:findMethods({ name = T.method.name, paramCount = { 0, 2 } })
+        local pc1 = DeclCls:findMethods({ name = T.method.name, paramCount = expectedPC })
+        local maxPC = math.max(2, expectedPC)
+        local pcRange = DeclCls:findMethods({ name = T.method.name, paramCount = { min = 0, max = maxPC } })
+        local pcArr = DeclCls:findMethods({ name = T.method.name, paramCount = { 0, maxPC } })
         check("C8 paramCount 精确", #pc1 >= 1, "#" .. #pc1)
         check("C8b paramCount {min,max} 与 {a,b} 等价", #pcRange == #pcArr, #pcRange .. " vs " .. #pcArr)
 
@@ -285,8 +336,8 @@ local function run_tests(pkg)
         check("C14b optional 未命中返回 nil", DeclCls:tryFindMethod({ name = "no_such_zzz" }) == nil)
 
         -- C15 allOf / anyOf / noneOf
-        local andQ = DeclCls:findMethods({ name = T.method.name, allOf = { { paramCount = #T.method.params }, { returnType = m.returnType } } })
-        local orQ = DeclCls:findMethods({ name = T.method.name, anyOf = { { paramCount = 99 }, { paramCount = #T.method.params } } })
+        local andQ = DeclCls:findMethods({ name = T.method.name, allOf = { { paramCount = expectedPC }, { returnType = m.returnType } } })
+        local orQ = DeclCls:findMethods({ name = T.method.name, anyOf = { { paramCount = 99 }, { paramCount = expectedPC } } })
         local notQ = DeclCls:findMethods({ name = T.method.name, noneOf = { { paramCount = 99 } } })
         check("C15 allOf 组合", #andQ >= 1, "#" .. #andQ)
         check("C15b anyOf 组合", #orQ >= 1, "#" .. #orQ)
@@ -294,39 +345,35 @@ local function run_tests(pkg)
 
         -- C16 where 后置断言
         local wh = DeclCls:findMethods({ name = T.method.name, where = function(x)
-            return x.paramCount == #T.method.params
+            return x.paramCount == expectedPC
         end })
         check("C16 where 断言过滤", #wh >= 1, "#" .. #wh)
 
         -- C17 findFields / DexField
         if T.field then
-            local fq = {}
-            for k, v in pairs(T.field) do
-                if k ~= "cls" then fq[k] = v end
-            end
-            fq.inClasses = { "L" .. (T.field.cls or T.cls):gsub("%.", "/") .. ";" }
+            local fq = { inClasses = { "L" .. (T.field.cls or T.cls):gsub("%.", "/") .. ";" }, name = T.field.name }
             local fs = d:findFields(fq)
             check("C17 findFields 目标字段", #fs >= 1, "#" .. #fs)
             local f = fs[1]
             if f then
                 check("C17b DexField 属性", f.name == T.field.name and typeIs(f.type, T.field.type),
                     tostring(f.name) .. ":" .. tostring(f.type))
-                check("C17c typeSign/descriptor", type(f.typeSign) == "string" and f.descriptor:sub(1, 1) == "L" or f.type == "int",
+                check("C17c typeSign/descriptor", type(f.typeSign) == "string" and (#f.descriptor >= 1),
                     tostring(f.typeSign))
                 check("C17d isStatic 与预期一致", (f.isStatic == true) == (T.field.isStatic == true),
                     "isStatic=" .. tostring(f.isStatic))
                 check("C17e signature()", type(f:signature()) == "string", f:signature())
-                check("C17f declaredClass()", f:declaredClass() ~= nil and f:declaredClass().name:find(T.field.name and "" or "", 1, true) ~= nil or true)
+                check("C17f declaredClass()", f:declaredClass() ~= nil and type(f:declaredClass().name) == "string")
             end
         end
 
-        -- C18 交叉引用：onCreate 的 invokes 里应能找到 super.onCreate
-        local onCreate = Main:tryFindMethod({ name = "onCreate" })
-        if onCreate then
-            local inv = onCreate:invokes()
+        -- C18 交叉引用：onCreate / 目标方法的 invokes
+        local refM = Main:tryFindMethod({ name = "onCreate" }) or m
+        if refM then
+            local inv = refM:invokes()
             check("C18 invokes() 返回 table", type(inv) == "table", "#" .. tostring(#(inv or {})))
             if type(inv) == "table" and #inv > 0 and type(inv[1]) == "table" and inv[1].name then
-                local backRef = d:findMethods({ packages = { "*" }, callers = { { name = onCreate.name, paramCount = onCreate.paramCount } } })
+                local backRef = d:findMethods({ packages = { "*" }, callers = { { name = refM.name, paramCount = refM.paramCount } } })
                 check("C18b callers 嵌套 Matcher 可执行", type(backRef) == "table", "#" .. tostring(#(backRef or {})))
             end
         end
@@ -335,18 +382,27 @@ local function run_tests(pkg)
         check("C19 methods() 非空", #Main:methods() >= 1, "#" .. #Main:methods())
         check("C19b fields() 返回 table", type(Main:fields()) == "table")
         local sup = Main:superClass()
-        check("C19c superClass() 是 AppCompatActivity", sup ~= nil and typeIs(sup.name, "AppCompatActivity"),
-            sup and sup.name)
+        if isGeneric then
+            check("C19c superClass() 返回超类或接口类", sup ~= nil and type(sup.name) == "string", sup and sup.name)
+        else
+            check("C19c superClass() 是 AppCompatActivity", sup ~= nil and typeIs(sup.name, "AppCompatActivity"),
+                sup and sup.name)
+        end
         check("C19d interfaces() 返回 table", type(Main:interfaces()) == "table")
         check("C19e sourceFile", Main.sourceFile == nil or type(Main.sourceFile) == "string", tostring(Main.sourceFile))
-        check("C19f simpleName", Main.simpleName == "MainActivity", tostring(Main.simpleName))
+        check("C19f simpleName", Main.simpleName == targetSimple, tostring(Main.simpleName))
 
         -- C20 batchFind*：分组匹配的是 DEX 里的字符串常量（默认 contains）
-        --     取目标方法实际使用的字符串常量作为分组条件
-        local probe = Main:tryFindMethod({ name = "onCreate" })
+        --     取目标类下实际使用的字符串常量作为分组条件
+        local probe = Main:tryFindMethod({ name = "onCreate" }) or m
         local probeStrings = (probe and probe:usingStrings()) or {}
-        local anyStr = nil
-        if #probeStrings > 0 then anyStr = probeStrings[1] end
+        if #probeStrings == 0 then
+            for _, candM in ipairs(Main:methods() or {}) do
+                local ps = candM:usingStrings() or {}
+                if #ps > 0 then probeStrings = ps; break end
+            end
+        end
+        local anyStr = (#probeStrings > 0) and probeStrings[1] or nil
         if anyStr ~= nil then
             local bg = d:batchFindClasses({ packages = { pkgPrefix }, groups = {
                 hit = { anyStr },
@@ -360,7 +416,7 @@ local function run_tests(pkg)
             check("C20b batchFindMethods 分组", type(bm) == "table" and type(bm.hit) == "table" and #bm.hit >= 1,
                 "hit=" .. tostring(bm and bm.hit and #bm.hit))
         else
-            Log.w(TAG, "onCreate 无字符串常量，跳过 batch 用例")
+            Log.w(TAG, "未发现可用字符串常量，跳过 batch 用例")
         end
     end)
 

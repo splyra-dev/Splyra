@@ -214,7 +214,7 @@ fn mainActivityStringFromZig(
         defer lua.lua_close(L);
         lua.luaL_openlibs(L);
 
-        const script = "return '🔥 [Zig + LuaJIT] Lua 引擎运行成功! 结果: ' .. (1000 + 337)";
+        const script = "return 'Lua 引擎运行成功! 结果: ' .. (1000 + 337)";
         if (lua.luaL_loadstring(L, script) == 0 and lua.lua_pcall(L, 0, 1, 0) == 0) {
             const result_cstr = lua.lua_tolstring(L, -1, null);
             if (result_cstr != null) {

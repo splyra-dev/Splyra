@@ -921,42 +921,52 @@ internal class FloatingOverlay(
 
     private fun detachWindowOnly() {
         pendingWindowAttach = false
-        val prevAct = wmActivityRef?.get()
+        val prevAct = wmActivityRef?.get() ?: attachedActivityRef?.get()
+        val shouldRemoveFromWm = wmAttached || (hostContainer.parent != null && hostContainer.parent !is ViewGroup)
         wmActivityRef = null
-        if (wmAttached) {
-            wmAttached = false
-            if (prevAct != null) {
-                try {
-                    if (hostContainer.isAttachedToWindow) {
-                        prevAct.windowManager.removeViewImmediate(hostContainer)
-                    }
-                } catch (_: Throwable) {
-                }
-            }
+        wmAttached = false
+        if (shouldRemoveFromWm && prevAct != null) {
+            runCatching { prevAct.windowManager.removeViewImmediate(hostContainer) }
         }
         (hostContainer.parent as? ViewGroup)?.removeView(hostContainer)
     }
 
     private fun attachDecorFallback(activity: Activity) {
-        detachWindowOnly()
-        mountMode = MountMode.DECOR
-        hostContainer.setWillNotDraw(false)
-        hostContainer.elevation = dp(uiContext, 24f).toFloat()
-        hostContainer.layoutParams = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-        )
-        val decor = activity.window?.decorView as? ViewGroup ?: return
-        decor.addView(
-            hostContainer,
-            ViewGroup.LayoutParams(
+        try {
+            detachWindowOnly()
+            if (hostContainer.parent != null) {
+                val p = hostContainer.parent
+                if (p is ViewGroup) {
+                    p.removeView(hostContainer)
+                } else {
+                    runCatching { activity.windowManager.removeViewImmediate(hostContainer) }
+                }
+            }
+            if (hostContainer.parent != null) {
+                Log.w("Splyra", "decor fallback skipped: hostContainer still has parent ${hostContainer.parent}")
+                return
+            }
+            mountMode = MountMode.DECOR
+            hostContainer.setWillNotDraw(false)
+            hostContainer.elevation = dp(uiContext, 24f).toFloat()
+            hostContainer.layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
-            ),
-        )
-        hostContainer.bringToFront()
-        applyModeVisibility()
-        hostContainer.post { applyStoredPositions() }
+            )
+            val decor = activity.window?.decorView as? ViewGroup ?: return
+            decor.addView(
+                hostContainer,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            hostContainer.bringToFront()
+            applyModeVisibility()
+            hostContainer.post { applyStoredPositions() }
+        } catch (t: Throwable) {
+            Log.w("Splyra", "decor fallback failed: $t")
+        }
     }
 
     private fun attachWindowNow(activity: Activity) {
@@ -973,7 +983,7 @@ internal class FloatingOverlay(
             return
         }
 
-        if (wmAttached && wmActivityRef?.get() === activity && hostContainer.isAttachedToWindow) {
+        if (wmAttached && wmActivityRef?.get() === activity && (hostContainer.isAttachedToWindow || hostContainer.parent != null)) {
             applyStoredPositions()
             return
         }

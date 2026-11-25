@@ -4,13 +4,34 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-SPLYRA_PATH = "/mnt/aosp/.home/Project/Splyra/splyra"
+
+def _resolve_splyra_path():
+    env_bin = os.environ.get("SPLYRA_BIN")
+    if env_bin and os.path.isfile(env_bin):
+        return env_bin
+    cur = os.path.dirname(os.path.abspath(__file__))
+    for _ in range(6):
+        cand = os.path.join(cur, "splyra")
+        if os.path.isfile(cand):
+            return cand
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    which_bin = shutil.which("splyra")
+    if which_bin:
+        return which_bin
+    raise FileNotFoundError("Cannot locate 'splyra' CLI; set SPLYRA_BIN=/path/to/splyra")
+
+
+SPLYRA_PATH = _resolve_splyra_path()
 loader = importlib.machinery.SourceFileLoader("splyra_mod", SPLYRA_PATH)
 spec = importlib.util.spec_from_loader("splyra_mod", loader)
 splyra = importlib.util.module_from_spec(spec)
@@ -94,7 +115,9 @@ class SplyraCliTests(unittest.TestCase):
         with patch.object(splyra, "setup_adb_forward", return_value=True), \
              patch.object(splyra, "send_lua_eval", side_effect=TimeoutError("timed out")), \
              redirect_stdout(buf):
-            splyra.cmd_eval(args)
+            with self.assertRaises(SystemExit) as cm:
+                splyra.cmd_eval(args)
+            self.assertEqual(cm.exception.code, 1)
         out = buf.getvalue()
         self.assertIn("12s", out)
         self.assertIn("Dex.cached", out)
@@ -111,9 +134,17 @@ class SplyraCliTests(unittest.TestCase):
             no_log=False,
             tag=None,
             clear=False,
+            force=False,
         )
+
+        def fake_shell(*cmd, **kwargs):
+            if cmd[:2] == ("pm", "path"):
+                return ("package:/data/app/com.example.demo/base.apk", "")
+            return ("Events injected: 1", "")
+
         buf = io.StringIO()
-        with patch.object(splyra, "adb_shell_argv", return_value=("", "")), \
+        with patch.object(splyra, "adb_shell_argv", side_effect=fake_shell), \
+             patch.object(splyra, "get_module_info", return_value={"api_version": 102, "scope": ["com.example.demo"]}), \
              patch.object(splyra.subprocess, "Popen", return_value=fake_proc), \
              redirect_stdout(buf):
             splyra.cmd_run(args)
@@ -263,6 +294,94 @@ class SplyraCliTests(unittest.TestCase):
         parsed3 = pyjson.loads(buf3.getvalue())
         self.assertFalse(parsed3["ok"])
         self.assertEqual(parsed3["summary"]["fail"], 1)
+
+    def test_validate_target_package_guards_and_force(self):
+        # Uninstalled package aborts before force-stop/push
+        with patch.object(splyra, "adb_shell_argv", return_value=("", "")):
+            with self.assertRaises(SystemExit) as cm:
+                splyra.validate_target_package("com.nonexistent.app")
+            self.assertEqual(cm.exception.code, 1)
+
+        # Installed but unscoped package aborts unless --force
+        with patch.object(splyra, "adb_shell_argv", return_value=("package:/data/app/base.apk", "")), \
+             patch.object(splyra, "get_module_info", return_value={"api_version": 102, "scope": ["com.other.app"]}):
+            with self.assertRaises(SystemExit) as cm2:
+                splyra.validate_target_package("com.unscoped.app", force=False)
+            self.assertEqual(cm2.exception.code, 1)
+            splyra.validate_target_package("com.unscoped.app", force=True)
+
+        # monkey aborted causes non-zero exit in cmd_run
+        args = argparse.Namespace(
+            package="com.example.demo",
+            script=None,
+            reload=False,
+            no_clear=True,
+            no_log=True,
+            tag=None,
+            clear=False,
+            force=False,
+        )
+
+        def fake_shell(*cmd, **kwargs):
+            if cmd[:2] == ("pm", "path"):
+                return ("package:/data/app/com.example.demo/base.apk", "")
+            if cmd[0] == "monkey":
+                return ("** No activities found to run, monkey aborted.", "")
+            return ("", "")
+
+        with patch.object(splyra, "adb_shell_argv", side_effect=fake_shell), \
+             patch.object(splyra, "get_module_info", return_value={"api_version": 102, "scope": ["com.example.demo"]}):
+            with self.assertRaises(SystemExit) as cm3:
+                splyra.cmd_run(args)
+            self.assertEqual(cm3.exception.code, 1)
+
+    def test_reload_reports_unsupported_and_guidance(self):
+        stderr_buf = io.StringIO()
+        with patch.object(splyra, "send_module_broadcast",
+                          return_value="UNSUPPORTED: com.example.demo=UNSUPPORTED (Hot reload with native libraries is supported only for stale targets)"), \
+             patch.object(sys, "stderr", stderr_buf):
+            ok = splyra.cmd_reload(argparse.Namespace(package="com.example.demo", script="a.lua"))
+        self.assertFalse(ok)
+        self.assertIn("eval -p com.example.demo -f", stderr_buf.getvalue())
+
+        with patch.object(splyra, "send_module_broadcast", return_value="SUCCESS: Hot reloaded com.example.demo=SUCCEEDED"):
+            self.assertTrue(splyra.cmd_reload(argparse.Namespace(package="com.example.demo")))
+
+    def test_non_json_exit_codes(self):
+        # eval Lua error (status=1) exits 1
+        with patch.object(splyra, "setup_adb_forward", return_value=True), \
+             patch.object(splyra, "send_lua_eval", return_value=(1, "attempt to call nil")):
+            with self.assertRaises(SystemExit) as cm:
+                splyra.cmd_eval(argparse.Namespace(port=27042, package="com.example.demo", file=None, code="nope()", timeout=5.0, json=False))
+            self.assertEqual(cm.exception.code, 1)
+
+        # eval missing -f file exits 1
+        with patch.object(splyra, "setup_adb_forward", return_value=True):
+            with self.assertRaises(SystemExit) as cm2:
+                splyra.cmd_eval(argparse.Namespace(port=27042, package="com.example.demo", file="/tmp/definitely_missing_splyra.lua", code=None, timeout=5.0, json=False))
+            self.assertEqual(cm2.exception.code, 1)
+
+        # push missing script returns False
+        self.assertFalse(splyra.cmd_push(argparse.Namespace(script="/tmp/definitely_missing_splyra.lua")))
+
+    def test_abi_auto_detect_and_conflict_guard(self):
+        # 32-bit target auto-selected
+        with patch.object(splyra, "detect_target_arch", return_value="32"):
+            self.assertEqual(splyra.resolve_bytecode_arch("com.target.game", explicit_arch=None), "32")
+
+        # Explicit --arch 32 conflicts with 64-bit target
+        with patch.object(splyra, "detect_target_arch", return_value="64"):
+            with self.assertRaises(SystemExit) as cm:
+                splyra.resolve_bytecode_arch("com.example.demo", explicit_arch="32", force=False)
+            self.assertEqual(cm.exception.code, 1)
+            self.assertEqual(splyra.resolve_bytecode_arch("com.example.demo", explicit_arch="32", force=True), "32")
+
+        # Precompiled 32-bit bytecode (FR2=0) conflicts with 64-bit target
+        bc32 = b"\x1bLJ\x02\x02"
+        with patch.object(splyra, "detect_target_arch", return_value="64"):
+            with self.assertRaises(SystemExit) as cm2:
+                splyra.resolve_bytecode_arch("com.example.demo", precompiled_bytes=bc32, force=False)
+            self.assertEqual(cm2.exception.code, 1)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@
                 <action android:name="com.kulipai.splyra.ACTION_INFO" />
                 <action android:name="com.kulipai.splyra.ACTION_RELOAD" />
                 <action android:name="com.kulipai.splyra.ACTION_SCOPE" />
+                <action android:name="com.kulipai.splyra.ACTION_SCRIPT" />
             </intent-filter>
         </receiver>
     </application>
