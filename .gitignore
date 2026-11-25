@@ -22,4 +22,9 @@ __pycache__/
 
 debug.lua
 
-doc/
+# 发布产物（APK / mapping / 原生符号）不入库
+/app/release/
+/app/build/outputs/apk/release/
+
+# Lua 字节码为本地编译产物
+*.luac
