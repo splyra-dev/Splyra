@@ -1,0 +1,875 @@
+# Splyra Lua API 参考手册
+
+本文档覆盖 Splyra 引擎（`Native.VERSION == 0.5`）全部全局函数、内置模块（`Native`、`Log`、`Sys`、`Il2Cpp`、`Java`、`Ui`、`Dex`、`Json`、`Crypto`、`Fs`）、核心对象方法及 `splyra` 命令行用法。
+
+---
+
+## 目录
+
+- [1. 快速开始与脚本生命周期](#1-快速开始与脚本生命周期)
+- [2. splyra 命令行工具](#2-splyra-命令行工具)
+- [3. 全局函数](#3-全局函数)
+  - [3.1 `dump(value, [opts_or_depth])`](#dumpvalue-opts_or_depth---string)
+- [4. Native 模块 (`require("Native")`)](#4-native-模块-requirenative)
+  - [4.1 模块与地址解析](#41-模块与地址解析)
+  - [4.2 Hook、Attach、GOT Hook 与主动调用](#42-hookattachgot-hook-与主动调用)
+  - [4.3 内存读写、权限、扫描与 Patch](#43-内存读写权限扫描与-patch)
+  - [4.4 Ptr 对象](#44-ptr-对象)
+  - [4.5 Module 对象](#45-module-对象)
+  - [4.6 HookHandle 对象](#46-hookhandle-对象)
+  - [4.7 AttachArgs / AttachCtx / AttachRetval 对象](#47-attachargs--attachctx--attachretval-对象)
+  - [4.8 MemoryPatch 对象](#48-memorypatch-对象)
+  - [4.9 ResolvedAddr 对象](#49-resolvedaddr-对象)
+- [5. Log 模块 (`require("Log")`)](#5-log-模块-requirelog)
+- [6. Sys 模块 (`require("Sys")`)](#6-sys-模块-requiresys)
+- [7. Il2Cpp 模块 (`require("Il2Cpp")`)](#7-il2cpp-模块-requireil2cpp)
+  - [7.1 初始化、转储与全局查找](#71-初始化转储与全局查找)
+  - [7.2 Class / Image / Field / Object 对象](#72-class--image--field--object-对象)
+  - [7.3 Method 快捷补丁、Mock、Tracing 与调用](#73-method-快捷补丁mocktracing-与调用)
+- [8. Java 模块 (`require("Java")`)](#8-java-模块-requirejava)
+  - [8.1 黄金铁律（`.` 与 `:`）与核心模型](#81-黄金铁律-与-与核心模型)
+  - [8.2 查找类、构造、读写与 Luaj++ 糖衣](#82-查找类构造读写与-luaj-糖衣)
+  - [8.3 LibXposed API 102 Hook、重载与反内联](#83-libxposed-api-102-hook重载与反内联)
+  - [8.4 工具函数（数组、Proxy、调用栈、上下文）](#84-工具函数数组proxy调用栈上下文)
+  - [8.5 JavaClass / JavaMethod / JavaField / JavaInstance 与 HookHandle 参考](#85-javaclass--javamethod--javafield--javainstance-与-hookhandle-参考)
+  - [8.6 高级模糊反射与继承链检索 (findMethod / findField / findConstructor)](#86-高级模糊反射与继承链检索-findmethod--findfield--findconstructor)
+- [9. Ui 模块 (`require("Ui")`)](#9-ui-模块--零权限悬浮球与折叠面板-dsl)
+  - [9.1 悬浮窗容器与定制 (`Ui.Overlay` / `Ui.Window`)](#91-悬浮窗容器与定制-uioverlay--uiwindow)
+  - [9.2 响应式状态、布局控件与修饰器](#92-响应式状态布局控件与修饰器)
+  - [9.3 逆向专用组件、表声明逃生舱与快捷键急救](#93-逆向专用组件表声明逃生舱与快捷键急救)
+- [10. Dex 模块 (`require("Dex")` / `Java.dex`)](#10-dex-模块-requiredex--javadex)
+  - [10.1 惰性加载、会话管理、内存 DEX 与版本感知缓存](#101-惰性加载会话管理内存-dex-与版本感知缓存)
+  - [10.2 查询条件 DSL (`findClass` / `findMethod` / `findField` / `batchFind*`)](#102-查询条件-dsl-findclass--findmethod--findfield--batchfind)
+  - [10.3 `DexClass` / `DexMethod` / `DexField` 结果对象与交叉引用](#103-dexclass--dexmethod--dexfield-结果对象与交叉引用)
+- [11. 内置实用工具模块与自省扩展 (`Json` / `Crypto` / `Fs` / `Native.hookRegisterNatives`)](#11-内置实用工具模块与自省扩展-json--crypto--fs--nativehookregisternatives)
+  - [11.1 `Json` 模块 (`require("Json")`)](#111-json-模块-requirejson)
+  - [11.2 `Crypto` 模块 (`require("Crypto")`)](#112-crypto-模块-requirecrypto)
+  - [11.3 `Fs` 模块 (`require("Fs")`)](#113-fs-模块-requirefs)
+  - [11.4 `Native.hookRegisterNatives([cb], [opts])`](#114-nativehookregisternativescb-opts)
+  - [11.5 自省、Smali 反汇编与交叉引用扩展](#115-自省smali-反汇编与交叉引用扩展)
+  - [11.6 CLI 结构化输出 (`--json`)](#116-cli-结构化输出---json)
+
+---
+
+## 1. 快速开始与脚本生命周期
+
+Splyra 对应 LibXposed API 102 将 Native 与 Java 入口按实际加载阶段彻底拆开，按需定义对应全局回调即可：
+
+| 入口回调 | 触发时机 | 参数 | 典型用途 |
+| :--- | :--- | :--- | :--- |
+| `onNativeInit()` | `onModuleLoaded`（进程最早阶段） | 无 | `Native.onLoad`、`Native.hook`、`Il2Cpp.perform` |
+| `onPackageLoaded(param)` | 主包 `onPackageLoaded`（默认 ClassLoader 已就绪、`AppComponentFactory` 之前，仅主包触发一次） | `{ packageName, isFirstPackage, defaultClassLoader, classLoader, appInfo }` | 壳/自定义 `AppComponentFactory` 拦截、早期系统类 Hook |
+| `onPackageReady(param)` | 主包 `onPackageReady`（应用最终 `ClassLoader` 已就绪，仅主包触发一次；副包/插件包如 MIUI `contentcatcher` 走可选 `onSubPackageReady`） | `{ packageName, isFirstPackage, classLoader, defaultClassLoader, appInfo, appComponentFactory }` | **最常用 Java Hook 主入口**，直接 `Java.use(...)` 无需 `Java.perform` 或手写 `isFirstPackage` 判断 |
+| `onApplicationCreate(app)` | `Application.onCreate()` 执行后 | `app`（`JavaInstance`） | 读取 `Context`/资源、初始化 UI 悬浮窗 |
+| `onSystemServerStarting(param)` | `onSystemServerStarting`（仅系统进程） | `{ packageName = "android", classLoader }` | `system_server` 服务层 Hook |
+
+```lua
+local Native = require("Native")
+local Java = require("Java")
+local Log = require("Log")
+
+-- Native 阶段入口
+function onNativeInit()
+    Native.onLoad("libtarget.so", function(mod)
+        mod:hook("check", "int (*)(void*)", function(orig, arg)
+            return 1
+        end)
+    end)
+end
+
+-- Java 阶段入口（ClassLoader 已就绪，无需 Java.perform 包装，也无需判断 isFirstPackage）
+function onPackageReady(param)
+    local User = Java.use("com.game.UserInfo")
+    User.isVip:replaceReturn(true)
+end
+```
+
+- 全局 `print(...)` 已重绑定：同时输出到 Android Logcat（Tag `Splyra`）以及当前 REPL 会话输出，并在内部开启 `libc` 防递归守卫。
+- 脚本若在加载阶段或 `onNativeInit()` 中发生报错，错误信息可通过 `Sys.lastError()` 读取，且进入 `./splyra repl` 时会自动提示。
+
+---
+
+## 2. splyra 命令行工具
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `./splyra -p 0x8 -l debug.lua` | 推送脚本到按包隔离的 `/data/local/tmp/splyra_<pkg>.lua`（未指定按包脚本时回退 `/data/local/tmp/a.lua`），强停并拉起目标，持续监听 `Splyra` 日志 |
+| `./splyra -p 0x8 -l debug.lua -r` | 推送脚本并触发 LSPosed API 102 热重载（不杀 App） |
+| `./splyra repl -p 0x8` | 通过按进程隔离的抽象域 Unix 套接字 `@splyra_ipc_<processName>` 连接交互式 LuaJIT REPL（无 `-p` 时回退主进程全局 `@splyra_repl`；彻底不监听 TCP `27042` 以避开反 Frida 端口检测） |
+| `./splyra repl -p 0x8 -l lua/test_0x8.lua` | 推脚本、重启目标并进入交互式 REPL，同时实时滚动打印后台 Logcat |
+| `./splyra repl --no-log` | 进入 REPL 但关闭后台实时日志输出 |
+| `./splyra eval -p 0x8 "return require('Sys').pid()"` | 按包 IPC 向指定运行中目标进程发送 Lua 表达式求值并打印结果（也可 `./splyra -e "..."`） |
+| `./splyra eval -p 0x8 -f lua/test_selfcheck.lua` | 单次执行本地 Lua 文件并回显输出 |
+| `./splyra log -c -t Splyra` | 清空缓冲区并监听指定 Tag 日志 |
+| `./splyra scope list` / `scope add <pkg>` | 查看或申请将包名加入 LSPosed 模块作用域 |
+| `./splyra info` | 查看模块版本、作用域及运行中的目标进程 |
+
+REPL 内置指令：`.file <path>`（加载本地脚本执行）、`.log [n]`（查看最近 `n` 条日志）、`.reload [pkg]`（热重载）、`.help`、`.exit`。
+
+---
+
+## 3. 全局函数
+
+### `dump(value, [opts_or_depth]) -> string`
+将任意 Lua 值（table、数组、嵌套表、`Module`、`Ptr`、字符串等）格式化为带缩进、键排序及循环引用检测的字符串。
+- `opts_or_depth`：传数字表示最大递归深度（默认 `6`），或传配置表 `{ depth = 4, indent = 2 }`。
+
+```lua
+local s = dump({ a = 1, arr = { 10, 20, 30 }, mod = Native.module("libc.so") })
+print(s)
+```
+
+---
+
+## 4. Native 模块 (`require("Native")`)
+
+`Native.VERSION` 当前为 `0.5`。
+
+### 4.1 模块与地址解析
+
+| 函数 | 说明 | 返回值 |
+| :--- | :--- | :--- |
+| `Native.onLoad(pattern, cb, [immediate=true])` | 监听动态库加载，回调签名 `cb(mod)`。`immediate=true` 时若目标库已在内存中会立即触发一次回调 | 无 |
+| `Native.module(name)` | 按后缀或文件名查找已加载模块 | `Module \| nil` |
+| `Native.modules([filter])` | 枚举进程内已加载 ELF 模块（按路径子串可选过滤） | `Module[]` |
+| `Native.base(name, [offset])` | 获取模块基址并可选加上偏移 | `Ptr \| nil` |
+| `Native.maps([filter])` | 解析 `/proc/self/maps`（可选路径子串过滤） | `MapEntry[]`（含 `start`, `endAddr`, `size`, `perms`, `path`） |
+| `Native.symbol(mod_or_handle_or_nil, sym)` | 统一符号解析（缓存句柄 -> `dlopen(RTLD_NOLOAD)` -> 纯内存 ELF 符号表）；`Native.dlsym` 为兼容别名 | `Ptr \| nil` |
+| `Native.dlopen(name, [noload=true])` | 获取缓存或 Bionic `soinfo` 不透明句柄（仅用于传给 `dlsym`，非内存地址） | `userdata \| nil` |
+| `Native.resolve(addr)` | 通过 `dladdr` + `maps` 反查代码地址所属模块、偏移和符号 | `ResolvedAddr \| nil` |
+| `Native.ptr(addr)` | 将整数、十六进制字符串 `"0x..."`、cdata 等包装为 `Ptr` 对象 | `Ptr` |
+
+### 4.2 Hook、Attach、GOT Hook 与主动调用
+
+| 函数 | 说明 | 返回值 |
+| :--- | :--- | :--- |
+| `Native.hook(target, sig, fake, [guard_libc])` | 签名式替换 Hook；`fake(orig, ...args)` 中不调 `orig` 即完全替换原函数 | `HookHandle` |
+| `Native.hook(mod_name, sym, sig, fake, [guard_libc])` | 直接指定模块名与符号名安装签名 Hook | `HookHandle` |
+| `Native.attach(target, opts_or_fn, [guard_libc])` | 无签名 Frida 风格 Hook；`opts = { onEnter = fn(args, ctx), onLeave = fn(retval, ctx) }`，或直接传单个函数简写 `onEnter`。**原函数在全局 Lua 锁外执行**（支持 `arm64` / `x86_64`） | `HookHandle` |
+| `Native.attach(mod_name, sym, opts_or_fn, [guard_libc])` | 按模块名 + 符号名安装 `attach` | `HookHandle` |
+| `Native.gotHook(mod_name, sym, sig, fake, [guard_libc])` | 单模块 PLT/GOT Hook：仅改写目标模块自身的 `.got`/`.got.plt` 槽位，不修改目标函数 `.text` 代码段 | `HookHandle` |
+| `Native.hooks()` | 枚举当前所有活跃的 `"hook"` / `"attach"` / `"got"` 槽位（含 `type`, `slot`, `target`, `enabled` 等） | `table[]` |
+| `Native.call(target, sig, ...args)` | 单次主动调用原生函数；参数中若传入 `Ptr` 对象会自动转为 C 指针 | 原生返回值 |
+| `Native.call(mod_name, sym, sig, ...args)` | 按模块名 + 符号名直接调用原生函数 | 原生返回值 |
+| `Native.fn(target, sig)` / `Native.fn(mod_name, sym, sig)` | 缓存 `ffi.cast` 签名并返回可高频复用的 Lua 函数 | `function` |
+
+> 说明：`guard_libc` 省略时自动识别目标是否位于 `libc.so`；为 `true` 时会启用线程级防递归守卫，避免日志/FFI 内部调用 `strcmp`、`fopen` 等触发死循环。
+
+### 4.3 内存读写、权限、扫描与 Patch
+
+以下函数也可直接在 `Ptr` 实例上以冒号链式调用（`addr` 参数可为 `Ptr`、`number`、`"0x..."`、cdata 等）：
+
+- **安全读取**（先检查映射与可读权限）：
+  - `Native.readU8(addr)` / `readU16` / `readU32` / `readU64`
+  - `Native.readS32(addr)` / `readS64` / `readFloat` / `readDouble`
+  - `Native.readPtr(addr) -> Ptr | nil`
+  - `Native.readBytes(addr, len) -> string | nil`（二进制 Lua string）
+  - `Native.readCString(addr, [max_len=512]) -> string | nil`
+- **安全写入与页保护**（`write*` 写入代码页时会自动临时 `mprotect` 加写权限并刷新指令缓存）：
+  - `Native.writeU8(addr, val)` / `writeU16` / `writeU32` / `writeU64` / `writeFloat` / `writeDouble` -> `boolean`
+  - `Native.writeBytes(addr, bytes_str) -> boolean`
+  - `Native.protect(addr, len, prot) -> boolean`（`prot` 支持 `"rwx"`/`"rx"` 字符串或整数掩码）
+- **Patch 工具**（所有快捷/十六进制 Patch 方法默认**立即生效**，并统一返回可随时 `:restore()` / `:modify()` 的 `MemoryPatch`）：
+  - `Native.patchBytes(addr, bytes_str, [autoApply=true]) -> MemoryPatch | nil`（传 `autoApply = false` 可仅构造未应用补丁，稍后手动调 `:modify()` 或交给默认关闭的 `Ui.HookSwitch` 控制）
+  - `Native.patchHex(addr, "90 90 ...", [autoApply=true]) -> MemoryPatch | nil`（默认立即应用，传 `autoApply = false` 可延迟生效）
+  - `Native.nop(addr, [count=1]) -> MemoryPatch | nil`（立即应用对应架构 `NOP` 指令）
+  - `Native.retBool(addr, [val=true]) -> MemoryPatch | nil`（立即应用返回 `true`/`false` 指令）
+  - `Native.retInt(addr, val) -> MemoryPatch | nil`（立即应用返回整数指令；ARM32/Thumb 支持 `0..255`，ARM64 支持 32 位立即数）
+- **特征码扫描**：
+  - `Native.scan("libfoo.so", "FF 03 ?? D1")`：扫描模块内首个 IDA 风格特征码匹配 -> `Ptr | nil`
+  - `Native.scan(ptr, size, "FF 03 ?? D1")`：扫描指定区间首个匹配 -> `Ptr | nil`
+  - `Native.scanAll("libfoo.so", "FF 03 ?? D1")`：返回模块内全部匹配 -> `Ptr[]`
+  - `Native.scanMask(ptr, size, bytes, mask)`：按字节串 + 掩码（如 `"\x48\x8b\x00\x10"`, `"xx?x"`）扫描 -> `Ptr | nil`
+
+### 4.4 `Ptr` 对象
+
+- **运算符**：
+  - `ptr + offset` / `offset + ptr` -> 新 `Ptr`
+  - `ptr - offset` -> 新 `Ptr`；`ptr1 - ptr2` -> 有符号差值整数
+  - `ptr1 == ptr2` -> 比较地址是否相等
+  - `tostring(ptr)` -> `"0x..."`
+- **常用方法**：
+  - `ptr:offset(off)`、`ptr:addr()`、`ptr:toInt()`、`ptr:isNull()`
+  - `ptr:readU8()` ... `ptr:readCString([max])`、`ptr:writeU8(v)` ... `ptr:writeBytes(s)`、`ptr:protect(len, prot)`
+  - `ptr:patchBytes(s, [autoApply=true])`、`ptr:patchHex(hex, [autoApply=true])`、`ptr:nop([count])`、`ptr:retBool([val])`、`ptr:retInt(val)`
+  - `ptr:scan(size, pattern)`、`ptr:scanMask(size, bytes, mask)`
+  - `ptr:hook(sig, fake, [guard])`、`ptr:attach(opts_or_fn, [guard])`
+  - `ptr:call(sig, ...args)`、`ptr:fn(sig)`
+  - `ptr:hex([len=64])`（等价于 `Log.hex(ptr, len)`）
+
+### 4.5 `Module` 对象
+
+- **属性字段**：`mod.name`（文件名）、`mod.path`（完整路径）、`mod.base`（`Ptr | nil`）、`mod.endAddr`（`Ptr | nil`）、`mod.size`（字节数）、`mod.handle`（linker 缓存句柄，可能为 `nil`）
+- **方法**：
+  - `mod:offset(off)` -> `mod.base + off`
+  - `mod:symbol(sym_name)` -> `Ptr | nil`
+  - `mod:exports([filter])` -> `{ { name, addr, size }, ... }`
+  - `mod:imports([filter])` -> `{ { name, got, target }, ... }`
+  - `mod:maps()` -> 该模块在 `/proc/self/maps` 中的映射段数组
+  - `mod:scan(pattern)` / `mod:scanAll(pattern)`
+  - `mod:hook(sym_or_off_or_ptr, sig, fake, [guard])`
+  - `mod:attach(sym_or_off_or_ptr, opts_or_fn, [guard])`
+  - `mod:gotHook(sym_name, sig, fake, [guard])`
+  - `mod:call(sym_or_off_or_ptr, sig, ...args)`
+  - `mod:fn(sym_or_off_or_ptr, sig)`
+
+### 4.6 `HookHandle` 对象
+
+Splyra 全端（`Native` 的 `hook`/`attach`/`gotHook`、`Il2Cpp` 的 `mock`/`hookVTable`/`observe`/`trace`、`Java` 的 `hook`/`replaceReturn`/`nop`/`hookAll`）统一遵循同一套 `HookHandle` 契约，均可直接传给 `Ui.HookSwitch`：
+- `h:enable([bool])`：不传参或传 `nil` 返回当前是否生效；传 `false` 临时摘除/旁路，传 `true` 重新激活（若已 `unhook()` 返回 `false`）
+- `h:unhook() -> boolean`：永久解除钩子并释放槽位与引用
+- `h:isEnabled() -> boolean`：返回是否处于激活态（未 `unhook` 且已启用）
+- `h:isUnhooked() -> boolean`：返回是否已被永久摘除
+
+### 4.7 `AttachArgs` / `AttachCtx` / `AttachRetval` 对象
+
+> **注意（下标规则）**：`AttachArgs` 的寄存器/栈索引采用 **0 起始下标**（`args[0] .. args[15]` 对应 ARM64 `X0..X7` / `Q0..Q7` 与栈参；实例方法若未声明为 `static`，通常 `args[0]` 为 `this` 指针）。
+
+在 `Native.attach(target, { onEnter = function(args, ctx) ... end, onLeave = function(retval, ctx) ... end })` 中使用：
+- **`args`（仅在 `onEnter` 期间有效）**：
+  - `args[0] .. args[15]`：读取参数寄存器与栈上参数，返回 `Ptr`（空指针返回 `0x0`）
+  - `args[i] = val`（或 `args:set(i, val)`）：在进入原函数前改写参数（支持 `Ptr`、`number`、`boolean`）
+  - `args:get(i)`：同 `args[i]`
+  - `args:getFloat(i)` / `args:getDouble(i)`：读取浮点参数寄存器（`q0..q7` / `xmm0..xmm7`）
+  - `args:setFloat(i, val)` / `args:setDouble(i, val)`：在进入原函数前修改浮点参数寄存器
+  - `args:cstr(i)`：高速读取参数指向的 C 字符串（仅用 `msync` 按页校验，适合 `strcmp` 等高频 Hook）
+- **`ctx`（单次调用在 `onEnter` 与 `onLeave` 间共享）**：
+  - 任意自定义字段（如 `ctx.buf = args[1]`）
+  - `ctx.returnAddress`：调用者返回地址 `Ptr`
+  - `ctx:backtrace([max=16])`（仅 `onEnter` 内有效）：基于调用者 `LR + FP` 回溯完整调用链
+  - `ctx:skip([retval=0])`（仅 `onEnter` 内有效）：跳过原函数执行并直接以指定值返回（若同时定义了 `onLeave`，会先走 `onLeave`）
+- **`retval`（仅在 `onLeave` 期间有效可修改）**：
+  - `retval:replace(val)`：篡改整数/指针返回值寄存器
+  - `retval:replaceFloat(val)` / `retval:replaceDouble(val)`：篡改单/双精度浮点返回值寄存器（`s0`/`d0` 或 `xmm0`）
+  - `retval:toPtr()`、`retval:toInt()`、`retval:toInt32()`（有符号 32 位转换）、`retval:toFloat()`、`retval:toDouble()`、`retval:isNull()`、`retval:addr()`
+  - `retval:readCString()`、`retval:hex([len=64])`
+
+### 4.8 `MemoryPatch` 对象
+
+- `p:modify() -> boolean`：应用补丁
+- `p:restore() -> boolean`：还原原始字节
+- `p:isApplied() -> boolean`：是否已应用
+
+### 4.9 `ResolvedAddr` 对象
+
+- 字段：`addr`（`Ptr`）、`module`、`path`、`base`（`Ptr | nil`）、`offset`、`symbol`、`symbolOffset`、`text`
+- `tostring(resolved)` 返回 `text`
+
+---
+
+## 5. Log 模块 (`require("Log")`)
+
+所有输出方法内部自带 `libc` 防递归守卫，并同时同步到 Logcat 与 REPL：
+
+| 函数 | 说明 |
+| :--- | :--- |
+| `Log.v(...)` / `Log.d(...)` / `Log.i(...)` / `Log.w(...)` / `Log.e(...)` | 按对应日志等级输出多参数（自动 `tostring`，空格拼接） |
+| `Log.setTag(tag)` / `Log.getTag()` | 设置/读取当前 Logcat Tag（长度 `1..63`，默认 `"Splyra"`） |
+| `Log.getFile()` | 返回当前正在实时写入的会话日志文件路径（未启用或已关闭时返回 `nil`） |
+| `Log.setFile(path_or_false)` | 手动切换日志输出文件路径，或传 `false`/`nil` 关闭本地文件写入 |
+| `Log.dump(val, [opts_or_depth])` | 调用全局 `dump()` 并以 Debug 级别打印 |
+| `Log.hex(ptr_or_bytes, [len=64])` / `Log.hexdump(...)` | 打印 16 字节/行经典 Hex + ASCII 转储（支持内存指针或 Lua 字节串，安全校验不可读地址） |
+| `Log.hexString(ptr_or_bytes, [len=64])` | 仅返回格式化后的 hexdump 字符串（不自动打印），读取失败返回 `nil` |
+
+> **自动会话日志持久化**：每次注入目标应用运行后，Splyra 会在宿主应用首次获取到 `Application` 时自动创建独立会话日志文件（无需额外存储权限，优先保存至 `/sdcard/Android/media/<pkg>/splyra_logs/YYYYMMDD_HHMMSS_pid<PID>.log` 方便系统/MT 文件管理器直接浏览，不可写时回退 `/sdcard/Android/data/<pkg>/files/splyra_logs/`）。底层直接通过 Linux 系统调用实时落盘（防闪退丢日志且免疫 `libc.so` Hook 递归），并自动按时间顺序回放 `Application` 初始化前的早启动日志；单目录最多保留最近 `30` 份历史日志，单文件上限 `16 MB`。
+
+---
+
+## 6. Sys 模块 (`require("Sys")`)
+
+| 函数 | 说明 | 返回值 |
+| :--- | :--- | :--- |
+| `Sys.os()` | 操作系统名（`"android"` / `"linux"`） | `string` |
+| `Sys.arch()` | Frida 风格架构名（`"arm64"` / `"arm"` / `"x64"` / `"ia32"`） | `string` |
+| `Sys.abi()` | Android ABI 名（`"arm64-v8a"` / `"armeabi-v7a"` / `"x86_64"` / `"x86"`） | `string` |
+| `Sys.pointerSize()` / `Sys.pageSize()` | 指针字节宽度（`8`/`4`）与系统页大小 | `integer` |
+| `Sys.pid()` / `Sys.tid()` / `Sys.uid()` | 当前进程 PID、当前线程 TID、UID | `integer` |
+| `Sys.processName()` | 进程名（优先 `/proc/self/cmdline`，早期启动阶段自动回退到 Xposed `param.processName`） | `string` |
+| `Sys.packageName()` | 主包名（去掉 `:subproc` 后缀） | `string` |
+| `Sys.sdkInt()` | Android SDK API 版本号（宿主机返回 `0`） | `integer` |
+| `Sys.prop(key, [default=""])` | 读取 Android 系统属性（`__system_property_get`） | `string` |
+| `Sys.getenv(name)` | 读取环境变量 | `string \| nil` |
+| `Sys.timeMs()` | 单调递增时钟毫秒数（`CLOCK_MONOTONIC`） | `integer` |
+| `Sys.sleep(ms)` | 当前线程阻塞休眠（会持有当前锁，延时逻辑优先用 `Sys.async`） | 无 |
+| `Sys.async(fn, [delay_ms=0])` | 在独立 Bionic 后台线程延时后加锁执行 `fn()`（也可用 `Sys.setTimeout` 别名） | `boolean` |
+| `Sys.onMain(fn)` | 通过 `Looper.getMainLooper()` 投递到 Android 主线程执行 | `boolean`（失败返回 `false, err`） |
+| `Sys.backtrace([max=16])` | 基于当前线程 FP 链回溯调用栈 | `ResolvedAddr[]` |
+| `Sys.lastError()` | 获取最近一次启动脚本 / `onNativeInit()` 的报错信息 | `string \| nil` |
+
+---
+
+## 7. Il2Cpp 模块 (`require("Il2Cpp")`)
+
+纯 Zig 实现的无侵入 Unity IL2CPP 运行时分析、一键静态/动态篡改、Metadata/C# 头文件转储与实例扫描模块（支持 Unity 2018 – Unity 6，符号查找优先走纯内存 ELF `.dynsym`/`.symtab` 解析以绕过 linker namespace 限制）。
+
+```lua
+local Il2Cpp = require("Il2Cpp")
+local Log = require("Log")
+
+Il2Cpp.perform(function()
+    -- 1. 导出内存解密后的 global-metadata.dat 与 dump.cs
+    Il2Cpp.dumpMetadata("/data/local/tmp/global-metadata.dat")
+    Il2Cpp.dumpCs("/data/local/tmp/dump.cs")
+
+    -- 2. 查找类、查看返回枚举可能值、动态/静态一键改返回值
+    local cls = Il2Cpp.class("Game", "PlayerStats")
+    local m = cls:method("GetGold")
+    m:mock(999999) -- 不改 .text，动态替换返回值
+
+    -- 3. 扫描活跃托管实例并读取/调用成员
+    for _, inst in ipairs(cls:instances(10)) do
+        Log.i("gold=", inst:get("gold"), "name=", inst:get("playerName"))
+        inst:call("AddGold", 100)
+    end
+end)
+```
+
+### 7.1 初始化、转储与全局查找
+
+| 函数 | 说明 | 返回值 |
+| :--- | :--- | :--- |
+| `Il2Cpp.perform(fn, [opts_or_lib])` | 自动等待 `libil2cpp.so` 加载与 RootDomain 就绪后再异步执行 `fn()`；若已就绪则同步立即执行。`opts` 可传 `{ lib = "libil2cpp.so", timeoutMs = 30000 }` | 无（同步命中时透传 `fn()` 返回值） |
+| `Il2Cpp.init([lib_name="libil2cpp.so"])` | 立即解析 `il2cpp_*` API 并检测 Domain 是否就绪（传 `"self"` 可解析当前进程导出符号） | `boolean` |
+| `Il2Cpp.isReady()` | 当前是否已绑定就绪的 IL2CPP 运行时 | `boolean` |
+| `Il2Cpp.modBase()` | 返回 `libil2cpp.so` 基址 | `Ptr \| nil` |
+| `Il2Cpp.assemblies()` | 枚举所有已加载程序集（`Image` 对象数组） | `Image[]` |
+| `Il2Cpp.image(name)` | 按镜像名查找（自动忽略 `.dll` 后缀与大小写，如 `"Assembly-CSharp"`） | `Image \| nil` |
+| `Il2Cpp.class(ns_or_name, [name], [image_name])` | 查找类：支持 `Il2Cpp.class("Game.Player")`、`Il2Cpp.class("Game", "Player")` 或全局类名 | `Class \| nil` |
+| `Il2Cpp.classes([image_or_filter])` | 枚举匹配镜像名或类名/命名空间子串的所有类 | `Class[]` |
+| `Il2Cpp.object(ptr)` | 将裸指针包装为 `Il2CppObject` 便利对象 | `Object \| nil` |
+| `Il2Cpp.objectNew(cls_ptr)` | 调用 `il2cpp_object_new` 分配托管对象裸指针 | `Ptr \| nil` |
+| `Il2Cpp.choose(cls_or_name, [limit=64])` | 扫描 `rw-p` 匿名/堆内存（`obj[0] == klass`），不依赖 Unity 主线程返回活跃实例 | `Object[]` |
+| `Il2Cpp.string(utf8)` | 调用 `il2cpp_string_new` 构造托管 `System.String*` | `Ptr \| nil` |
+| `Il2Cpp.readString(ptr)` | 读取托管 `Il2CppString*` 转为 UTF-8 Lua 字符串 | `string \| nil` |
+| `Il2Cpp.findMetadata()` | 在 `/proc/self/maps` 可读数据段中定位解密后的 `global-metadata.dat`（Magic `0xFAB11BAF`） | `{ addr, size, version, pathHint } \| nil` |
+| `Il2Cpp.dumpMetadata(out_path)` | 从内存完整转储解密后的 `global-metadata.dat` 到指定路径 | `{ addr, size, version, pathHint, outPath } \| (nil, err)` |
+| `Il2Cpp.dumpCs([out_path], [filter])` | 无需魔数完整，直接基于实时 IL2CPP 运行时生成 `dump.cs`（带 RVA/VA/字段偏移/Enum 值）；不传路径则返回字符串 | `string` / `(true, bytes)` / `(nil, err)` |
+
+### 7.2 `Class` / `Image` / `Field` / `Object` 对象
+
+- **`Image`**：属性 `name`、`filename`、`assembly`、`image`、`classCount`；方法 `img:class(ns_or_name, [name])`、`img:classes([filter])`。
+- **`Class`**：属性 `ptr`、`name`、`namespace`、`fullName`、`imageName`、`parentPtr`、`flags`、`isEnum`、`isValueType`、`isInterface`、`instanceSize`；方法：
+  - `cls:method(name, [argc])`、`cls:methods([filter])`
+  - `cls:field(name)`、`cls:fields()`、`cls:static(name)`、`cls:setStatic(name, val)`
+  - `cls:parent()`、`cls:new()`、`cls:instances([limit=64])`
+  - `cls:enumValues()` -> `{ NAME = value, ... }`
+  - `cls:dumpCs()` -> 单类 C# 声明文本
+  - `cls:info([opts])` / `cls:summary([opts])` -> 紧凑自省表（`name`/`namespace`/`fullName`/`image`/`parent`/`fieldCount`/`methodCount` + 截断版 `fields`/`methods` + `truncated`），`opts = { limit }` 控制成员列表条数；适合终端打印与 AI 消费
+  - `cls:trace([opts_or_filter])` -> 批量 Hook 类下所有非抽象方法，返回含 `handles` 与统一 `:enable([bool])`/`:isEnabled()`/`:unhook()`/`:isUnhooked()` 的组句柄
+- **`Field`**：属性 `ptr`、`name`、`offset`、`flags`、`isStatic`、`isLiteral`、`isReadOnly`、`type`、`kind`、`enumValue`；方法 `f:get([obj])`、`f:set([obj,] val)`。
+- **`Object`**：属性 `ptr`、`class`；方法 `obj:get(field_name)`、`obj:set(field_name, val)`、`obj:call(method_name, ...)`（均支持自动沿父类继承链查找）。
+
+### 7.3 `Method` 快捷补丁、Mock、Tracing 与调用
+
+`Method` 属性包含：`ptr`（`MethodInfo*`）、`va`（`methodPointer`）、`rva`、`name`、`flags`、`isStatic`、`isVirtual`、`isAbstract`、`paramCount`、`returnType`、`returnKind`、`isReturnEnum`、`params`。
+
+| 方法 | 说明 |
+| :--- | :--- |
+| `m:retBool([val=true])` | 静态修改 `.text` 使方法直接返回布尔值，返回 `MemoryPatch`（可 `:restore()`） |
+| `m:retInt(val)` | 静态修改 `.text` 使方法直接返回整数，返回 `MemoryPatch` |
+| `m:nop()` | 静态在 `.text` 写入对应架构直接返回指令（`RET`/`C3`/`BX LR`），返回 `MemoryPatch` |
+| `m:patchHex(hex, [autoApply=true])` | 静态写入自定义十六进制机器码，默认立即 `:modify()` 并返回 `MemoryPatch`（与 `Native.patchHex` 一致，传 `false` 可延迟生效） |
+| `m:mock(val_or_fn)` | **不修改 `.text` 代码段**，返回统一 `HookHandle`（支持 `:enable(bool)`、`:isEnabled()`、`:unhook()`、`:isUnhooked()` 及直接绑定 `Ui.HookSwitch`）：<br>- 传**常量**（`bool`/`int`/`float`/`double`/`string`/`nil`）：在 `onEnter` 调用 `ctx:skip(...)` **直接跳过原函数体执行**并立即返回该常量（其中 `float32`/`float64` 会在 `onLeave` 写入 `s0`/`d0`/`xmm0` 浮点返回寄存器）；<br>- 传 **`function`**：`void` 方法在 `onEnter(args, ctx)` 执行（不跳过原体），有返回值方法在 `onLeave(retval, ctx)` 中回调（原函数体已执行，若回调返回非 `nil` 值则替换返回值）；<br>- 传 **`{ onEnter, onLeave }` 表**：直接透传给 `va:attach(...)` |
+| `m:setPointer(new_ptr)` / `m:restorePointer()` | 直接改写 `MethodInfo->methodPointer` 指针（不修改 `.text`、不插跳板），适合拦截反射/虚表调用 |
+| `m:hookVTable(sig, fake_fn)` | 在所属 `Il2CppClass` 尾部 VTable 槽位替换函数指针（`fake_fn(orig, ...)`），返回统一 `HookHandle`（含 `slot`, `orig`, `:enable([bool])`, `:isEnabled()`, `:unhook()`, `:isUnhooked()`） |
+| `m:attach(opts_or_fn)` / `m:hook(sig, fake)` | 等价于在 `m.va` 上调用 `Native.attach` / `Native.hook` |
+| `m:possibleReturns()` | 静态分析返回值可能空间（`bool` 返回 `{false, true}`，枚举自动展开 `enumValues()`，其余返回提示） |
+| `m:observe([opts])` | 采样器：统计去重后的全部返回值，返回含 `values()`、`counts()` 及统一 `:enable([bool])`/`:isEnabled()`/`:unhook()`/`:isUnhooked()` 的句柄，`opts = { log = false, args = false, onValue = fn }` |
+| `m:trace([opts])` | 等价于开启 `log = true, args = true` 的 `observe()`，实时打印调用者 `this` 与返回值 |
+| `m:invoke(obj_or_nil, ...)` | 通过 `il2cpp_thread_attach` + `il2cpp_runtime_invoke` 线程安全反射调用，自动封送 `string`/原始类型并拆箱返回值 |
+| `m:fn(sig)` / `m:call(sig, ...)` | 等价于 `m.va:fn(sig)` / `m.va:call(sig, ...)` 直调机器码入口 |
+
+---
+
+## 8. Java 模块 (`require("Java")`)
+
+基于 **LibXposed API 102 + JNI GlobalRef 自动回收 (`__gc`) + 全局递归锁** 实现的 Java 反射桥接与 Hook 引擎。
+
+### 8.1 黄金铁律（`.` 与 `:`）与核心模型
+
+- **`.`（点号）= Java 世界**：访问 Java 静态属性/方法、实例字段/方法、Getter/Setter 属性简写，一律用 `.`（如 `list.add("a")`、`Toast.makeText(...)`）。若误写成 `list:add("a")`，底层防呆检测会给出明确提示。
+- **`:`（冒号）= Splyra 引擎世界**：调用 Splyra 提供的元能力（Hook、重载、反内联、逃生反射等），一律用 `:`（如 `User.isVip:hook(...)`、`chain:proceed()`、`Cls:method("a")`）。
+
+四大核心包装对象：`JavaClass`、`JavaMethod`、`JavaField`、`JavaInstance`（底层持有 `GlobalRef` 并在 Lua GC 时自动 `DeleteGlobalRef`）。
+
+### 8.2 查找类、构造、读写与 Luaj++ 糖衣
+
+```lua
+local Java = require("Java")
+
+-- 推荐：直接在 onPackageReady(param) 中写 Java 反射与 Hook，无需包裹 Java.perform() 或判断 isFirstPackage
+function onPackageReady(param)
+    local User = Java.use("com.game.UserInfo")
+    local Toast, Button = Java.import("android.widget.Toast", "android.widget.Button")
+    Java.import("android.widget.*") -- 通配符懒加载，通过 widget.TextView 访问
+
+    -- 直接实例化 + 批量属性与事件监听器简写糖
+    local btn = Button(Java.topActivity()) {
+        text = "确认修改",
+        enabled = true,
+        onClick = function(v)
+            Java.backtrace("BtnClick")
+        end,
+    }
+
+    -- Getter / Setter / is 简写、私有字段直读、数组与集合 # / [idx]
+    local t = btn.text          -- 自动走 getText()
+    local act = btn.activated   -- 自动走 isActivated()
+    local arr = Java.array("byte", { 0x48, 0x69 })
+    print(#arr, arr[0])
+end
+```
+
+> **注意（Java 数组/List 下标）**：访问 Java 数组和 `List` 元素（如 `arr[0]`、`list[0]`）沿用 Java 语义，采用 **0 起始下标**（`0 .. #arr - 1`）。
+
+| API / 糖衣 | 说明 |
+| :--- | :--- |
+| `onPackageLoaded(param)` / `onPackageReady(param)` / `onApplicationCreate(app)` / `onSystemServerStarting(param)` | 全局 Java 生命周期入口（详见第 1 节）；`onPackageReady` 时默认 `ClassLoader` 已自动切换，可直接调用 `Java.use(...)` |
+| `Java.perform(fn)` / `Java.performNow(fn)` | 兼容快捷封装（适合在 `onNativeInit()` 或 REPL 中使用：未就绪时自动排队等待 `onPackageReady`，已就绪则立即执行） |
+| `Java.use(name, [loader])` / `Java.tryUse(...)` | 查找类（支持 `"int"`, `"byte[]"`, `"String"` 等简写；`tryUse` 找不到返回 `nil`） |
+| `Java.import(...)` | 支持单个/多个类名导入，以及 `"pkg.*"` 懒加载包代理表 |
+| `Java.classLoader()` / `Java.setClassLoader(loader)` / `Java.loadDex(path, [optDir])` | 读取、切换默认 `ClassLoader` 或通过 `DexClassLoader` 动态加载外部 DEX |
+| `Java.new(cls, ...)` / `Cls(...)` | 智能重载匹配实例化对象（支持可变参数、显式类型与接口自动代理） |
+| `Java.getField(obj, k)` / `Java.setField(obj, k, v)` / `Java.call(obj, k, ...)` | 同名碰撞时的逃生通道（同时也可使用 `Cls:field(k)` / `Cls:method(k, ...)`） |
+| `Java.dumpFields(obj)` | 沿继承链导出现有对象全部实例字段值表 |
+| `Java.int/long/float/double/short/byte/char/boolean(v)` | 显式基本类型包装，消除 `int` / `long` / `float` / `double` 重载歧义 |
+
+### 8.3 LibXposed API 102 Hook、重载与反内联
+
+> **注意（Hook 参数下标）**：`chain.args[1]`、`chain:arg(1)` 与 `param.args[1]` 均为标准 Lua 数组，采用 **1 起始下标**（第 1 个 Java 形参为 `[1]`，与 `Native.attach` 的 `0` 起始寄存器下标以及 Java 数组的 `0` 起始下标区分）。
+
+```lua
+-- 方式 A：API 102 拦截器链（1-indexed chain.args）
+local h = User.buyItem:overload("int", "String"):hook(function(chain)
+    print("购买 ID:", chain.args[1])
+    local ok = chain:proceed(999, chain.args[2])
+    return ok or true
+end, { priority = 100, exceptionMode = "PROTECTIVE", id = "buy_hook" })
+
+-- 方式 B：before / after 包装糖（param:skip(val) / param.result / param.throwable）
+User.getNickname:hook({
+    after = function(param)
+        param.result = "[Splyra] " .. tostring(param.result)
+    end,
+})
+
+-- 方式 C：一行流快捷糖与反内联 / Origin 调用
+User.isVip:deoptimize()
+local h2 = User.isVip:replaceReturn(true)
+local h3 = User.verify:hookAll(function(chain) return true end)
+local raw = User.calcSign:invokeOrigin(userObj, "abc")
+
+-- 动态开关 / 热替换回调 / 永久摘除（与 Native / Il2Cpp 统一的 HookHandle 契约）
+h:enable(false)                 -- 临时旁路直接走 chain:proceed()
+h:enable(true)                  -- 恢复拦截
+h2:replace(function(c) return false end)
+h:unhook()
+```
+
+### 8.4 工具函数（数组、Proxy、调用栈、上下文）
+
+| 函数 | 说明 |
+| :--- | :--- |
+| `Java.cast(obj, cls)` / `Java.instanceOf(obj, cls)` / `Java.classOf(obj)` | 类型检查、视角转换与反向获取 `JavaClass` |
+| `Java.array(type, len_or_tbl)` / `Cls:array(...)` | 创建强类型 Java 数组（如 `"byte"`, `"String"`, `"android.view.View"`） |
+| `Java.proxy(ifaces, fn_or_tbl, [loader])` | `java.lang.reflect.Proxy` 动态代理（此外在调用方法或 `onClick=` 赋值时也可直接传 function / table 自动转代理） |
+| `Java.backtrace([tag])` | 打印当前 Java 栈帧到 Logcat 并返回栈帧字符串数组 |
+| `Java.application()` / `Java.topActivity()` / `Java.context()` | 自动通过 `ActivityLifecycleCallbacks` + `ActivityThread` 追踪宿主 `Application` 与顶层 `Activity` |
+| `Java.synchronized(obj, fn)` | 基于 JNI `MonitorEnter` / `MonitorExit` 对任意 Java 对象加锁执行 |
+| `Java.xposedInfo()` | 读取 LibXposed 框架名、API 版本、能力标志等元信息 |
+
+### 8.5 `JavaClass` / `JavaMethod` / `JavaField` / `JavaInstance` 与 `HookHandle` 参考
+
+- **`JavaClass`**：由 `Java.use(...)` / `Java.tryUse(...)` / `Java.import(...)` / `Java.classOf(...)` 返回：
+
+| 成员 / 方法 | 说明 |
+| :--- | :--- |
+| `cls.name` / `cls.simpleName` / `cls.superClass` / `cls.class` | 全限定类名、短类名、父类 `JavaClass \| nil` 及底层 `java.lang.Class` `JavaInstance` |
+| `cls["$init"]` / `cls:constructors()` | 获取构造方法组（`JavaMethod`），支持 `:overload(...)` 与 `:hook(...)` |
+| `cls.<name>` / `cls.<name>(...)` | 按优先级查找：声明方法（`JavaMethod`）→ 静态字段读取 → 嵌套内部类（`JavaClass`）；写入触发静态字段赋值 |
+| `cls(...)` | 智能匹配重载构造方法并返回 `JavaInstance` |
+| `cls:method(name, [...typeNames])` | 返回同名 `JavaMethod`；若传入参数类型名（如 `"int", "String"` 或 `"$init", "Context"`）直接锁定单重载 |
+| `cls:methods([filter])` | 枚举方法数组（`JavaMethod[]`）；等价于 `cls:findMethods(filter)`，兼容旧字符串/简表也支持全部模糊过滤条件 |
+| `cls:findMethod(filter)` / `cls:findMethods([filter])` / `cls:tryFindMethod([filter])` | 高级模糊方法检索（支持通配形参 `"*"` / `".."`、`regex:`、修饰符、`superclass`、注解与 `where` 断言；`tryFindMethod` 未找到返回 `nil`，`findMethod` 抛出详细诊断） |
+| `cls:field(name)` / `cls:fields([filter])` | 返回 `JavaField \| nil` 或枚举字段数组（等价于 `cls:findFields(filter)`） |
+| `cls:findField(filter)` / `cls:findFields([filter])` / `cls:tryFindField([filter])` | 高级模糊字段检索（支持类型别名/`regex:`、修饰符、`superclass`、注解、`where` 与结构化诊断） |
+| `cls:findConstructor([filter])` / `cls:findConstructors([filter])` / `cls:tryFindConstructor([filter])` | 高级构造方法检索（支持 `{ "Context", ".." }` 简写或 `{ params = {}, modifiers = ..., annotations = ... }`） |
+| `cls:superChain()` / `cls:interfaces()` / `cls:annotations()` | 返回父类链（`JavaClass[]`，从直接父类至 `Object`）、全量已实现接口（`JavaClass[]`）及类注解全名列表（`string[]`） |
+| `cls:array(len_or_tbl)` | 创建该类强类型 Java 数组（等价于 `Java.array(cls.name, ...)`） |
+| `cls:deoptimizeAll()` | 对类下全部声明方法执行反内联，返回成功数量 |
+| `cls:hookAll([name,] fn_or_opts)` | 批量 Hook 指定方法所有重载或整类方法，返回多句柄（含 `handles` 及统一 `:enable([bool])`/`:isEnabled()`/`:unhook()`/`:isUnhooked()`） |
+
+- **`JavaMethod`**：由 `cls.foo`、`cls:method(...)`、`cls:findMethod(...)`、`cls:constructors()` 或 `chain.executable` 返回：
+  - 属性：`name`、`returnType`、`modifiers`、`isStatic`、`isConstructor`、`declaringClass`（`JavaClass | nil`）、`paramTypes`（`string[]`）、`paramCount`、`isPublic`/`isPrivate`/`isProtected`/`isFinal`/`isSynchronized`/`isBridge`/`isVarArgs`/`isNative`/`isAbstract`/`isSynthetic`、`overloads`（底层 `Executable` 引用数组）。
+
+| 方法 | 说明 |
+| :--- | :--- |
+| `m(...)` / `m(obj, ...)` | 直接调用静态/构造方法（`m(a, b)`）或显式传入实例调用（`m(obj, a, b)`） |
+| `m:overload(...typeNames)` | 精确解析单个重载并返回新 `JavaMethod`（支持 `"int"`, `"byte[]"`, `"String"`, `"android.content.Context"`） |
+| `m:hook(fn_or_opts, [opts])` | 对单一重载安装 API 102 Hook：`fn(chain)` 或 `{ before, after, intercept, priority, exceptionMode, id }`，返回 `HookHandle` |
+| `m:hookAll(fn_or_opts, [opts])` | 同时 Hook 该方法全部重载，返回支持 `:enable([bool])`、`:isEnabled()`、`:unhook()`、`:isUnhooked()` 的组句柄 |
+| `m:replaceReturn(val, [opts])` / `m:nop([opts])` | 快捷 Hook 直接返回常量或 `nil`，返回 `HookHandle` |
+| `m:deoptimize()` | 对所有重载触发 `deoptimizeExecutable`，防止内联导致 Hook 失效 |
+| `m:invokeOrigin([obj,] ...)` | 绕过所有 Hook 直接调用原方法实现（需先完成 Hook） |
+| `m:annotations()` / `m:signature()` | 返回方法/构造注解全名数组（`string[]`）与人类可读完整签名字符串 |
+
+- **`JavaField`**：由 `cls:field(name)`、`cls:findField(...)` 或 `cls:fields()` 返回：
+  - 属性：`name`、`type`、`modifiers`、`isStatic`、`isPublic`/`isPrivate`/`isProtected`/`isFinal`/`isVolatile`/`isTransient`/`isSynthetic`/`isEnum`、`declaringClass`（`JavaClass | nil`）。
+  - 方法：`f:get([obj])`、`f:set([obj,] val)`（静态字段可省略 `obj`）、`f:annotations()`、`f:signature()`。
+
+- **`JavaInstance`**：支持 `.method(...)` 实例调用、`.field` 读写、`getter`/`is*`/`setter`/`on*Listener` 糖衣、批量属性赋值 `obj { prop = val }`、`#arr` 长度、`arr[0]` 0 起始索引读写与 `map["key"]` 键值读写、`a == b` 引用同源判断与 `tostring(obj)`。
+
+- **Java `HookHandle`**：`h:enable([bool])`（支持运行期无缝开关旁路）、`h:isEnabled()`、`h:unhook()`、`h:isUnhooked()`，以及单重载句柄独有的 `h:replace(fn_or_opts)`（热替换拦截回调并保留当前启用状态）。
+
+### 8.6 高级模糊反射与继承链检索 (`findMethod` / `findField` / `findConstructor`)
+
+面向混淆后类名/方法名变化或需要精准锁定重载的场景，Splyra 提供与 `Hook` 无缝衔接的筛选与分级诊断能力（返回的 `JavaMethod` 可直接链式调用 `:hook(...)` / `:replaceReturn(...)` / `:invokeOrigin(...)`）：
+
+```lua
+local TextView = Java.use("android.widget.TextView")
+
+-- 1. 沿父类链搜索被继承的 setVisibility(int) 并直接 Hook
+local setVis = TextView:findMethod({
+    name = "setVisibility",
+    returnType = "void",
+    params = { "int" },
+    modifiers = "public !static",
+    superclass = true, -- false(仅当前类) | true(含父类链) | "interfaces"(含父类+全部接口)
+})
+
+-- 2. 通配形参 "*" (任一单参数) 与 ".." (0..N 个任意参数)，"{}" 表示严格 0 参数
+local ctors = TextView:findConstructors({ "Context", ".." })
+local noArgCtor = Java.use("java.util.ArrayList"):findConstructor({ params = {} })
+
+-- 3. 正则匹配、Lua 模式与自定义 where 断言 + tryFind* 安全回退
+local getters = TextView:findMethods({
+    name = "regex:^get(Text|Visibility)$",
+    paramCount = { min = 0, max = 1 },
+    where = function(m) return m.isPublic and not m.isBridge end,
+    superclass = true,
+})
+local maybeField = TextView:tryFindField({ name = "mContext", superclass = true })
+```
+
+| 过滤字段 | 适用范围 | 说明 |
+| :--- | :--- | :--- |
+| `name` | method / field | 精确名称、`"regex:..."`（Java cached `Pattern`）、`"lua:..."`（Lua pattern）或 `function(name) return bool end` |
+| `returnType` / `type` | method (`returnType`) / field (`type`) | 支持常见短名（`"String"`, `"Context"`, `"int[]"`, `"byte[]"`）、`JavaClass`、`"regex:..."`、`"lua:..."`、`function(canon, jvmName)` 或简单类名 |
+| `params` | method / constructor | `{}`（严格 0 参数）、`"*"`（匹配任意单个形参）、`".."`（匹配 0..N 个任意位置参数）或具体类型列表；`findConstructor` 亦可直接传 `{ "Context", ".." }` |
+| `paramCount` | method / constructor | 精确数量 `2` 或范围 `{ min = 1, max = 3 }`（也支持 `{ 1, 3 }`） |
+| `modifiers` | 全部 | 正向/取反修饰符串（如 `"private !static !synthetic !bridge final"`，另支持 `"package"`）、字符串数组或 Java `Modifier` 位掩码整数 |
+| `isStatic` | method / field | `true` / `false` 快捷筛选静态与否 |
+| `superclass` | method / field | `false`（默认，仅当前类声明）、`true`（沿 `superclass` 链向上查找）、`"interfaces"`（含父类与全量已实现接口，含 `default`/接口静态方法） |
+| `annotations` | 全部 | 注解类名（支持短名或 `"regex:..."`）或数组，惰性解析（仅当传入该条件时才触发注解查询） |
+| `where` | 全部 | 自定义断言 `function(member) return bool end`；异常会被 `pcall` 安全隔离并在诊断表中标记 `[!]` |
+| `optional` / `index` / `last` | 全部 | `optional = true`（找不到返回 `nil`，`tryFind*` 默认开启）；`index` 支持负数逆序（如 `-1`）；`last = true` 取最后一个匹配 |
+
+> **失败分级诊断**：当 `findMethod` / `findField` / `findConstructor`（未设 `optional = true`）匹配数为 `0` 时，Splyra 会输出结构化错误，展示每个过滤条件的逐步收敛计数（定位精确归零条件）、`where` 异常 `[!]` 提示以及最后非空阶段的候选签名列表，便于一键排查签名偏差。
+
+---
+
+## 9. `Ui` 模块 — 零权限悬浮球与折叠面板 DSL
+
+`local Ui = require("Ui")`
+
+基于宿主 `DecorView`（全原生框架控件、禁用焦点抢占、兼容 `SurfaceView` 横竖屏动态移动）实现，无需 `SYSTEM_ALERT_WINDOW` 权限。支持跨 `Activity` 自动迁移、三态切换（悬浮球 `BALL` ↔ 精简标题栏 `MINI` ↔ 展开面板 `EXPANDED`）、边缘吸附、闲置半透明半隐藏、右下角拖拽缩放、同 ID 热替换（保留位置与展开态），并内置 **快速连按两下音量键急救重载置顶**（防止悬浮球被目标应用其他全屏图层遮挡或长按隐藏后找回）。
+
+> **创建时机**：既可写在 `onApplicationCreate()` 中，也可随时在 `onPackageReady()`、REPL 或热重载中动态调用 `Ui.Overlay(...)`；若当前已有顶层 `Activity` 会立即挂载，否则自动排队等待 `onActivityResumed` 挂载。`Ui.Window(...)` 是 `Ui.Overlay(...)` 的完全别名（搭配 `:expanded(true)` 可默认以展开面板形态显示）。
+
+### 9.1 悬浮窗容器与定制 (`Ui.Overlay` / `Ui.Window`)
+
+```lua
+local Ui = require("Ui")
+
+function onApplicationCreate()
+    local god = Ui.state(false, "god_mode") -- 第 2 参数自动持久化到 SharedPreferences
+    local spd = Ui.state(1.0, "speed")
+    local spdLabel = spd:map(function(v)
+        return string.format("当前倍速: %.1fx", v)
+    end)
+
+    Ui.Overlay("main", function()
+        Ui.Tab("功能", function()
+            Ui.Text(spdLabel):color("#A7A7BC") -- 通过 :map 绑定动态格式化文本
+            Ui.Switch("无敌模式", god)
+            Ui.Slider("倍速", spd, 0.5, 5.0, 0.5)
+            Ui.When(god, function()
+                Ui.Text("已激活高级选项"):color("#68D391")
+            end)
+        end)
+        Ui.Tab("日志", function() Ui.LogView() end)
+        Ui.Tab("REPL", function() Ui.ReplBox() end)
+    end)
+        :title("⚡ Splyra")
+        :icon("⚡")               -- 支持 Emoji/短文字、本地图片路径，或用 :iconBase64(b64) / :ball(fn) 完全自定义胶囊
+        :theme("glass")           -- "dark" | "glass" | "light" | "cyber"
+        :accent("#7C5CFF")        -- 主题强调色
+        :width(310):height(400)
+        :snapEdge(true)           -- 松手自动贴边
+        :autoDim(0.4, 3000)       -- 3 秒无操作自动半透明贴边半隐藏
+        :resizable(true)          -- 右下角自由缩放
+end
+```
+
+> **提示**：动态拼接文本应通过 `state:map(fn)` 生成派生状态后再传给 `Ui.Text(derived)`；若直接写 `Ui.Text("倍速: " .. spd())`，只会传入一次性静态字符串而不会随滑块刷新。
+
+| 链式配置 / 运行时控制 | 说明 |
+| :--- | :--- |
+| `:title(str)` / `:icon(strOrPath)` / `:iconBase64(b64)` | 设置面板标题与悬浮球图标（支持文字、Emoji、图片路径或 Base64） |
+| `:ball(builderFn)` | 完全接管悬浮球内容，用 `Ui.Row`/`Ui.Text` 等自定义实时状态胶囊 |
+| `:theme(name)` / `:accent(hex)` / `:bg(hex)` / `:radius(dp)` | 预设主题（`dark` / `glass` / `light` / `cyber`）与配色微调 |
+| `:width(dp)` / `:height(dp)` / `:size(w, h)` / `:alpha(a)` | 面板尺寸与透明度 |
+| `:snapEdge(bool)` / `:autoDim(alpha, delayMs)` / `:resizable(bool)` / `:expanded(bool)` | 贴边吸附、闲置半透明、右下角缩放与初始展开状态 |
+| `:mountMode("decor" \| "window")` | 挂载模式：默认 `"decor"`（零额外窗口、全量采用标准原生框架控件无自定义 `View` 子类、全控件禁用焦点抢占，兼容强检测与 MIUI/HyperOS）；可选 `"window"`（应用内 `TYPE_APPLICATION_PANEL` + `FLAG_NOT_FOCUSABLE` 子窗口） |
+| `:show()` / `:toBall()` / `:toMini()` / `:hide()` / `:rescue()` / `:rebuild()` / `:close()` | 运行时随时切换三态、急救置顶、重建或销毁 |
+
+### 9.2 响应式状态、布局控件与修饰器
+
+| API | 说明 |
+| :--- | :--- |
+| `Ui.state(defaultVal, [persistKey])` | 创建响应式状态，支持 `:get()`、`s()`、`:set(v)`、`:toggle()`、`:watch(fn)`、`:map(fn)`；传入 `persistKey` 自动读写 `SharedPreferences` |
+| `Ui.Tab(title, fn)` / `Ui.Column(fn)` / `Ui.Row(fn)` / `Ui.Scroll(fn)` / `Ui.Card(fn)` | 作用域式零逗号嵌套布局容器 |
+| `Ui.When(condOrState, fn)` | 响应式条件渲染槽，状态变化自动增删子树 |
+| `Ui.Text(strOrState)` / `Ui.Button(strOrState, onClick)` | 文本与按钮（绑定 `Ui.state` 自动刷新） |
+| `Ui.Switch(title, stateOrBool, [onChange])` | 自定义动画胶囊开关（双向绑定 `Ui.state`） |
+| `Ui.Slider(title, stateOrNum, min, max, [step], [onChange])` | 带实时数值回显的滑块 |
+| `Ui.Input(hint, [stateOrInit], [onChange])` | 文本输入框（`:text()` 读写文本） |
+| `Ui.Divider()` / `Ui.Spacer(dp)` / `Ui.View(javaView)` | 分割线、占位间距与原始 Android `View` 挂载 |
+| 通用修饰器 | `:padding(...)`、`:margin(...)`、`:size(w,h)`、`:width(w)`、`:height(h)`、`:fillWidth()`、`:fillHeight()`、`:weight(w)`、`:spacing(dp)`、`:bg(hex,r,bw,bh)`、`:border(w,hex,r)`、`:color(hex)`、`:textSize(sp)`、`:bold(b)`、`:gravity(g)`、`:alpha(v)`、`:visible(b)`、`:enabled(b)`、`:onClick(fn)`、`:view()` |
+
+### 9.3 逆向专用组件、表声明逃生舱与快捷键急救
+
+| API | 说明 |
+| :--- | :--- |
+| `Ui.HookSwitch(title, target, [persistKey])` | 一键开关统一绑定 `MemoryPatch`（`modify`/`restore`）、`Native`/`Java`/`Il2Cpp` `HookHandle`（`enable(bool)`，并自动读取 `isEnabled()`/`isApplied()` 同步初始开关状态）、`{ enable, disable }` / `{ on, off }` 表或 `function(bool)` |
+| `Ui.ValueRow(title, getter, setter, [opts])` | 内置读/写/定时锁定（`opts.lockable`、`opts.interval`）的数值修改卡片 |
+| `Ui.LogView([opts])` | 实时捕获 `Log.*` 与 `print` 日志环形缓冲区，自带关键字过滤、清屏与一键复制 |
+| `Ui.ReplBox([opts])` | 面板内实时执行任意 Lua 表达式/语句并回显结果 |
+| `Ui.layout(tbl, [viewsOut])` | 现代化 AndroLua 表声明逃生舱，同时支持 `Ui.*` 控件与原生 `Java.use(...)` View 类，自动按 `id` 收集控件并支持 `Ui.state` 绑定 |
+| `Ui.toast(msg)` / `Ui.copy(text)` | 弹出短提示 / 复制到剪贴板 |
+| `Ui.rescue()` / `Ui.setVolumeRescue(bool)` | 手动强制重载置顶所有悬浮窗 / 开关“连按两下音量键急救重载”机制（默认开启，450ms 窗口） |
+| `Ui.setAntiFocus(bool)` | 开关扩展“抗焦点检测 Hook 盾”（默认 `false` 不注入 `Activity` 焦点 Hook 以防反 Hook 检测；若目标在弹输入法或 `"window"` 模式下检测失焦，可设为 `true` 拦截 `onWindowFocusChanged(false)` 与 `hasWindowFocus`） |
+| `Ui.close(id)` / `Ui.closeAll()` | 关闭指定或全部悬浮窗 |
+
+---
+
+## 10. Dex 模块 (`require("Dex")` / `Java.dex`)
+
+基于 **DexKit 2.3.0 C++ 引擎（严格惰性加载 `libdexkit.so`）+ 版本感知原子磁盘缓存 + 离线纯 Java 描述符解析** 构建的高性能全 APK / 内存 DEX 检索与交叉引用分析模块。
+
+```lua
+local Dex = require("Dex") -- 或通过懒加载别名 Java.dex 访问
+
+-- 1. 推荐：版本感知磁盘缓存（冷启动扫描一次并自动 close 释放内存；热启动零扫描且完全不加载 libdexkit.so）
+local targets = Dex.cached("vip_hooks_v1", function(d)
+    return {
+        isVip = d:findMethod({
+            packages = { "com.app.vip" },
+            usingStrings = { "vip_check_failed" },
+            returnType = "boolean",
+            modifiers = "public !static !synthetic",
+        }),
+        userMgr = d:findClass({
+            usingStrings = { "UserSession" },
+            fields = { { type = "String", modifiers = "private" } },
+        }),
+    }
+end)
+
+-- 2. 一键转回 Java 对象并直接 Hook（离线命中缓存时纯 Java 解析，zero native overhead）
+local h = targets.isVip:hook(function(chain) return true end)
+local cls = targets.userMgr:toJava()
+```
+
+### 10.1 惰性加载、会话管理、内存 DEX 与版本感知缓存
+
+| API | 说明 |
+| :--- | :--- |
+| `Dex.isLoaded()` | 查询当前进程是否已加载 `libdexkit.so`（未调用 `open`/`with` 或命中 `Dex.cached` 时始终为 `false`） |
+| `Dex.open([opts])` | 创建检索会话 `DexSession`；`opts` 可传 APK 路径字符串或 `{ apk, path, classLoader, bytes, memory = true, threads, fullCache }` |
+| `Dex.with([opts,] fn)` | 作用域自动管理会话：`fn(session)` 执行完毕或抛错后自动 `:close()` 释放 C++ 内存 |
+| `Dex.cached(key, [opts,] fn)` | 版本感知持久化缓存（绑定包名、`longVersionCode`、APK 大小、时间戳，以及默认自动计算的 `string.dump(fn)` SHA-256 与可选 `opts.version`，防改规则命中旧缓存）；命中直接还原对象并跳过 `fn`（不加载 `.so`），未命中自动走 `Dex.with` 构建并原子落盘；可传 `autoInvalidate = false` 关闭函数哈希 |
+| `Dex.setDefaultLimit(n)` / `Dex.getDefaultLimit()` | 设置/读取 `findClasses` / `findMethods` / `findFields` / `batchFind*` 的默认返回条数上限（默认 `0` 不限制；单次查询可传 `limit` / `offset` 覆盖） |
+| `Dex.clearCache([key])` / `Dex.cacheInfo()` | 清理指定或全部缓存文件 / 查看缓存目录、指纹与各缓存有效性状态 |
+| `Dex.exportDex(outDir, [opts])` / `d:exportDex(outDir)` | 导出当前会话解析到的全部 DEX（可配合 `{ memory = true }` 转储热更新/加壳内存 DEX） |
+| `Dex.close()` / `Dex.closeAll()` | 关闭默认共享会话或全部活跃 `DexSession` |
+| `Dex.class(desc)` / `Dex.method(desc)` / `Dex.field(desc)` | 离线构造描述符对象（不开启 DexKit 会话、不加载 `.so`），可直接 `:toJava()`/`:hook()`。<br>格式示例：`Dex.class("com.x.Y")` 或 `"Lcom/x/Y;"`；`Dex.method("Lcom/x/Y;->flag(I)V")`（需完整方法描述符，传类描述符会报错）；`Dex.field("Lcom/x/Y;->count:I")` |
+| `Dex.find*` / `Dex.tryFind*` / `Dex.batchFind*` / `Dex.get*` | 基于默认共享会话的全局快捷入口（与 `DexSession` 同名方法等价） |
+
+### 10.2 查询条件 DSL (`findClass` / `findMethod` / `findField` / `batchFind*`)
+
+- **字符串匹配前缀**（适用 `name`、`className`、`source`、`superClass`、`usingStrings` 等）：支持 `"exact"`（类名/方法名默认）、`"contains:"`（`usingStrings` 默认）、`"starts:"`、`"ends:"`、`"regex:"`（映射到 DexKit `SimilarRegex`，仅支持 `^`/`$` 锚点的类正则部分匹配，不支持 `.*`/`[a-z]` 等完整 PCRE 语法；复杂正则请配合 `where` 回调）、`"eq:"`/`"="` 与不区分大小写前导 `"i:"`（如 `"i:starts:com.app"`），或 `{ value, match, ignoreCase }` 表。
+- **包与范围约束**：`packages`、`excludePackages`、`ignorePackagesCase`、`inClasses`、`inMethods`、`inFields`。
+- **修饰符与标志位**：`modifiers`（如 `"public !static !synthetic !bridge"`、`"package"` 或 Java `Modifier` 位掩码）、`accessFlags`（原始 DEX flag，支持 `constructor`/`declared_synchronized`）、`isStatic`。
+- **方法/字段专属条件**：
+  - `returnType` / `type`（支持 `"String"`, `"Context"`, `"int[]"`, `JavaClass`, `DexClass` 或 matcher）
+  - `params`（`{}` 严格 0 参、`{"Context", "*"}`、含 `".."` 时自动转最小参数约束+Lua 精确通配匹配）、`paramCount`（整数或 `{ min, max }`）
+  - `usingNumbers`（整数、浮点，或 `"long:10001"` / `"float:0.5"` / `Java.long(...)` / `Java.float(...)`）
+  - `usingFields`（描述符或 `{ descriptor/name/type, usingType = "read"|"write"|"any" }`）
+  - `invokes` / `callers` / `readers` / `writers`（描述符或嵌套 `MethodMatcher`）
+  - `opCodes`（操作码数组或 smali 指令名数组如 `{ "iget-object", "invoke-virtual" }`，或 `{ opNames, match, size }`）
+  - `annotations`（注解名/数组或 `{ type, usingStrings, elements }`）
+  - `allOf` / `anyOf` / `noneOf`（布尔组合）、`where`（Lua 后置断言）、`index`（支持负索引）/ `last` / `optional`、`limit` / `offset`（结果分页防爆，无 `where`/`..` 时下推 Kotlin 侧先切片再序列化）。
+- **批量字符串检索**：`d:batchFindClasses({ packages = ..., groups = { keyA = { "str1", "starts:str2" }, ... } })` 与 `d:batchFindMethods(...)` 单遍扫描返回分组结果表。注意：`groups` 中的每个列表匹配的是 **DEX 方法体/类中引用的字符串常量（`usingStrings`）**，而非类名或方法名。
+
+### 10.3 `DexClass` / `DexMethod` / `DexField` 结果对象与交叉引用
+
+| 对象 | 属性与方法 |
+| :--- | :--- |
+| **`DexClass`** | 属性：`name`、`simpleName`、`descriptor`、`sourceFile`、`modifiers`、`accessFlags`、`methodCount`、`fieldCount`、`interfaceCount`、`isPublic`/`isStatic`/`isInterface`/`isAbstract`/`isSynthetic`/`isEnum`等。<br>方法：`:toJava([loader])`、`:superClass()`、`:interfaces()`、`:methods()`、`:fields()`、`:annotations()`、`:findMethod(q)`/`:findMethods(q)`/`:tryFindMethod(q)`、`:findField(q)`/`:findFields(q)`/`:tryFindField(q)`、`:info([opts])`/`:summary([opts])`、`:xrefs([opts])`、`:smali([opts])`、`:snippet([opts])`（离线缓存命中时 `:smali()` 直接解包 APK DEX，无需加载 `libdexkit.so`） |
+| **`DexMethod`** | 属性：`name`、`className`、`descriptor`、`methodSign`、`returnType`、`paramTypes`、`paramCount`、`modifiers`、`accessFlags`、`isConstructor`、`isStatic`、`isSynthetic`/`isBridge` 等。<br>方法：`:toJava([loader])`、`:hook(fn_or_opts)`、`:replaceReturn(val)`、`:nop()`、`:deoptimize()`、`:invokeOrigin(...)`、`:signature()`、`:declaredClass()`、`:callers()`、`:invokes()`、`:usingStrings()`、`:usingNumbers()`、`:usingFields()`、`:opCodes()`、`:opNames()`、`:annotations()`、`:paramNames()`、`:info([opts])`/`:summary([opts])`、`:xrefs([opts])`、`:smali([opts])`、`:snippet([opts])` |
+| **`DexField`** | 属性：`name`、`className`、`descriptor`、`type`、`typeSign`、`modifiers`、`accessFlags`、`isStatic`/`isPublic`/`isFinal`/`isSynthetic` 等。<br>方法：`:toJava([loader])`、`:get([obj])`、`:set([obj,] val)`、`:signature()`、`:declaredClass()`、`:readers()`、`:writers()`、`:annotations()`、`:info([opts])`/`:summary([opts])`、`:xrefs([opts])`、`:snippet([opts])` |
+
+---
+
+## 11. 内置实用工具模块与自省扩展 (`Json` / `Crypto` / `Fs` / `Native.hookRegisterNatives`)
+
+基于 Zig `std.json`、`std.crypto` 与 Linux 原生系统调用直接提供零外部依赖的常用逆向能力。所有模块均为纯 Zig 实现，不依赖任何外部 `.so`。
+
+### 11.1 `Json` 模块 (`require("Json")`)
+
+| API | 说明 |
+| :--- | :--- |
+| `Json.encode(val, [opts])` | 序列化为 JSON 字符串。`opts = { pretty = true, indent = 2 }` 输出缩进格式（默认紧凑单行） |
+| `Json.decode(str, [opts])` | 反序列化；默认把 `null` 转为 Lua `nil`（数组中的 `null` 会被丢弃）。`opts = { keepNull = true }` 时保留为 `Json.null` 哨兵 |
+| `Json.tryDecode(str, [opts])` | 安全版本，返回 `(val | nil, err)`，解析失败不抛错 |
+| `Json.null` | `null` 哨兵对象，`tostring(Json.null) == "Json.null"`。用于区分「字段不存在」与「字段显式为 null」 |
+| `Json.array([tbl])` | 构造一定被编码为空数组 `[]` 的 table（Lua 空表默认编码为 `{}`） |
+
+```lua
+local Json = require("Json")
+local s = Json.encode({ ok = true, n = 42, msg = "中文\n换行", arr = { 1, 2 }, e = Json.array() })
+local v = Json.decode(s)
+assert(v.msg == "中文\n换行" and v.arr[2] == 2 and #v.e == 0)
+
+local strict = Json.decode('{"a":null}', { keepNull = true })
+assert(strict.a == Json.null)          -- 未开 keepNull 时 a 为 nil
+
+local bad, err = Json.tryDecode("{bad}")
+assert(bad == nil and err ~= nil)      -- err 为 SyntaxError 描述
+```
+
+### 11.2 `Crypto` 模块 (`require("Crypto")`)
+
+| 分组 | API |
+| :--- | :--- |
+| 哈希 | `md5(s, [raw])`、`sha1(s, [raw])`、`sha256(s, [raw])`、`sha512(s, [raw])`、`hmacMd5(key, msg, [raw])`、`hmacSha1(key, msg, [raw])`、`hmacSha256(key, msg, [raw])`、`crc32(s)` |
+| 编码 | `hexEncode(s)` / `hexDecode(s)`、`base64Encode(s, [urlSafe])` / `base64Decode(s, [urlSafe])` |
+| 随机 | `randomBytes(len)`（走 `getrandom` 系统调用） |
+| 对称加密 | `aesEncrypt(key, plain, [opts])`、`aesDecrypt(key, cipher, [opts])` |
+
+- 哈希第 2 参数 `raw = true` 返回原始字节串，默认返回**小写 hex**（长度为摘要字节数的 2 倍，如 `#sha256(s) == 64`）。
+- `base64Decode` 兼容无 padding 输入；`urlSafe = true` 使用 `-`/`_` 字母表且自动去除 `=`。
+- `aesEncrypt(key, plain, opts)` 中 `key` 长度决定算法：16 字节 = AES-128，32 字节 = AES-256。
+  - `opts.mode = "cbc"`（默认）| `"ecb"` | `"ctr"` | `"gcm"`
+  - `opts.iv`：cbc/ctr 需 16 字节，gcm 建议 12 字节
+  - `opts.padding = "pkcs7"`（默认）| `"none"`（ecb/cbc 有效）
+  - `opts.aad`：GCM 附加认证数据
+  - **GCM 模式返回两个值**：`cipher, tag`（`tag` 为 16 字节）
+- `aesDecrypt(key, cipher, opts)` 返回 `(plain | nil, err)`；GCM 需传 `opts.tag`，认证失败返回 `(nil, "AES-GCM authentication failed")` 而不抛错。
+
+```lua
+local Crypto = require("Crypto")
+assert(Crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+assert(#Crypto.sha256("abc", true) == 32)
+
+local key, iv = "0123456789abcdef", "fedcba9876543210"
+local ct = Crypto.aesEncrypt(key, "payload", { mode = "cbc", iv = iv })
+assert(Crypto.aesDecrypt(key, ct, { mode = "cbc", iv = iv }) == "payload")
+
+local gcmCt, tag = Crypto.aesEncrypt(key, "secret", { mode = "gcm", iv = "123456789012", aad = "hdr" })
+local pt, err = Crypto.aesDecrypt(key, gcmCt, { mode = "gcm", iv = "123456789012", aad = "wrong", tag = tag })
+assert(pt == nil and err ~= nil)   -- 篡改被拒绝
+```
+
+### 11.3 `Fs` 模块 (`require("Fs")`)
+
+直接走 Linux 系统调用（`openat`/`statx`/`mkdirat`/`unlinkat`/`renameat`/`getdents64`），**完全免疫 `libc` Hook 递归**——当你的脚本 Hook 了 `fopen`/`open`/`read` 时，用 `Fs` 读写日志与文件不会触发自身 Hook。
+
+| API | 返回 |
+| :--- | :--- |
+| `Fs.read(path)` / `Fs.readBytes(path)` | 文件内容字符串（文本 / 原始字节）；失败返回 `nil, err` |
+| `Fs.write(path, data)` / `Fs.append(path, data)` | `true` / `false` |
+| `Fs.exists(path)` / `Fs.isFile(path)` / `Fs.isDir(path)` | `boolean` |
+| `Fs.stat(path)` | `{ size, isFile, isDir, mode, mtime, ... }` 或 `nil` |
+| `Fs.mkdir(path, [recursive=true])` | `boolean`，默认递归创建父目录 |
+| `Fs.remove(path)` / `Fs.rename(old, new)` | `boolean` |
+| `Fs.list(dirPath)` | 子项名数组（不含 `.`/`..`） |
+
+```lua
+local Fs = require("Fs")
+local dir = "/data/data/" .. require("Sys").packageName() .. "/files/logs"
+assert(Fs.mkdir(dir))
+Fs.write(dir .. "/a.txt", "line1\n")
+Fs.append(dir .. "/a.txt", "line2\n")
+assert(Fs.read(dir .. "/a.txt") == "line1\nline2\n")
+assert(Fs.stat(dir .. "/a.txt").size == 12)
+assert(#Fs.list(dir) == 1)
+```
+
+### 11.4 `Native.hookRegisterNatives([cb], [opts])`
+
+监听 JNI `RegisterNatives` 动态注册——常用于脱壳后定位真正实现的 native 方法、或在加固 App 中拿到 `fnPtr` 直接 Hook。
+
+- `cb(className, entries, rc)`：`entries` 为数组，每项含 `{ name, sig, signature, fnPtr, resolved }`
+  - `fnPtr` 为注册的函数地址（`Ptr`），`resolved` 为 `Native.resolve(fnPtr)` 结果（所属 `.so` 与符号）
+- 不传 `cb` 时自动把所属 `.so + offset` 打印到日志
+- `opts.filter`：类名过滤（子串匹配，如 `"com.ad2001"`）
+- 返回句柄支持 `:enable([bool])` / `:isEnabled()` / `:unhook()` / `:isUnhooked()`
+
+```lua
+local Native = require("Native")
+function onNativeInit()
+    Native.hookRegisterNatives(function(clsName, entries, rc)
+        for _, e in ipairs(entries) do
+            print("RegisterNatives:", clsName, e.name, e.sig, e.resolved)
+        end
+    end, { filter = "com.example" })
+end
+```
+
+### 11.5 自省、Smali 反汇编与交叉引用扩展
+
+`DexClass` / `DexMethod` / `DexField` 在 §10.3 基础方法之上新增以下能力（详见 §10.3 表格）：
+
+| 方法 | 说明 |
+| :--- | :--- |
+| `:info([opts])` | 紧凑自省表：基本信息 + 结构化成员摘要。`opts = { limit, smali = true, maxLines }` |
+| `:summary([opts])` | 极简单表摘要，适合终端打印与 AI 消费；`opts = { maxLines, maxMethods, headersOnly }` |
+| `:xrefs([opts])` | 交叉引用聚合：`{ callers, invokes, readers, writers, usingStrings, usingNumbers, usingFields }`；`opts = { limit }` |
+| `:smali([opts])` | 纯 Kotlin Dalvik 反汇编（完整 DEX 035~041 指令、分支/`try-catch` 标签、`switch`/`array-data` payload） |
+| `:snippet([opts])` | 带 `Descriptor:` 头部的可读片段，适合快速查看 |
+
+`smali()` / `summary()` / `snippet()` 的公共参数：
+
+- `maxLines`：最大输出行数，**默认 200~250（视方法不同）；`maxLines <= 0` 表示完整输出**，超限时末尾追加 `# ... truncated (N more lines; pass { maxLines = 0 } for full output)`
+- `headersOnly`：仅输出签名/字段声明等头部，不含方法体（适合大类的类级 `smali()`）
+- `maxMethods`：类级反汇编时最多展开的方法数
+
+**离线能力**：缓存命中（`Dex.cached`）或 `Dex.method(...)` 构造的对象，`:smali()` / `:info()` / `:snippet()` 直接解包 APK 的 DEX，**全程不加载 `libdexkit.so`**；`bytes = ...`（内存 DEX）会话同样支持。
+
+```lua
+-- 离线：不开启会话、不加载 .so
+local m = Dex.method("Lcom/app/MainActivity;->flag(I)V")
+print(m:smali({ maxLines = 60 }))
+print(m:info({ smali = true, maxLines = 40 }).smali)
+
+-- 在线：交叉引用
+Dex.with(function(d)
+    local m2 = d:findMethod({ packages = { "com.app" }, name = "flag" })
+    local x = m2:xrefs({ limit = 20 })
+    print("callers:", #x.callers, "strings:", #x.usingStrings)
+    print(m2:declaredClass():smali({ headersOnly = true, maxLines = 80 }))
+end)
+```
+
+### 11.6 CLI 结构化输出 (`--json`)
+
+`./splyra eval --json`、`info --json`、`doctor --json`、`logs list/show/pull/clean --json` 统一向 **stdout 输出单行合法 JSON**，诊断/进度日志自动分流到 **stderr**，便于管道与 AI 自动化消费：
+
+```bash
+./splyra doctor --json | jq '.summary'
+# {"ok": 7, "warn": 0, "fail": 0}
+
+./splyra eval --json -p com.app "return 1 + 1" | jq -r '.output'
+```

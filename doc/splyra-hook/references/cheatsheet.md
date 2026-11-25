@@ -1,0 +1,314 @@
+# Splyra API 一页速查
+
+只列高频项。完整签名与语义一律查 `references/api.md`。
+
+## CLI
+
+```bash
+./splyra info                                   # 框架/作用域/已附加进程
+./splyra -p <pkg> -s a.lua                      # 推 + 重启 + 跟日志
+./splyra -p <pkg> -s a.lua --no-log             # 推 + 重启，自己抓日志（推荐）
+./splyra -p <pkg> -s a.lua -r                   # 热重载，不杀进程
+./splyra -p <pkg> -s a.lua -b                   # 编译 .luac 再推
+./splyra repl -p <pkg>                          # 交互式 Lua 终端
+./splyra eval -p <pkg> -f a.lua                 # 向已运行进程注入
+./splyra scope add <pkg>                        # 加入 LSPosed 作用域
+./splyra log -t Splyra,MyTag                    # 跟踪多 tag
+```
+
+`-p` 别名仅：`0x8 0x9 0xa 0xb`。其余写完整包名。
+
+## 读日志
+
+```bash
+adb logcat -c
+./splyra -p <pkg> -s a.lua --no-log; sleep 8
+adb logcat -d -s Splyra | tail -50 | sed 's/.*Splyra  : //'
+adb logcat -d -s Splyra | grep "\[mytag\]"
+```
+
+所有 `print`/`Log.*` 输出 tag 恒为 **`Splyra`**。
+
+## 生命周期
+
+```lua
+function onNativeInit()            end   -- 最早，Native/Il2Cpp
+function onPackageLoaded(param)    end   -- 默认 CL，脱壳
+function onPackageReady(param)     end   -- 最终 CL，Java Hook 主入口
+function onApplicationCreate(app)  end   -- 拿 Context / Ui
+```
+
+`onPackageReady` 里不需要 `Java.perform`。
+
+## Java
+
+```lua
+local Java = require("Java")
+
+local C = Java.use("com.x.MainActivity")
+local c = C()                                  -- 构造
+C.onResume:hook(function(chain) return chain:proceed() end)
+C.isVip:replaceReturn(true)
+C.check:hook(function(chain)
+    Log.i("arg", chain.args[1])
+    return chain:proceed()                     -- 原参数
+    -- return chain:proceed(999)               -- 改参
+end)
+C.calc:invokeOrigin(obj, "abc")                -- 调原方法（绕过 hook）
+C.onResume:deoptimize()                        -- 防内联
+local h = C.foo:hook(fn); h:unhook()
+
+-- 重载
+C.overloadMethod:overload("int", "String"):hook(fn)
+C["$init"]:overload("Context"):hook(fn)
+
+-- 实例字段 / 方法（属性风格）
+obj.mName = "x"; local v = obj.mName
+obj.flag(1337)                                 -- 调用实例方法
+
+-- 基础类型消歧
+Java.int(1337); Java.long(1); Java.float(0.5)
+
+-- 其他
+Java.cast(o, C); Java.instanceOf(o, C)
+Java.array("byte", 16)
+Java.proxy({"java.lang.Runnable"}, function(m, args) end)
+Java.topActivity(); Java.application(); Java.context()
+Java.backtrace("tag")
+Java.loadDex("/data/local/tmp/extra.dex")      -- 动态加 DexClassLoader
+```
+
+## Java 反射检索（§8.6）
+
+```lua
+local m = C:findMethod({
+    name = "setVisibility",
+    returnType = "void",
+    params = { "int" },
+    modifiers = "public !static",
+    superclass = true,              -- false | true | "interfaces"
+})
+m:hook(fn)                          -- 直接链式 hook
+
+C:findMethods({ name = "regex:^get(Text|Visibility)$", paramCount = { min = 0, max = 1 } })
+C:findConstructors({ "Context", ".." })
+C:findConstructor({ params = {} })
+C:findField({ name = "mContext", superclass = true })
+C:tryFindField({ name = "mContext" })   -- 找不到返回 nil，不抛错
+```
+
+```lua
+-- name: "exact" | "regex:..." | "lua:..." | function(s) return bool end
+-- returnType/type: "String" | "Context" | "int[]" | "regex:..." | "lua:..."
+-- params: {} | "*" | ".." | {"Context","*"}
+-- paramCount: 2 | { min = 1, max = 3 } | { 1, 3 }
+-- modifiers: "private !static !synthetic !bridge final" | "package" | 位掩码
+-- isStatic, annotations, where = function(m) ... end
+-- optional = true | index = -1 | last = true
+```
+
+失败时会抛结构化诊断（`Filter breakdown` / `narrowed to 0 here!` / `where [!]` / `Last non-empty candidates`）。
+
+## Native
+
+```lua
+local Native = require("Native")
+
+Native.module("libtarget.so")
+Native.base("libfoo.so")
+Native.symbol("libc.so", "strlen")
+Native.maps("/data/app")
+Native.onLoad("libgame.so", function(mod) ... end)
+
+-- 签名 hook：不调 orig 即完全替换
+Native.symbol("libc.so", "strcmp"):hook("int (*)(const char*, const char*)", function(orig, a, b)
+    if ffi.string(a) == "666666" then return 0 end
+    return orig(a, b)
+end)
+
+-- 无签名 hook（Frida 风格）
+Native.attach("libc.so", "strcmp", {
+    onEnter = function(args, ctx) ctx.s1 = args:cstr(0) end,
+    onLeave = function(retval, ctx) retval:replace(0) end,
+})
+
+Native.gotHook("libtarget.so", "strlen", sig, fake)   -- 只改 .got
+Native.hooks()                                        -- 枚举活跃 hook
+Native.resolve(addr)                                  -- 地址反查模块/符号
+```
+
+## Ptr
+
+```lua
+local p = Native.base("libx.so")
+p:add(0x100) / p + 0x100
+p:readU8/u16/u32/u64/uPtr(off)
+p:readCString(off) / p:readString(off)
+p:writeU32(off, v)
+p:hex(32) / p:hexdump(32)
+p:scan(size, "7F 45 4C 46")
+p:patchHex("1F 20 03 D5"):modify()
+p:call("int (*)(void)")                              -- 无参
+p:call("int (*)(const char*)", "abc")
+p:offset(0x28):nop()
+```
+
+## Il2Cpp（Unity）
+
+```lua
+local Il2Cpp = require("Il2Cpp")
+Il2Cpp.perform(function()
+    local Player = Il2Cpp.findClass("Assembly-CSharp.dll", "Player")
+    local m = Player:findMethod("get_HP", 0)
+    m:hook(function(chain) return 9999 end)
+end)
+```
+
+详细见 api.md §7。
+
+## Dex（§10）
+
+```lua
+local Dex = require("Dex")           -- Java.dex 等价
+
+Dex.isLoaded()                       -- false 表示 libdexkit.so 未加载
+Dex.open() / Dex.with(function(d) ... end)
+Dex.close() / Dex.closeAll()
+Dex.class("Lcom/x/Y;")
+Dex.method("Lcom/x/Y;->flag(I)V")    -- 必须完整方法描述符
+Dex.field("Lcom/x/Y;->t1:Landroid/widget/TextView;")
+
+-- 版本感知缓存（命中时不加载 .so）
+local r = Dex.cached("key_v1", function(d)
+    return { m = d:findMethod({ usingStrings = { "vip_fail" }, returnType = "boolean" }) }
+end)
+r.m:hook(fn)
+
+Dex.clearCache("key") / Dex.clearCache() / Dex.cacheInfo()
+Dex.exportDex("/data/data/<pkg>/out")
+Dex.findClass / findMethod / findField / tryFind* / batchFind*
+```
+
+```lua
+-- 查询条件
+-- packages, excludePackages, ignorePackagesCase, inClasses, inMethods, inFields
+-- name/className/superClass: "exact" | "starts:" | "ends:" | "contains:" | "regex:" | "eq:"/"=" | 前缀 "i:"
+-- modifiers, accessFlags, isStatic
+-- returnType / type, params, paramCount
+-- usingStrings, usingNumbers ("long:10001" / "float:0.5"), usingFields
+-- invokes, callers, readers, writers
+-- opCodes ({ "iget-object", "invoke-virtual" } 或 opcode 数字)
+-- annotations, allOf/anyOf/noneOf, where, index(可负) / last / optional
+```
+
+`batchFind*` 的 `groups` 匹配的是 **DEX 字符串常量**，不是类名。
+
+```lua
+local r = Dex.cached("k", fn) ; r.m:toJava()    -- 离线转 Java 对象
+```
+
+## Json / Crypto / Fs
+
+```lua
+local Json = require("Json")
+Json.encode(v, { pretty = true, indent = 2 })
+Json.decode(s, { keepNull = true })    -- 默认 null -> nil
+Json.tryDecode(s)                      -- -> (val | nil, err)
+Json.null; Json.array()                -- 空表强制编码为 []
+
+local Crypto = require("Crypto")
+Crypto.md5/sha1/sha256/sha512(s, [raw]) -- raw=true 返回字节，默认小写 hex
+Crypto.hmacSha256(key, msg, [raw])
+Crypto.crc32(s)
+Crypto.hexEncode(s) / Crypto.hexDecode(s)
+Crypto.base64Encode(s, [urlSafe]) / Crypto.base64Decode(s, [urlSafe])
+Crypto.randomBytes(n)
+Crypto.aesEncrypt(key, plain, { mode="cbc|ecb|ctr|gcm", iv=..., aad=..., padding="pkcs7|none" })
+Crypto.aesDecrypt(key, ct, { mode=..., iv=..., tag=..., aad=... })  -- -> (plain | nil, err)
+
+local Fs = require("Fs")   -- 走 Linux syscall，免疫 libc Hook 递归
+Fs.read/readBytes(p) / Fs.write(p, d) / Fs.append(p, d)
+Fs.exists/isFile/isDir(p) / Fs.stat(p)
+Fs.mkdir(p, [recursive=true]) / Fs.remove(p) / Fs.rename(a, b) / Fs.list(dir)
+```
+
+## Native.hookRegisterNatives
+
+```lua
+Native.hookRegisterNatives(function(clsName, entries, rc)
+    for _, e in ipairs(entries) do
+        -- e = { name, sig, signature, fnPtr, resolved }
+    end
+end, { filter = "com.example" })
+-- 不传 cb 时自动打印 .so + offset
+```
+
+## Dex 自省与 smali
+
+```lua
+local m = Dex.method("Lcom/x/Y;->flag(I)V")   -- 离线，不加载 .so
+m:smali({ maxLines = 60 })       -- maxLines <= 0 输出全部
+m:info({ smali = true })         -- 结构化自省
+m:summary()                      -- 极简摘要
+m:snippet({ maxLines = 30 })
+m:xrefs({ limit = 20 })          -- callers/invokes/usingStrings/...
+
+Dex.cached(key, fn)                                   -- 自动按 fn 字节码哈希失效
+Dex.cached(key, { version = "v1" }, fn)               -- 显式版本
+Dex.cached(key, { autoInvalidate = false }, fn)       -- 关闭字节码哈希
+d:findMethods({ packages = {...}, limit = 20, offset = 0 })  -- 分页
+Dex.setDefaultLimit(50) / Dex.getDefaultLimit()
+```
+
+## CLI --json
+
+```bash
+./splyra doctor --json | jq '.summary'
+./splyra info --json | jq '.scope'
+./splyra eval --json -p <pkg> "return 1+1" | jq -r '.output'
+./splyra logs list --json
+```
+
+## Log / Sys
+
+```lua
+local Log = require("Log")
+Log.v/d/i/w/e(...)              -- 多参数自动 tostring + 空格拼接
+Log.setTag("T")                 -- 仅改正文前缀风格的 tag（实际输出仍归 Splyra）
+Log.hex(ptr, 64) / Log.hexdump(...)
+Log.hexString(ptr, 16)
+Log.getFile() / Log.setFile(false)
+Log.dump(val)
+
+local Sys = require("Sys")
+Sys.packageName() / Sys.processName() / Sys.pid() / Sys.tid()
+Sys.arch() / Sys.abi() / Sys.sdkInt()
+Sys.prop("ro.build.version.sdk")
+Sys.async(fn, 500)              -- 后台线程延时（优先于 Sys.sleep）
+Sys.onMain(fn)                  -- 主线程
+Sys.backtrace(16)
+Sys.lastError()                 -- 启动期脚本报错
+```
+
+## 全局
+
+```lua
+dump(value)                     -- 美化打印（循环引用安全）
+print(...)                      -- 输出到 Splyra tag + REPL 缓冲
+```
+
+## 脚本骨架
+
+```lua
+local Java = require("Java")
+local Log  = require("Log")
+local TAG  = "[mytag]"
+
+function onPackageReady(param)
+    Log.i(TAG, "start pkg=", param.packageName)
+    local ok, err = pcall(function()
+        -- 逻辑
+    end)
+    if not ok then Log.e(TAG, "异常:", err) end
+end
+```

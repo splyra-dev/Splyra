@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+import argparse
+import importlib.machinery
+import importlib.util
+import io
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
+
+SPLYRA_PATH = "/mnt/aosp/.home/Project/Splyra/splyra"
+loader = importlib.machinery.SourceFileLoader("splyra_mod", SPLYRA_PATH)
+spec = importlib.util.spec_from_loader("splyra_mod", loader)
+splyra = importlib.util.module_from_spec(spec)
+loader.exec_module(splyra)
+
+
+class SplyraCliTests(unittest.TestCase):
+    def setUp(self):
+        splyra.reset_runtime_caches()
+
+    def test_rejects_shell_injection_packages(self):
+        for bad in ("foo; rm -rf /", "$(id)", "com.app && ls", "pkg with space", "../etc/passwd"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit) as ctx:
+                    splyra.resolve_package(bad)
+                self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_full_pkg_bypasses_adb_lookup(self):
+        with patch.object(splyra, "get_scope_packages", side_effect=AssertionError("should not query")), \
+             patch.object(splyra, "get_installed_packages", side_effect=AssertionError("should not query")):
+            self.assertEqual(splyra.resolve_package("com.ad2001.frida0x5"), "com.ad2001.frida0x5")
+
+    def test_dynamic_match_scope_priority_and_tiers(self):
+        scope = ["com.ad2001.frida0x1", "com.ad2001.frida0x10", "com.ad2001.a0x9"]
+        installed = scope + ["com.miui.notes", "com.example.notesapp"]
+        with patch.object(splyra, "get_scope_packages", return_value=scope), \
+             patch.object(splyra, "get_installed_packages", return_value=installed):
+            # endswith beats substring (0x1 matches frida0x1, not frida0x10)
+            self.assertEqual(splyra.resolve_package("0x1"), "com.ad2001.frida0x1")
+            # endswith beats installed fallback
+            self.assertEqual(splyra.resolve_package("0x9"), "com.ad2001.a0x9")
+            # last-segment exact match in installed fallback ('notes' -> 'com.miui.notes')
+            self.assertEqual(splyra.resolve_package("notes"), "com.miui.notes")
+
+    def test_dynamic_match_ambiguity_and_not_found_fail(self):
+        scope = ["com.foo.app1", "com.bar.app1"]
+        with patch.object(splyra, "get_scope_packages", return_value=scope), \
+             patch.object(splyra, "get_installed_packages", return_value=scope):
+            with self.assertRaises(SystemExit) as cm:
+                splyra.resolve_package("app1")
+            self.assertNotEqual(cm.exception.code, 0)
+
+            with self.assertRaises(SystemExit) as cm2:
+                splyra.resolve_package("nonexistent_xyz")
+            self.assertNotEqual(cm2.exception.code, 0)
+
+    def test_push_handles_spaces_and_chinese_paths_safely(self):
+        adb_calls = []
+        shell_calls = []
+
+        def fake_adb(*args, **kwargs):
+            adb_calls.append(args)
+            return ("1 file pushed", "")
+
+        def fake_shell(*args, **kwargs):
+            shell_calls.append(args)
+            return ("", "")
+
+        with tempfile.TemporaryDirectory(prefix="splyra 中文 空格_") as tmpd:
+            local_script = os.path.join(tmpd, "测试 脚本.lua")
+            with open(local_script, "w", encoding="utf-8") as f:
+                f.write("print('ok')\n")
+            remote_dest = "/data/local/tmp/我的 目录/脚本 1.lua"
+            args = argparse.Namespace(
+                script=local_script,
+                package="com.example.demo",
+                dest=remote_dest,
+                luac=False,
+                arch="64",
+            )
+            with patch.object(splyra, "adb_cmd", side_effect=fake_adb), \
+                 patch.object(splyra, "adb_shell_argv", side_effect=fake_shell):
+                ok = splyra.cmd_push(args)
+            self.assertTrue(ok)
+            self.assertEqual(adb_calls[0], ("push", local_script, remote_dest))
+            self.assertEqual(shell_calls[0], ("chmod", "777", remote_dest))
+
+    def test_eval_timeout_friendly_message(self):
+        args = argparse.Namespace(port=27042, package="com.example.demo", file=None, code="while true do end", timeout=12.0)
+        buf = io.StringIO()
+        with patch.object(splyra, "setup_adb_forward", return_value=True), \
+             patch.object(splyra, "send_lua_eval", side_effect=TimeoutError("timed out")), \
+             redirect_stdout(buf):
+            splyra.cmd_eval(args)
+        out = buf.getvalue()
+        self.assertIn("12s", out)
+        self.assertIn("Dex.cached", out)
+        self.assertIn("./splyra log", out)
+
+    def test_cmd_run_prints_nolog_banner_before_blocking(self):
+        fake_proc = unittest.mock.MagicMock()
+        fake_proc.stdout = ["01-01 00:00:00.000 I/Splyra(1): hi\n"]
+        args = argparse.Namespace(
+            package="com.example.demo",
+            script=None,
+            reload=False,
+            no_clear=True,
+            no_log=False,
+            tag=None,
+            clear=False,
+        )
+        buf = io.StringIO()
+        with patch.object(splyra, "adb_shell_argv", return_value=("", "")), \
+             patch.object(splyra.subprocess, "Popen", return_value=fake_proc), \
+             redirect_stdout(buf):
+            splyra.cmd_run(args)
+        out = buf.getvalue()
+        self.assertIn("--no-log", out)
+        self.assertIn("Ctrl+C", out)
+
+    def test_logs_list_show_pull_clean(self):
+        stat_media = "2048|1700000200|/sdcard/Android/media/com.example.demo/splyra_logs/20261125_120000_pid200.log\n" \
+                     "1024|1700000100|/sdcard/Android/media/com.example.demo/splyra_logs/20261125_110000_pid100.log"
+
+        def fake_script(script, **kwargs):
+            if "/sdcard/Android/media/com.example.demo/splyra_logs" in script:
+                return (stat_media, "")
+            return ("", "")
+
+        def fake_argv(*args, **kwargs):
+            if args[:1] == ("cat",):
+                return ("line1 [I/Splyra] boot\nline2 [E/Splyra] hit bug\nline3 [I/Splyra] done", "")
+            if args[:1] == ("rm",):
+                return ("", "")
+            return ("", "")
+
+        with patch.object(splyra, "has_su", return_value=False), \
+             patch.object(splyra, "adb_shell_script", side_effect=fake_script), \
+             patch.object(splyra, "adb_shell_argv", side_effect=fake_argv):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                splyra.cmd_logs(argparse.Namespace(logs_action="list", package="com.example.demo", target=None))
+            self.assertIn("#1", buf.getvalue())
+            self.assertIn("20261125_120000_pid200.log", buf.getvalue())
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                splyra.cmd_logs(argparse.Namespace(
+                    logs_action="show", package="com.example.demo", target="1", grep="hit bug", tail=5
+                ))
+            show_out = buf.getvalue()
+            self.assertIn("hit bug", show_out)
+            self.assertNotIn("boot", show_out)
+
+            # Pull test
+            with tempfile.TemporaryDirectory() as out_dir:
+                def fake_adb(*args, **kwargs):
+                    if args[0] == "pull":
+                        with open(args[2], "w", encoding="utf-8") as wf:
+                            wf.write("pulled log line\n")
+                        return ("1 file pulled", "")
+                    return ("", "")
+
+                with patch.object(splyra, "adb_cmd", side_effect=fake_adb):
+                    splyra.cmd_logs(argparse.Namespace(
+                        logs_action="pull", package="com.example.demo", target="1", all=False, out=out_dir
+                    ))
+                self.assertTrue(os.path.exists(os.path.join(out_dir, "20261125_120000_pid200.log")))
+
+            # Clean --keep 1 deletes older file (#2)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                splyra.cmd_logs(argparse.Namespace(
+                    logs_action="clean", package="com.example.demo", target=None, keep=1, all=False, yes=True
+                ))
+            self.assertIn("已清理 com.example.demo 的 1 个日志文件", buf.getvalue())
+
+    def test_doctor_32bit_and_missing_scope_checks(self):
+        info_txt = "\n".join([
+            "--- splyra Module & LSPosed Info ---",
+            "API Version : 102",
+            "Framework   : LSPosed 1.10 (code: 7912)",
+            "Scope       : com.other.app",
+            "Targets     : None running",
+        ])
+
+        def fake_adb(*args, **kwargs):
+            if args == ("devices", "-l"):
+                return ("List of devices attached\nABC123 device product:foo model:bar\n", "")
+            return ("", "")
+
+        def fake_shell(*args, **kwargs):
+            if args == ("su", "-c", "id"):
+                return ("uid=0(root)", "")
+            if args == ("getprop", "ro.product.model"):
+                return ("Pixel 9", "")
+            if args == ("getprop", "ro.build.version.release"):
+                return ("15", "")
+            if args == ("getprop", "ro.build.version.sdk"):
+                return ("36", "")
+            if args == ("getprop", "ro.product.cpu.abilist"):
+                return ("arm64-v8a,armeabi-v7a", "")
+            if args[:2] == ("pm", "path"):
+                return (f"package:/data/app/{args[2]}/base.apk", "")
+            if args[:2] == ("dumpsys", "package") and args[2] == splyra.MODULE_PKG:
+                return ("versionName=1.0", "")
+            if args[:2] == ("dumpsys", "package") and args[2] == "com.target.game":
+                return ("primaryCpuAbi=armeabi-v7a", "")
+            if args[0] == "pidof":
+                return ("", "not running")
+            if args[0] == "ls":
+                return ("", "No such file")
+            return ("", "")
+
+        buf = io.StringIO()
+        with patch.object(splyra.shutil, "which", return_value="/usr/bin/tool"), \
+             patch.object(splyra, "adb_cmd", side_effect=fake_adb), \
+             patch.object(splyra, "adb_shell_argv", side_effect=fake_shell), \
+             patch.object(splyra, "adb_shell_script", return_value=("", "")), \
+             patch.object(splyra, "send_module_broadcast", return_value=info_txt), \
+             redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as cm:
+                splyra.cmd_doctor(argparse.Namespace(package="com.target.game"))
+            self.assertEqual(cm.exception.code, 1)
+        doc_out = buf.getvalue()
+        self.assertIn("--arch 32", doc_out)
+        self.assertIn("./splyra scope add com.target.game", doc_out)
+        self.assertIn("Doctor 检查完成", doc_out)
+
+    def test_json_output_eval_info_doctor(self):
+        import json as pyjson
+
+        # eval --json
+        args = argparse.Namespace(port=27042, package="com.example.demo", file=None, code="return {a=1}", timeout=10.0, json=True)
+        buf = io.StringIO()
+        with patch.object(splyra, "setup_adb_forward", return_value=True), \
+             patch.object(splyra, "send_lua_eval", return_value=(0, '{"a": 1}')), \
+             redirect_stdout(buf):
+            splyra.cmd_eval(args)
+        parsed = pyjson.loads(buf.getvalue())
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["result"], {"a": 1})
+
+        # info --json
+        info_txt = "--- splyra ---\nAPI Version : 102\nFramework   : LSPosed 1.10\nScope       : com.a, com.b\nTargets     : None running"
+        buf2 = io.StringIO()
+        with patch.object(splyra, "send_module_broadcast", return_value=info_txt), redirect_stdout(buf2):
+            splyra.cmd_info(argparse.Namespace(json=True))
+        parsed2 = pyjson.loads(buf2.getvalue())
+        self.assertTrue(parsed2["ok"])
+        self.assertEqual(parsed2["apiVersion"], 102)
+        self.assertEqual(parsed2["scope"], ["com.a", "com.b"])
+
+        # doctor --json (offline fail -> clean JSON + SystemExit(1))
+        buf3 = io.StringIO()
+        with patch.object(splyra.shutil, "which", return_value=None), redirect_stdout(buf3):
+            with self.assertRaises(SystemExit) as cm:
+                splyra.cmd_doctor(argparse.Namespace(package=None, json=True))
+            self.assertEqual(cm.exception.code, 1)
+        parsed3 = pyjson.loads(buf3.getvalue())
+        self.assertFalse(parsed3["ok"])
+        self.assertEqual(parsed3["summary"]["fail"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

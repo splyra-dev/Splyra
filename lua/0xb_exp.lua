@@ -6,7 +6,7 @@ function onNativeInit()
     Native.onLoad("libfrida0xb.so", function(mod)
 
         local target= mod:symbol("Java_com_ad2001_frida0xb_MainActivity_getFlag")
-        --target:offset(0x28):nop()
+        target:offset(0x28):nop()
 
 
         --x = target + 0x28
