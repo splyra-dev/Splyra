@@ -19,3 +19,15 @@
     public <init>();
 }
 -keep class com.kulipai.splyra.bridge.** { *; }
+
+
+-keep,allowshrinking,allowoptimization,allowobfuscation class kotlin.collections.** { *; }
+
+# 保留继承/反射所依赖的签名与元数据
+-keepattributes Signature, InnerClasses, EnclosingMethod, RuntimeVisibleAnnotations
+
+# Kotlin 反射需要保留 @Metadata 注解类
+-keep class kotlin.Metadata { *; }
+
+# kotlinx 协程：suspend 函数通过 Continuation 反射调用，必须保住
+-keep class kotlin.coroutines.Continuation
