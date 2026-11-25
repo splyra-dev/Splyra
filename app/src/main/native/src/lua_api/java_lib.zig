@@ -3216,6 +3216,42 @@ const LUA_JAVA_OO_SCRIPT =
     \\function Java.float(v) return wrapInstance(Java._newTyped("float", tonumber(v) or 0)) end
     \\function Java.double(v) return wrapInstance(Java._newTyped("double", tonumber(v) or 0)) end
     \\
+    \\function Java._wrapClass(clsObj)
+    \\    if clsObj == nil then return nil end
+    \\    if isWrapper(clsObj, ClassMT) then return clsObj end
+    \\    local ref = getRef(clsObj)
+    \\    if not ref then return nil end
+    \\    return wrapClass(ref)
+    \\end
+    \\
+    \\function Java._wrapExecutable(execObj)
+    \\    if execObj == nil then return nil end
+    \\    if isWrapper(execObj, MethodMT) then return execObj end
+    \\    local ref = getRef(execObj)
+    \\    if not ref then return nil end
+    \\    local d = describeExecCached(ref)
+    \\    return wrapMethod(d.declaringClass, { ref }, d.name)
+    \\end
+    \\
+    \\function Java._wrapField(fieldObj)
+    \\    if fieldObj == nil then return nil end
+    \\    if isWrapper(fieldObj, FieldMT) then return fieldObj end
+    \\    local ref = getRef(fieldObj)
+    \\    if not ref then return nil end
+    \\    return wrapField(ref)
+    \\end
+    \\
+    \\setmetatable(Java, {
+    \\    __index = function(t, k)
+    \\        if k == "dex" then
+    \\            local Dex = require("Dex")
+    \\            rawset(t, "dex", Dex)
+    \\            return Dex
+    \\        end
+    \\        return nil
+    \\    end,
+    \\})
+    \\
     \\return Java
 ;
 

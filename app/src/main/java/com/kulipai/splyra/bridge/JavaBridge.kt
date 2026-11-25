@@ -45,6 +45,12 @@ object JavaBridge {
     private var cachedApplication: Application? = null
 
     @Volatile
+    private var cachedAppInfo: ApplicationInfo? = null
+
+    @Volatile
+    private var cachedPackageName: String? = null
+
+    @Volatile
     private var topActivityRef: WeakReference<Activity>? = null
 
     private val lifecycleHooked = AtomicBoolean(false)
@@ -111,8 +117,12 @@ object JavaBridge {
         } else {
             null
         }
-        if (param.isFirstPackage && defaultCl != null) {
-            appClassLoader = defaultCl
+        if (param.isFirstPackage) {
+            cachedPackageName = param.packageName
+            cachedAppInfo = param.applicationInfo
+            if (defaultCl != null) {
+                appClassLoader = defaultCl
+            }
         }
         try {
             nativeOnPackageLoaded(param.packageName, param.isFirstPackage, defaultCl, param.applicationInfo)
@@ -135,6 +145,8 @@ object JavaBridge {
         }
         if (param.isFirstPackage) {
             appClassLoader = loader
+            cachedPackageName = param.packageName
+            cachedAppInfo = param.applicationInfo
             packageReady = true
         }
         tryResolveApplicationFallback()?.let { ensureActivityLifecycleTracker(it) }
@@ -196,6 +208,12 @@ object JavaBridge {
         initSessionLogFileAsync(app)
         if (cachedApplication === app) return
         cachedApplication = app
+        if (cachedPackageName == null) {
+            cachedPackageName = app.packageName
+        }
+        if (cachedAppInfo == null) {
+            cachedAppInfo = app.applicationInfo
+        }
         if (appClassLoader == null) {
             appClassLoader = app.classLoader
         }
@@ -335,6 +353,21 @@ object JavaBridge {
         return cachedApplication ?: tryResolveApplicationFallback()?.also {
             ensureActivityLifecycleTracker(it)
         }
+    }
+
+    @JvmStatic
+    fun getApplicationInfo(): ApplicationInfo? {
+        return cachedAppInfo ?: getApplication()?.applicationInfo
+    }
+
+    @JvmStatic
+    fun getPackageName(): String? {
+        return cachedPackageName ?: getApplication()?.packageName ?: getApplicationInfo()?.packageName
+    }
+
+    @JvmStatic
+    fun getApkPath(): String? {
+        return getApplicationInfo()?.sourceDir
     }
 
     @JvmStatic

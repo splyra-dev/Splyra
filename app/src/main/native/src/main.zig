@@ -15,6 +15,7 @@ const native_lib = @import("lua_api/native_lib.zig");
 const il2cpp_lib = @import("lua_api/il2cpp_lib.zig");
 const java_lib = @import("lua_api/java_lib.zig");
 const ui_lib = @import("lua_api/ui_lib.zig");
+const dex_lib = @import("lua_api/dex_lib.zig");
 const repl_server = @import("repl/server.zig");
 const memory = @import("memory/mod.zig");
 
@@ -51,6 +52,7 @@ fn nativeStartEngine(
     il2cpp_lib.register(L);
     java_lib.register(L);
     ui_lib.register(L);
+    dex_lib.register(L);
     repl_server.start();
 
     if (script_bytes == null) return;

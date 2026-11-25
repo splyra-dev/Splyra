@@ -140,9 +140,10 @@ def recv_exact(sock, n):
     return bytes(buf)
 
 
-def _send_once(port, lua_code):
+def _send_once(port, lua_code, connect_timeout=5.0, read_timeout=60.0):
     payload = lua_code if isinstance(lua_code, (bytes, bytearray)) else lua_code.encode("utf-8")
-    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+    with socket.create_connection(("127.0.0.1", port), timeout=connect_timeout) as sock:
+        sock.settimeout(read_timeout)
         sock.sendall(struct.pack("<I", len(payload)) + payload)
 
         # 响应协议: [1B status: 0=OK, 1=ERR] + [4B u32 LE len] + [utf-8 body]
@@ -165,16 +166,20 @@ def discover_ipc_sockets():
     return [line.strip().lstrip("@") for line in out.splitlines() if line.strip()]
 
 
-def send_lua_eval(port, lua_code, remote=None):
+def send_lua_eval(port, lua_code, remote=None, read_timeout=60.0):
     """通过 Unix 抽象域 Socket 发送 Lua 求值（不再使用 TCP 27042 以避开反 Frida 端口扫描）"""
     try:
-        return _send_once(port, lua_code)
+        return _send_once(port, lua_code, read_timeout=read_timeout)
+    except TimeoutError:
+        raise
     except (ConnectionError, OSError):
         candidates = [remote] if remote else [f"localabstract:{s}" for s in discover_ipc_sockets()]
         for cand in candidates:
             if cand and setup_adb_forward(port, cand):
                 try:
-                    return _send_once(port, lua_code)
+                    return _send_once(port, lua_code, read_timeout=read_timeout)
+                except TimeoutError:
+                    raise
                 except (ConnectionError, OSError):
                     continue
         raise
@@ -501,7 +506,7 @@ def wait_for_repl(port, timeout_sec=5.0, remote=None):
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         try:
-            status, _ = send_lua_eval(port, "return true", remote=remote)
+            status, _ = send_lua_eval(port, "return true", remote=remote, read_timeout=2.0)
             if status == 0:
                 return True
         except Exception:

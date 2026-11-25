@@ -57,6 +57,23 @@ internal object TypeCodec {
         "AttributeSet" to "android.util.AttributeSet",
     )
 
+    internal fun canonicalTypeName(spec: String): String {
+        var s = spec.trim()
+        if (s.isEmpty()) return s
+        var dims = 0
+        while (s.endsWith("[]")) {
+            dims++
+            s = s.substring(0, s.length - 2).trim()
+        }
+        val mapped = SHORT_TYPE_MAP[s]
+        val base = when (mapped) {
+            is Class<*> -> mapped.name
+            is String -> mapped
+            else -> s
+        }
+        return if (dims > 0) base + "[]".repeat(dims) else base
+    }
+
     fun resolveClass(name: String, loader: ClassLoader?): Class<*> {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) throw ClassNotFoundException("empty class name")
