@@ -6,15 +6,26 @@
 
 | 字段 | 来源 | 当前示例 |
 | :--- | :--- | :--- |
-| `versionCode` | `git rev-list --count HEAD`（提交总数） | `30` |
-| `versionName` | `<基础版本>+<短 hash>[-dirty]` | `0.1.0+ce89bf4` |
+| `versionCode` | `git rev-list --count HEAD`（提交总数） | `37` |
+| `versionName` | `<基础版本>[+-]<距离/g?>短 hash[-dirty]` | `0.2.0+ebfae21` |
 
-基础版本按优先级取：
+基础版本取**最近一个** `vX.Y.Z` tag（去掉 `v`）；一个 tag 都没有时才回退到
+`app/build.gradle.kts` 里的 `splyraBaseVersion` 常量（默认 `0.1.0`）。
 
-1. HEAD 正好打在 `vX.Y.Z` 形式的 tag 上 → 用 tag（去掉 `v`）
-2. 否则用 `app/build.gradle.kts` 里的 `splyraBaseVersion` 常量（默认 `0.1.0`）
+versionName 的三种形态：
 
-工作区有未提交改动时追加 `-dirty`，这样 APK 能明确对应到"某个 commit + 未提交修改"，不会假装是干净版本。
+| 状态 | versionName |
+| :--- | :--- |
+| HEAD 恰好在 tag 上 | `0.2.0+ebfae21` |
+| HEAD 超前 tag 3 个提交 | `0.2.0-3-g057239d` |
+| 仓库里没有任何 tag | `0.1.0+057239d` |
+
+`-<N>-g<hash>` 是 `git describe` 的标准写法，`N` 就是距上次发布的提交数。
+工作区有未提交改动时再追加 `-dirty`，这样 APK 能明确对应到"某个 commit + 未提交修改"，
+不会假装是干净版本。
+
+> 打完 tag 后继续提交不会让版本号跌回常量——基础版本仍沿用最近的 tag，
+> 只是后面多了距离信息。发布新版时记得 `git tag vX.Y.Z`，否则永远停在旧版本号。
 
 想确认当前会产出什么版本号：
 
