@@ -33,7 +33,7 @@
 
 ## 签名
 
-签名口令**不入库**。仓库里只有一个模板：
+签名口令**不入库**。仓库里只有一个不含任何真实路径与口令的模板：
 
 ```bash
 cp keystore.properties.example keystore.properties
@@ -41,8 +41,9 @@ cp keystore.properties.example keystore.properties
 ```
 
 `.gitignore` 已排除 `keystore.properties`、`*.jks`、`*.keystore`。
+仓库单测 `test_tracked_files_contain_no_personal_paths` 会拦截把个人路径提交进库的行为。
 
-没有 `keystore.properties` 时，`assembleRelease` 会直接失败并提示缺什么，不会悄悄产出装不上的未签名包；`assembleDebug` 不受影响。
+没有 `keystore.properties` 时，`assembleRelease` 会直接失败并给出补全步骤，不会悄悄产出装不上的未签名包；`assembleDebug` 不受影响。
 
 ## 打发布包
 
@@ -56,6 +57,17 @@ cp keystore.properties.example keystore.properties
 # 调试包
 ./gradlew assembleDebug
 ```
+
+`assembleRelease` 成功后会自动用 `apksigner` 校验产物并打印：
+
+```
+🔐 签名成功：.../app/build/outputs/apk/release/app-release.apk
+📦 版本：0.1.0+d0f3a18  (versionCode=31)
+✅ 证书： CN=KuLiPai
+🔑 SHA-256：09c02bfe...
+```
+
+看到这一段就说明 APK 确实被签上了、且签名与发布 key 一致，可以直接分发。
 
 Zig 原生库（四个 ABI 的 `libsplyra.so`）由 `preBuild` 自动联动 `buildZigNative` 任务编译进 `src/main/jniLibs/`，不需要单独跑。
 

@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -585,6 +586,37 @@ class SplyraCliTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         for key in ("storeFile", "storePassword", "keyAlias", "keyPassword"):
             self.assertIn(key, example)
+
+    def test_tracked_files_contain_no_personal_paths(self):
+        """已入库的文件中不得出现个人主目录 / keystore 绝对路径（防止再次泄漏）。"""
+        root = os.path.dirname(os.path.abspath(SPLYRA_PATH))
+        if not os.path.isdir(os.path.join(root, ".git")):
+            self.skipTest("not a git checkout")
+        # 只看 git 追踪的文件；local.properties 等本地文件本就该被忽略
+        try:
+            listing = subprocess.run(
+                ["git", "ls-files", "-z"],
+                cwd=root, capture_output=True, text=True, check=True,
+            ).stdout
+        except (OSError, subprocess.CalledProcessError) as exc:
+            self.skipTest(f"git unavailable: {exc}")
+
+        suspicious = re.compile(
+            r"(/home/[A-Za-z0-9_.-]+/|/Users/[A-Za-z0-9_.-]+/|Desktop/tokens/|[A-Za-z]:\\\\Users\\\\)"
+        )
+        offenders = []
+        for rel in filter(None, listing.split("\0")):
+            if not rel.endswith((".kts", ".md", ".example", ".properties", ".yml", ".yaml")):
+                continue
+            path = os.path.join(root, rel)
+            try:
+                text = pathlib.Path(path).read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if suspicious.search(line) and "your" not in line and "<" not in line:
+                    offenders.append(f"{rel}:{lineno}: {line.strip()[:80]}")
+        self.assertEqual(offenders, [], "发现疑似个人路径:\n" + "\n".join(offenders))
 
     def test_gradle_versioning_derives_from_git(self):
         """versionCode 用提交数、versionName 带短 hash——防止有人改回手写常量。"""

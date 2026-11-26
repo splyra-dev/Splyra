@@ -33,3 +33,6 @@ debug.lua
 *.jks
 *.keystore
 keystore.properties
+
+
+.winc/
