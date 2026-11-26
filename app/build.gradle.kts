@@ -7,8 +7,13 @@ plugins {
 }
 
 // ==================== 版本号 ====================
-// 基础版本由 tag（vX.Y.Z）优先，其次回退到这里的常量。
-// 提交数作为 versionCode，短 hash 拼到 versionName 末尾，便于把 APK 反查到源码。
+// 基础版本取最近一个 vX.Y.Z tag（HEAD 超前 tag 时仍沿用该 tag 的版本号），
+// 没有 tag 才回退到这里的常量。
+// versionName 形如：
+//   HEAD 恰在 tag 上       0.2.0+057239d
+//   HEAD 超前 tag 2 个提交  0.2.0-2-g057239d
+//   没有任何 tag           0.1.0+057239d
+// 提交数同时用作 versionCode。
 val splyraBaseVersion: String =
     (rootProject.extra["splyraBaseVersionFromTag"] as String?) ?: "0.1.0"
 val splyraGitShortHash: String =
@@ -17,8 +22,18 @@ val splyraCommitCount: Int =
     (rootProject.extra["splyraGitCommitCount"] as Int?) ?: 1
 val splyraIsDirty: Boolean =
     (rootProject.extra["splyraIsDirty"] as Boolean?) ?: false
-val splyraVersionName: String =
-    "$splyraBaseVersion+$splyraGitShortHash" + if (splyraIsDirty) "-dirty" else ""
+val splyraCommitsSinceTag: Int =
+    (rootProject.extra["splyraCommitsSinceTag"] as Int?) ?: 0
+val splyraVersionName: String = run {
+    // 超前 tag 时用 git describe 的标准写法 <版本>-<距离>-g<hash>，
+    // 一眼能看出这版比上个发布多了几个提交。
+    val core = if (splyraCommitsSinceTag > 0) {
+        "$splyraBaseVersion-$splyraCommitsSinceTag-g$splyraGitShortHash"
+    } else {
+        "$splyraBaseVersion+$splyraGitShortHash"
+    }
+    core + if (splyraIsDirty) "-dirty" else ""
+}
 
 // ==================== 签名配置 ====================
 // 从仓库根的 keystore.properties 读取（已被 .gitignore 排除，绝不可入库）：

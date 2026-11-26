@@ -25,7 +25,7 @@ interface ProjectAwareParameters : ValueSourceParameters {
 }
 
 abstract class GitAllValueSource : ValueSource<String, ProjectAwareParameters> {
-    /** 一次性返回 "count|shortHash|exactTag|dirty" 四个字段，避免多次起进程 */
+    /** 一次性返回 "count|shortHash|describe|dirty" 四个字段，避免多次起进程 */
     override fun obtain(): String {
         val workDir = parameters.projectDirectory.orNull
 
@@ -46,10 +46,12 @@ abstract class GitAllValueSource : ValueSource<String, ProjectAwareParameters> {
         }
         val count = run("git", "rev-list", "--count", "HEAD").ifEmpty { "1" }
         val short = run("git", "rev-parse", "--short", "HEAD").ifEmpty { "nogit" }
-        // --exact-match 仅在 HEAD 恰好是 tag 时成功
-        val tag = run("git", "describe", "--tags", "--exact-match", "HEAD")
+        // 完整的 git describe：HEAD 恰好在 tag 上时输出 "v0.2.0"，
+        // 超前若干提交时输出 "v0.2.0-2-g057239d"。
+        // 不能用 --exact-match：打 tag 后继续提交会让版本号跌回常量。
+        val describe = run("git", "describe", "--tags")
         val dirty = if (run("git", "status", "--porcelain").isNotEmpty()) "dirty" else ""
-        return "$count|$short|${tag.ifEmpty { "none" }}|$dirty"
+        return "$count|$short|${describe.ifEmpty { "none" }}|$dirty"
     }
 }
 
@@ -59,20 +61,35 @@ val gitInfo = providers.of(GitAllValueSource::class.java) {
 val gitParts = gitInfo.split("|")
 val gitCommitCount = gitParts.getOrNull(0)?.toIntOrNull() ?: 1
 val gitShortHash = gitParts.getOrNull(1)?.ifEmpty { "nogit" } ?: "nogit"
-val gitExactTag = gitParts.getOrNull(2)?.takeIf { it != "none" && it.isNotEmpty() }
+val gitDescribe = gitParts.getOrNull(2)?.takeIf { it != "none" && it.isNotEmpty() }
 val gitDirty = gitParts.getOrNull(3)?.isNotEmpty() == true
 
-/** 去掉 tag 可能带的 v 前缀：v1.2.0 -> 1.2.0 */
-val baseVersionFromTag: String? = gitExactTag?.removePrefix("v")
+/**
+ * 基础版本：取 describe 输出里 vX.Y.Z 那一段并去掉 v 前缀。
+ *   "v0.2.0"             -> "0.2.0"   （HEAD 恰好在 tag 上）
+ *   "v0.2.0-2-g057239d"  -> "0.2.0"   （超前 2 个提交，距离信息放到后缀）
+ */
+val baseVersionFromTag: String? =
+    gitDescribe?.substringBefore("-")?.removePrefix("v")?.takeIf { it.isNotEmpty() }
+
+/** 距最近 tag 的提交数；HEAD 恰好在 tag 上时为 0 */
+val commitsSinceTag: Int =
+    gitDescribe
+        ?.split("-")
+        ?.getOrNull(1)
+        ?.toIntOrNull()
+        ?: 0
 
 /** 供 app 模块使用的版本信息 */
 extra["splyraGitShortHash"] = gitShortHash
 extra["splyraGitCommitCount"] = gitCommitCount
 extra["splyraIsDirty"] = gitDirty
 extra["splyraBaseVersionFromTag"] = baseVersionFromTag
+extra["splyraCommitsSinceTag"] = commitsSinceTag
+extra["splyraGitDescribe"] = gitDescribe
 
 logger.lifecycle(
-    "Splyra build version: code=$gitCommitCount name=<base>+$gitShortHash" +
-        (if (gitDirty) "-dirty" else "") +
-        (baseVersionFromTag?.let { " (tag $it)" } ?: "")
+    "Splyra build version: code=$gitCommitCount base=${baseVersionFromTag ?: "<constant>"}" +
+        " commitsSinceTag=$commitsSinceTag describe=${gitDescribe ?: "none"}" +
+        (if (gitDirty) " (dirty)" else "")
 )
