@@ -572,6 +572,106 @@ class SplyraCliTests(unittest.TestCase):
             self.assertTrue(ok_p)
             self.assertEqual(rf_pushes, ["splyra_code_com.example.game.sly"])
 
+    def test_single_script_explicit_media_flag(self):
+        """`-s x.lua --media` 是独立分支：必须跳过 RemoteFile 直接写 Android/media。
+
+        之前的用例只覆盖了「RemoteFile 失败后自动回退」，没覆盖显式 --media，
+        两者在 cmd_push 里走的是不同条件，不能互相代表。
+        """
+        with tempfile.TemporaryDirectory() as tmpd:
+            s_path = os.path.join(tmpd, "hook.lua")
+            with open(s_path, "w", encoding="utf-8") as f:
+                f.write("print('media')\n")
+
+            media_calls = []
+
+            def fake_media(raw, pkg, filename, stale_files=None):
+                media_calls.append((pkg, filename, raw, tuple(stale_files or ())))
+                return True, f"/sdcard/Android/media/{pkg}/.splyra/{filename}"
+
+            with patch.object(splyra, "push_via_remote_file",
+                              side_effect=AssertionError("显式 --media 不应尝试 RemoteFile")), \
+                 patch.object(splyra, "push_via_media", side_effect=fake_media), \
+                 patch.object(splyra, "clear_tmp_pkg_files"), \
+                 patch.object(splyra, "delete_remote_script", return_value=(True, "OK")):
+                ok = splyra.cmd_push(argparse.Namespace(
+                    script=s_path, package="com.example.demo", luac=False,
+                    force=False, media=True, tmp=False, dest=None,
+                ))
+            self.assertTrue(ok)
+            self.assertEqual(len(media_calls), 1)
+            pkg, filename, payload, stale = media_calls[0]
+            self.assertEqual(pkg, "com.example.demo")
+            self.assertEqual(filename, "script.lua")
+            self.assertEqual(payload, b"print('media')\n")
+            # 覆盖 .luac 与项目包残留，避免下次启动加载到旧文件
+            for expected in ("script.luac", "code.sly", "res.sly", "res.sha256"):
+                self.assertIn(expected, stale)
+
+    def test_single_script_media_and_tmp_are_mutually_exclusive(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            s_path = os.path.join(tmpd, "hook.lua")
+            with open(s_path, "w", encoding="utf-8") as f:
+                f.write("print('x')\n")
+            with patch.object(splyra, "push_via_media") as m, \
+                 patch.object(splyra, "push_via_remote_file") as r:
+                ok = splyra.cmd_push(argparse.Namespace(
+                    script=s_path, package="com.example.demo", luac=False,
+                    force=False, media=True, tmp=True, dest=None,
+                ))
+            self.assertFalse(ok)
+            m.assert_not_called()
+            r.assert_not_called()
+
+    def test_media_requires_package(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            s_path = os.path.join(tmpd, "hook.lua")
+            with open(s_path, "w", encoding="utf-8") as f:
+                f.write("print('x')\n")
+            with patch.object(splyra, "push_via_media") as m:
+                ok = splyra.cmd_push(argparse.Namespace(
+                    script=s_path, package=None, luac=False,
+                    force=False, media=True, tmp=False, dest=None,
+                ))
+            self.assertFalse(ok)
+            m.assert_not_called()
+
+    def test_clear_media_pkg_dir_removes_empty_dir_and_nomedia(self):
+        """清理后 .nomedia 与空目录应一并消失，但非空目录不得被误删。"""
+        calls = []
+
+        def fake_shell_argv(*args, **kwargs):
+            calls.append(("argv", args))
+            return ("", "")
+
+        def fake_shell_script(script, **kwargs):
+            calls.append(("script", script))
+            return ("", "")
+
+        with patch.object(splyra, "adb_shell_argv", side_effect=fake_shell_argv), \
+             patch.object(splyra, "adb_shell_script", side_effect=fake_shell_script):
+            splyra.clear_media_pkg_dir("com.example.demo")
+
+        rm_call = [c for c in calls if c[0] == "argv" and c[1][0] == "rm"]
+        self.assertTrue(rm_call, "应删除投递文件")
+        removed = rm_call[0][1]
+        for name in ("code.sly", "res.sly", "res.sha256", "script.lua", "script.luac"):
+            self.assertTrue(any(name in a for a in removed), f"未清理 {name}")
+
+        scripts = " ".join(c[1] for c in calls if c[0] == "script")
+        self.assertIn(".nomedia", scripts, "空目录时应顺带删掉 .nomedia")
+        self.assertIn("rmdir", scripts, "空目录应被删除")
+        # 必须是 rmdir（只能删空目录）而不是 rm -rf，否则会误删用户文件
+        self.assertNotIn("rm -rf", scripts)
+
+    def test_clear_media_pkg_dir_noop_without_package(self):
+        with patch.object(splyra, "adb_shell_argv") as a, \
+             patch.object(splyra, "adb_shell_script") as s:
+            splyra.clear_media_pkg_dir(None)
+            splyra.clear_media_pkg_dir("")
+        a.assert_not_called()
+        s.assert_not_called()
+
     def test_release_signing_secrets_are_gitignored(self):
         """签名口令与密钥绝不能入库；模板文件可以入库。"""
         root = os.path.dirname(os.path.abspath(SPLYRA_PATH))

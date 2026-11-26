@@ -124,7 +124,7 @@ end
 | 通道 | 触发方式 | 落地位置 | 适用场景 |
 | :--- | :--- | :--- | :--- |
 | Tier 1 RemoteFile | 默认首选 | LSPosed 托管文件（无真实路径） | 框架支持 `PROP_CAP_REMOTE`（`./splyra info` 显示 Supported） |
-| Tier 2 Android/media | Tier 1 不可用时自动回退，或显式 `--media` | `/sdcard/Android/media/<pkg>/.splyra/`（自动放 `.nomedia`） | 免 Root、无可写私有目录；需模块自身可读该路径 |
+| Tier 2 Android/media | Tier 1 不可用时自动回退，或显式 `--media` | `/sdcard/Android/media/<pkg>/.splyra/`（自动放 `.nomedia`） | 写入依赖 adb shell 对目标目录的写权限；模块还需能读该路径。注意 SAF 授权不参与此通道 |
 | Tier 3 /data/local/tmp | Tier 1/2 均失败，或显式 `--tmp` / `--dest` | `/data/local/tmp/splyra_<pkg>.lua` 等 | 兜底调试 |
 
 > `--media` 与 `--tmp` 互斥；`--media` 必须指定 `-p`。注意 Tier 2 能否被目标进程读到，取决于模块自身对该外部目录的读取权限——写入成功不等于目标进程可加载，失败时日志会体现为未加载任何启动脚本。
@@ -953,7 +953,8 @@ end)
 通过 `./splyra init` 与 `./splyra -P <dir>` 运行项目包时，Zig 引擎会通过 `mmap` 零拷贝挂载 `.sly`（纯 ZIP STORE）压缩包并注册 LuaJIT `package.loaders`：
 
 - `require("utils.helper")`：自动按序检索 `src/utils/helper.luac` ➔ `src/utils/helper.lua` ➔ `src/utils/helper/init.luac` ➔ `src/utils/helper/init.lua`（以及包根路径）。
-- **三档分发与加载优先级**：**Tier 1 `RemoteFile`**（经 `ContentProvider` 管道流直写） ➔ **Tier 2 `/sdcard/Android/media/<pkg>/.splyra/`**（免 Root / SAF 一次授权 / `--media`） ➔ **Tier 3 `/data/local/tmp/`**（`--tmp`）。
+- **三档分发与加载优先级**：**Tier 1 `RemoteFile`**（经 `ContentProvider` 管道流直写） ➔ **Tier 2 `/sdcard/Android/media/<pkg>/.splyra/`**（CLI 用 `adb push` 写入，依赖 adb shell 对目标目录有写权限；`--media` 可强制走此档） ➔ **Tier 3 `/data/local/tmp/`**（`--tmp`）。
+- **关于 SAF**：模块内置的 SAF 授权页（MainActivity「授权 Android/media」按钮）目前只保存授权状态，`MediaSafStorage.writePackageFile()` 尚无调用方，**CLI 不使用它投递脚本**。在无 Root 且 adb shell 无法写入目标 media 目录的设备上，请改用 Tier 1 或 Tier 3。
 - 资源包（`assets/` + `dex/` + `libs/`）与代码包分离存储，按 SHA256 校验未改动时自动跳过推送。
 
 | 接口 | 说明 |

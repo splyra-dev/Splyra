@@ -447,6 +447,7 @@ def read_media_file_text(pkg, filename):
 
 
 def clear_media_pkg_dir(pkg):
+    """清理 Tier 2 目录下的投递文件，并在目录已空时连 .nomedia 与目录一起移除。"""
     if not pkg:
         return
     mdir = media_script_dir(pkg)
@@ -454,6 +455,14 @@ def clear_media_pkg_dir(pkg):
         "rm", "-f",
         f"{mdir}/code.sly", f"{mdir}/res.sly", f"{mdir}/res.sha256",
         f"{mdir}/script.lua", f"{mdir}/script.luac",
+        check=False,
+    )
+    # 仅当目录里再无其它文件时才清理 .nomedia 并删除空目录；
+    # 用 rmdir（非 rm -rf）保证非空目录不会被误删，用户自己放的文件得以保留。
+    adb_shell_script(
+        f"d={shlex.quote(mdir)}; "
+        f"if [ -d \"$d\" ] && [ -z \"$(ls -A \"$d\" 2>/dev/null | grep -v '^\\.nomedia$')\" ]; then "
+        f"rm -f \"$d/.nomedia\"; rmdir \"$d\" 2>/dev/null; fi",
         check=False,
     )
 

@@ -260,7 +260,7 @@ adb logcat -d -s Splyra | grep "\[mytest\]"
 ./splyra logs clean -p <pkg> --keep 3 # 仅保留最新 3 份，清理旧日志
 ./splyra scripts                      # 查看 LSPosed RemoteFile 托管脚本 (rm/clear)
 ./splyra -p <pkg> -s my_test.lua -r   # 触发 API 102 模块热重载（仅适用于更新模块 APK 后；热运行脚本请用 eval -f）
-./splyra -p <pkg> -s my_test.lua -b   # 编译成 .luac 再推（默认 RemoteFile，免 Root 自动回退/可用 --media，或加 --tmp）
+./splyra -p <pkg> -s my_test.lua -b   # 编译成 .luac 再推（默认 RemoteFile，失败自动回退 Android/media，或加 --tmp 走 /data/local/tmp）
 ./splyra repl -p <pkg>                # 交互式 Lua 终端，可边试边调
 ./splyra eval -p <pkg> -f my_test.lua --timeout 120   # 向已运行进程单次注入（支持自定义超时）
 ./splyra eval --json -p <pkg> "return 1+1"            # AI/自动化脚本推荐：严格 JSON 输出

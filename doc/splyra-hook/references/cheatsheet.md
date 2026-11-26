@@ -16,7 +16,7 @@
 ./splyra -p <pkg> -s a.lua --force              # 跳过作用域/ABI 预检（慎用）
 ./splyra init my-mod                            # 生成项目骨架 + LuaLS 补全
 ./splyra -P ./my-mod [-b]                       # 打包运行 .sly 项目（RemoteFile -> --media -> --tmp）
-./splyra -p <pkg> -s a.lua --media              # 走免 Root /sdcard/Android/media/<pkg>/.splyra/
+./splyra -p <pkg> -s a.lua --media              # 走 /sdcard/Android/media/<pkg>/.splyra/（需 adb shell 可写该目录）
 ./splyra -p <pkg> -s a.lua --tmp                # 强制用 /data/local/tmp 而非 RemoteFile / media
 ./splyra repl -p <pkg>                          # 交互式 Lua 终端
 ./splyra eval -p <pkg> -f a.lua                 # 向已运行进程注入（改脚本后热跑用这个）
