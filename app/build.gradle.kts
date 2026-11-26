@@ -289,15 +289,14 @@ tasks.register("collectReleaseApk") {
     }
 }
 
-// ==================== Skill 元数据同步与打包 ====================
-// doc/splyra-hook/ 会单独作为 zip 发布。版本号分散在三处，容易漂移，这里统一处理：
-//   version        -> skill 自身版本，仓库内维护（splyra.json 风格的常量）
-//   splyra-version -> 跟随 APK 的 versionName
-//   cli-version    -> 跟随 ./splyra 脚本里的 __version__
-//   last-updated   -> 执行本任务当天
-// 设计成独立任务而非挂在 assembleRelease 上：构建不改源文件，避免工作区变脏。
+// ==================== Skill 打包 ====================
+// doc/splyra-hook/ 单独发布，且**与 APK 解耦**：APK 迭代通常不需要重发 skill，
+// 所以 release 只出 APK，skill 由单独的 packageSkill 任务产出。
+//
+// 元数据策略：SKILL.md 源文件里只维护 skill 自己的 `version`，以及 keywords 等静态内容；
+// `splyra-version` / `cli-version` / `last-updated` 属于「每次打包才确定」的信息，
+// **只在 zip 内的副本里注入**，不回写源文件——避免每发一次版就弄脏 git 工作区。
 val skillDir: File = rootProject.file("doc/splyra-hook")
-val skillMd: File = File(skillDir, "SKILL.md")
 
 fun readCliVersion(): String {
     val cli = rootProject.file("splyra")
@@ -306,75 +305,76 @@ fun readCliVersion(): String {
     return m?.groupValues?.get(1) ?: "unknown"
 }
 
-tasks.register("updateSkillMeta") {
-    group = "release"
-    description = "把当前 APK 版本 / CLI 版本 / 日期写回 doc/splyra-hook/SKILL.md"
-
-    // 值在配置阶段算好，闭包里只捕获 String / File，兼容 configuration-cache。
-    // 改写逻辑也放进闭包内部，避免引用脚本级函数而把脚本对象序列化进去。
-    val apkVersion = splyraVersionName.removeSuffix("-dirty")
-    val cliVersion = readCliVersion()
-    val today = LocalDate.now().toString()
-    val target = skillMd
-
-    doLast {
-        if (!target.isFile) {
-            println("⚠️  未找到 $target，跳过 skill 元数据同步")
-            return@doLast
-        }
-        fun setField(text: String, key: String, value: String): String {
-            val re = Regex("(?m)^(\\s{2})" + Regex.escape(key) + ":\\s*.*$")
-            return if (re.containsMatchIn(text)) {
-                re.replace(text, "$1$key: $value")
-            } else {
-                text.replaceFirst(Regex("(?m)^metadata:\\s*$"), "metadata:\n  $key: $value")
-            }
-        }
-        val before = target.readText(Charsets.UTF_8)
-        var after = before
-        after = setField(after, "splyra-version", apkVersion)
-        after = setField(after, "cli-version", cliVersion)
-        after = setField(after, "last-updated", "'$today'")
-        if (after == before) {
-            println("ℹ️  SKILL.md 元数据已是最新（splyra=$apkVersion cli=$cliVersion date=$today）")
-        } else {
-            target.writeText(after, Charsets.UTF_8)
-            println("✅ 已更新 SKILL.md 元数据：splyra-version=$apkVersion cli-version=$cliVersion last-updated=$today")
-        }
-    }
+/** skill 自身版本，从 SKILL.md 源文件的 frontmatter 读取（决定 zip 文件名） */
+fun readSkillVersion(): String {
+    val md = File(skillDir, "SKILL.md")
+    if (!md.isFile) return "0.0.0"
+    val text = md.readText(Charsets.UTF_8)
+    val m = Regex("""(?m)^\s{2}version:\s*['"]?([^'"\s]+)['"]?\s*$""").find(text)
+    return m?.groupValues?.get(1) ?: "0.0.0"
 }
 
 tasks.register<Zip>("packageSkill") {
     group = "release"
-    description = "把 doc/splyra-hook 打成 splyra-skill-<版本>.zip（解压即为完整 skill 目录）"
+    description = "单独打包 skill 为 splyra-skill-<skill版本>.zip（不影响 APK，也不修改源文件）"
 
-    archiveFileName.set("splyra-skill-${splyraVersionName.removeSuffix("-dirty")}.zip")
+    val skillVersion = readSkillVersion()
+    val apkVersion = splyraVersionName.removeSuffix("-dirty")
+    val cliVersion = readCliVersion()
+    val today = LocalDate.now().toString()
+
+    archiveFileName.set("splyra-skill-$skillVersion.zip")
     destinationDirectory.set(File(projectDir, "release"))
     from(skillDir) {
-        // 排除开发者本地残留，保证 zip 干净
         exclude("**/.DS_Store", "**/*.swp", "**/__pycache__/**")
+        // 只改写 zip 内的这份副本，磁盘上的 SKILL.md 保持干净。
+        // 源文件里没有这三个字段，因此在 `  version:` 行之后插入；
+        // 若源文件已含同名字段则就地替换，不会重复插入。
+        filesMatching("SKILL.md") {
+            filter { line: String ->
+                val indent = "  "
+                val existing = mapOf(
+                    "splyra-version" to apkVersion,
+                    "cli-version" to cliVersion,
+                    "last-updated" to "'$today'",
+                )
+                val m = Regex("^(\\s{2})([A-Za-z-]+):").find(line)
+                val key = m?.groupValues?.get(2)
+                when {
+                    // 已有字段：就地更新
+                    key != null && existing.containsKey(key) ->
+                        "$indent$key: ${existing[key]}"
+                    // version 行后插入缺失的运行时字段（保持固定顺序）
+                    line.matches(Regex("\\s{2}version:.*")) -> buildString {
+                        append(line)
+                        append('\n')
+                        append(indent).append("splyra-version: $apkVersion")
+                        append('\n')
+                        append(indent).append("cli-version: $cliVersion")
+                        append('\n')
+                        append(indent).append("last-updated: '$today'")
+                    }
+                    else -> line
+                }
+            }
+        }
     }
-    // zip 内顶层目录名固定为 splyra-hook
+    // zip 内顶层目录名固定为 splyra-hook，解压即得完整 skill
     into("splyra-hook")
-
-    // 先同步元数据，避免包里版本号落后
-    dependsOn("updateSkillMeta")
-    // 元数据改过之后要重新打包，否则 Gradle 会认为输入没变
-    mustRunAfter("updateSkillMeta")
 
     doLast {
         val zf = archiveFile.get().asFile
         println("📚 Skill 包：${zf.absolutePath} (${zf.length() / 1024} KB)")
+        println("   skill=$skillVersion  apk=$apkVersion  cli=$cliVersion  date=$today")
+        println("   （这三个字段只写进了 zip 内的 SKILL.md，源文件未改动）")
     }
 }
 
 // ==================== 一键发布 ====================
-// ./gradlew release  ->  同步 skill 元数据 + 打 skill zip + 出签名 APK
-// 两个产物都落在 app/release/：
-//   Splyra-<版本>.apK
-//   splyra-skill-<版本>.zip
+// ./gradlew release  ->  只出签名 APK：app/release/Splyra-<版本>.apK
+// skill 与 APK 解耦，需要时单独跑：./gradlew packageSkill
 tasks.register("release") {
     group = "release"
-    description = "一键产出发布包：Splyra-<版本>.apK 与 splyra-skill-<版本>.zip"
-    dependsOn("collectReleaseApk", "packageSkill")
+    description = "产出签名 APK 到 app/release/Splyra-<版本>.apK（skill 请单独跑 packageSkill）"
+    dependsOn("collectReleaseApk")
 }

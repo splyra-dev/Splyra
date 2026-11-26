@@ -4,9 +4,6 @@ description: Use this skill when writing or debugging Lua scripts for Splyra, an
 metadata:
   author: splyra
   version: 1.0.1
-  splyra-version: 0.1.0+962d18d
-  cli-version: 1.0.1
-  last-updated: '2026-11-26'
   keywords:
   - Android
   - LSPosed

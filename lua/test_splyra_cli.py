@@ -759,17 +759,23 @@ class SplyraCliTests(unittest.TestCase):
         self.assertIn('.apK', text, "APK 后缀应为 .apK")
         self.assertIn('"Splyra-$versionNameText.apK"', text)
 
-        # skill zip 命名与位置
-        self.assertIn('splyra-skill-', text)
+        # skill zip 命名按 skill 自己的 version，且 release 不再带 skill
+        self.assertIn('splyra-skill-$skillVersion.zip', text)
         self.assertIn('File(projectDir, "release")', text,
                       "产物应落在 app/release，不能用 file(\"release\")（会跟随工作目录）")
 
-        # 元数据同步 + 一键发布任务
-        for task in ("updateSkillMeta", "packageSkill", "collectReleaseApk", '"release"'):
+        # 任务齐备，且 release 只依赖 APK 收集
+        for task in ("packageSkill", "collectReleaseApk", '"release"'):
             self.assertIn(task, text, f"缺少任务 {task}")
+        self.assertNotIn("dependsOn(\"updateSkillMeta\")", text,
+                         "release/packageSkill 不应回写源文件元数据")
+        release_block = text[text.index('tasks.register("release")'):]
+        self.assertIn('dependsOn("collectReleaseApk")', release_block)
+        self.assertNotIn('"packageSkill"', release_block,
+                         "release 不应自动打 skill 包——skill 与 APK 解耦")
 
-    def test_skill_metadata_fields_are_auto_syncable(self):
-        """SKILL.md 的版本字段必须存在且格式可被 updateSkillMeta 正则匹配。"""
+    def test_skill_source_has_only_own_version(self):
+        """SKILL.md 源文件只维护 skill 自己的 version；运行时字段打包时才注入。"""
         root = os.path.dirname(os.path.abspath(SPLYRA_PATH))
         skill = os.path.join(root, "doc/splyra-hook/SKILL.md")
         if not os.path.isfile(skill):
@@ -780,9 +786,15 @@ class SplyraCliTests(unittest.TestCase):
         fm_end = text.index("\n---\n", 4)
         frontmatter = text[:fm_end]
 
-        for field in ("version", "splyra-version", "cli-version", "last-updated"):
-            pattern = re.compile(rf"(?m)^\s{{2}}{re.escape(field)}:\s*\S+")
-            self.assertRegex(frontmatter, pattern, f"metadata 缺少可同步的 {field} 字段")
+        # skill 自己的版本必须在源文件里（决定 zip 文件名）
+        self.assertRegex(frontmatter, r"(?m)^\s{2}version:\s*\S+")
+        # 这三个字段属于打包时才确定的信息，不能出现在源文件，
+        # 否则每次发 APK 都会弄脏 git 工作区。
+        for field in ("splyra-version", "cli-version", "last-updated"):
+            self.assertNotRegex(
+                frontmatter, rf"(?m)^\s{{2}}{re.escape(field)}:",
+                f"SKILL.md 源文件不应含 {field}，应由 packageSkill 注入到 zip 内副本",
+            )
 
     def test_skill_zip_sources_exclude_local_junk(self):
         """skill 打包不得把 .DS_Store / __pycache__ 等本地残留带进 zip。"""
