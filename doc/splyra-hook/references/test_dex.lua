@@ -8,8 +8,9 @@
 --       batchFindClasses/batchFindMethods 分组、getClass/getMethod/getField、
 --       DexClass/DexMethod/DexField 属性与方法、交叉引用、:toJava / :hook / :replaceReturn / :get / :set
 --
--- 目标：fridalabs 0x1 ~ 0x5（任意一个均可，脚本自动探测并适配）
--- 运行：./splyra -p com.ad2001.frida0x5 -s lua/test_dex.lua
+-- 目标：必须安装 fridalabs 0x1 ~ 0x5 靶场中的任意一个（脚本按当前进程包名自动探测对应素材）；
+--       其他 App 上运行会因找不到目标类而失败。
+-- 运行：./splyra -p <靶场包名> -s test_dex.lua
 --      （注意必须用真实包名，0x5 这类别名不会映射到 splyra_<pkg>.lua）
 
 local Java = require("Java")

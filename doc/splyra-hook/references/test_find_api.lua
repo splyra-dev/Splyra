@@ -6,9 +6,9 @@
 --       失败分级诊断（逐级收敛计数 + where [!] + 最后非空候选签名）
 --      返回的 JavaMethod 链式 :hook(...) / :invokeOrigin(...)
 --
--- 目标：fridalabs 0x1 ~ 0x5（任意一个均可，脚本自动探测当前进程对应素材；0x1~0x5 需传完整包名）
--- 运行：./splyra -p com.ad2001.frida0x5 -s lua/test_find_api.lua
---       ./splyra repl -p com.ad2001.frida0x5 -s lua/test_find_api.lua
+-- 目标：必须安装 fridalabs 0x1 ~ 0x5 靶场中的任意一个（脚本按当前进程包名选择对应素材）
+-- 运行：./splyra -p <靶场包名> -s test_find_api.lua
+--       ./splyra repl -p <靶场包名> -s test_find_api.lua
 
 local Java = require("Java")
 local Log = require("Log")

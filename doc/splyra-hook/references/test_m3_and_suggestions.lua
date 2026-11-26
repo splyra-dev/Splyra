@@ -1,3 +1,8 @@
+-- M3 用例：Json / Crypto / Fs / smali / xrefs / 分页 / 缓存自动失效
+-- 大部分用例与目标 App 无关，可直接在任意进程跑；
+-- 少数涉及 Dex 交叉引用与 hook 的用例只在 fridalabs 0x5 上启用，其它包会自动跳过对应分支。
+-- 运行：./splyra eval -p <pkg> -f test_m3_and_suggestions.lua
+
 local Json = require("Json")
 local Crypto = require("Crypto")
 local Fs = require("Fs")

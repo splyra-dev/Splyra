@@ -463,7 +463,7 @@ class SplyraCliTests(unittest.TestCase):
             self.assertIn("---@field readU8", il_stubs)
 
     def test_docs_toc_covers_every_numbered_section(self):
-        """doc/api.md 与 references 副本必须逐节收录在目录中，且两份内容一致。"""
+        """doc/api.md 必须逐节收录在目录中（references 副本若存在则须与之一致）。"""
         root = os.path.dirname(os.path.abspath(SPLYRA_PATH))
         for rel in ("doc/api.md", "doc/splyra-hook/references/api.md"):
             path = os.path.join(root, rel)
@@ -493,6 +493,41 @@ class SplyraCliTests(unittest.TestCase):
         if a.is_file() and b.is_file():
             self.assertEqual(a.read_text(encoding="utf-8"), b.read_text(encoding="utf-8"),
                              "doc/api.md and references/api.md have drifted apart")
+
+    def test_skill_package_is_self_contained(self):
+        """doc/splyra-hook/ 会单独打成 zip 发布，包内不得出现指向仓库其它目录的悬空引用。
+
+        这条守卫用来防止再把仓库内的文件（lua/ 下的脚本、lua-stubs/、仓内单测等）
+        写进 skill 的说明或 references 目录，用户解压后根本找不到。
+        """
+        root = os.path.dirname(os.path.abspath(SPLYRA_PATH))
+        skill_dir = os.path.join(root, "doc", "splyra-hook")
+        if not os.path.isdir(skill_dir):
+            self.skipTest("doc/splyra-hook not present")
+
+        # 1) references/ 只应包含文档、真机 lua 脚本与示例；仓内 Python 单测不得混入
+        ref_dir = os.path.join(skill_dir, "references")
+        stray = [
+            n for n in sorted(os.listdir(ref_dir))
+            if n.endswith((".py", ".pyc", ".kts", ".gradle"))
+        ]
+        self.assertEqual(stray, [], f"skill references/ 混入了仓库内文件: {stray}")
+
+        # 2) skill 内所有文本不得引用仓库内路径
+        forbidden = re.compile(r"(?<![\w/])(lua/test_|lua/0x|lua-stubs/|app/src/|doc/api\.md|references/test_splyra_cli)")
+        offenders = []
+        for dirpath, _, names in os.walk(skill_dir):
+            for name in names:
+                if not name.endswith((".md", ".lua")):
+                    continue
+                path = os.path.join(dirpath, name)
+                for lineno, line in enumerate(
+                    pathlib.Path(path).read_text(encoding="utf-8").splitlines(), 1
+                ):
+                    if forbidden.search(line):
+                        rel = os.path.relpath(path, skill_dir)
+                        offenders.append(f"{rel}:{lineno}: {line.strip()[:90]}")
+        self.assertEqual(offenders, [], "skill 内存在指向仓库其它目录的引用:\n" + "\n".join(offenders))
 
     def test_push_tiers_content_write_media_fallback_and_sha_skip(self):
         # 1. push_via_remote_file uses content write first and accepts stream ok

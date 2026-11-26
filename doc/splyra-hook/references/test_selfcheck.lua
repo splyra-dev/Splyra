@@ -1,5 +1,5 @@
 -- Splyra 全模块非破坏性真机自检脚本（可在任意已加载进程中直接运行）
--- 运行方式：./splyra eval -f lua/test_selfcheck.lua 或 ./splyra -p 0x8 -l lua/test_selfcheck.lua
+-- 运行方式：./splyra eval -p <pkg> -f test_selfcheck.lua  或  ./splyra -p <pkg> -l test_selfcheck.lua
 
 local Native = require("Native")
 local Log = require("Log")

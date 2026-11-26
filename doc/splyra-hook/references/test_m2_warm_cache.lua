@@ -1,7 +1,7 @@
 -- M2 热缓存验证：命中缓存时零扫描、零 libdexkit.so 加载
 -- 用法（两阶段，必须在不同进程中执行）：
---   1) 冷启动写缓存：  ./splyra eval -p <pkg> -f lua/test_m3_and_suggestions.lua   （或任意含 m2_verify_cache 的构建）
---   2) 重启 App 后验证：./splyra eval -p <pkg> -f lua/test_m2_warm_cache.lua
+--   1) 冷启动写缓存：  ./splyra eval -p <pkg> -f test_m3_and_suggestions.lua   （或任意含 m2_verify_cache 的构建）
+--   2) 重启 App 后验证：./splyra eval -p <pkg> -f test_m2_warm_cache.lua
 --
 -- 注意：Dex.cached 默认会把 builder 的 string.dump(fn) SHA-256 纳入缓存指纹，
 -- 因此换成「另一个脚本里的匿名函数」必然不命中（这是自动失效特性在正常工作）。

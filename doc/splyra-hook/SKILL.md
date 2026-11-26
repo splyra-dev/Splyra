@@ -37,13 +37,13 @@ Splyra 是一个基于 LSPosed (LibXposed API 102) 的 Android 动态 Hook 框�
 
 ### 1. `-p` 支持动态匹配包名，仅在多匹配或未匹配时需写全名
 
-`-p <词>` 会依次在 **LSPosed 作用域** 和 **已安装应用列表** 中按「精确 -> 末段精确 -> 后缀 -> 子串」动态匹配真实包名（例如 `-p 0x5` 会自动匹配 `com.ad2001.frida0x5`）：
+`-p <词>` 会依次在 **LSPosed 作用域** 和 **已安装应用列表** 中按「精确 -> 末段精确 -> 后缀 -> 子串」动态匹配真实包名（例如 `-p notes` 会自动匹配 `com.miui.notes`）：
 
 ```bash
 # 作用域或已安装列表唯一命中时可直接缩写
-./splyra -p 0x5 -s my_test.lua
-# 若同时安装多个相近后缀（如 foo0x5 与 bar0x5），CLI 会列出候选并报错提示你写更具体或完整包名
-./splyra -p com.ad2001.frida0x5 -s my_test.lua
+./splyra -p notes -s my_test.lua
+# 若同时安装多个相近后缀的包，CLI 会列出候选并报错提示你写更具体或完整包名
+./splyra -p com.miui.notes -s my_test.lua
 ```
 
 `splyra` 会严格校验 `-p` 仅包含包名允许字符（字母/数字/`.`/`_`/`-`），并在未匹配到真实包名时直接报错退出，不再静默推送空占位。
@@ -373,15 +373,16 @@ end
 - `references/test_m2_lazy_and_scan.lua` — Dex 惰性加载、全 APK 检索、交叉引用、内存 DEX（21 项）
 - `references/test_m2_warm_cache.lua` — 热缓存零 DexKit 加载验证（两阶段运行）
 - `references/test_m3_and_suggestions.lua` — Json/Crypto/Fs/smali/xrefs/分页/自动失效（23 项）
-- `references/test_splyra_cli.py` — CLI 单元测试（17 项，含注入防护/中文路径/JSON 输出/项目打包与三档推送/文档与存根一致性）
-- `references/examples/0x*_exp.lua` — 各 FridaLabs 小目标的实战脚本
+- `references/examples/0x*_exp.lua` — 各 FridaLabs 小目标的实战脚本（需自行安装对应靶场 App 才有意义）
 
 ### 测试脚本的运行方式
+
+这批脚本**不绑定任何特定 App**：除 `test_dex.lua` 全量扫描依赖目标内有足够多类之外，其余脚本用任意已授作用域的 App 都能跑。下面以 `<pkg>` 代指你自己的目标包名，以 `references/` 代指本 skill 包解压后的路径（若 `cd` 进了 `references/` 目录，直接写 `test_m3_and_suggestions.lua` 即可）。
 
 `test_m*.lua` 是 REPL 注入风格（顶层 `return` 字符串结果），用 `eval` 跑：
 
 ```bash
-# 无副作用的用例
+# 无副作用的用例（先起一个 <pkg> 进程即可）
 ./splyra eval -p <pkg> -f references/test_m3_and_suggestions.lua
 
 # 需要干净进程的用例（Dex 惰性加载类）：先重启，再 eval
@@ -394,10 +395,13 @@ sleep 8
 ./splyra eval -p <pkg> -f references/test_m2_warm_cache.lua   # 第 1 次：写入
 # 重启 App
 ./splyra eval -p <pkg> -f references/test_m2_warm_cache.lua   # 第 2 次：热命中零加载
-
-# CLI 单测（无需设备）
-python3 references/test_splyra_cli.py
 ```
+
+> **脚本与目标的依赖关系**：
+> - `test_selfcheck.lua`、`test_m1.lua`、`test_m2_*.lua` 与目标 App 无关，任意已授作用域的进程都能跑。
+> - `test_dex.lua`、`test_find_api.lua` 必须装在 fridalabs 0x1~0x5 靶场上才有意义（脚本按包名挑选素材类）。
+> - `test_m3_and_suggestions.lua` 大部分用例与包无关，个别 xref/hook 用例只在 0x5 上启用，其它包自动跳过。
+> - 脚本头部出现的 `com.ad2001.frida0x5` 只是作者自测靶场，跑自己的目标时换成你的 `<pkg>`。
 
 > **测完必须清理残留脚本，否则会污染后续测试。** `-s` 推送的脚本会在**下次启动进程时自动执行**，有两个存放位置，都要清：
 >

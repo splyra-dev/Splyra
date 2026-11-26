@@ -105,10 +105,10 @@ end
 | `./splyra -p 0x8 -l debug.lua -b` | 推送前先用宿主机 LuaJIT 编译为 `.luac`（启动更快）。**未指定 `--arch` 时自动按目标 ABI 选择 32/64 位**；显式 `--arch` 或预编译 `.luac` 的 FR2 头与目标 ABI 冲突时直接拒绝执行，`--force` 可跳过 |
 | `./splyra -p 0x8 -l debug.lua -r` | 触发 LSPosed API 102 **模块热重载**（不杀 App）。注意：这仅适用于**更新 Splyra 模块 APK 后**让新代码生效，不会重新执行 Lua 脚本；失败或框架返回 `UNSUPPORTED` 时退出码为 1。若要在不重启 App 的前提下执行新脚本，请用 `splyra eval -p <pkg> -f <script.lua>`，或去掉 `-r` 冷重启 |
 | `./splyra repl -p 0x8` | 通过按进程隔离的抽象域 Unix 套接字 `@splyra_ipc_<processName>` 连接交互式 LuaJIT REPL（无 `-p` 时回退主进程全局 `@splyra_repl`；彻底不监听 TCP `27042` 以避开反 Frida 端口检测） |
-| `./splyra repl -p 0x8 -l lua/test_0x8.lua` | 推脚本、重启目标并进入交互式 REPL，同时实时滚动打印后台 Logcat |
+| `./splyra repl -p <pkg> -l my_test.lua` | 推脚本、重启目标并进入交互式 REPL，同时实时滚动打印后台 Logcat |
 | `./splyra repl --no-log` | 进入 REPL 但关闭后台实时日志输出 |
-| `./splyra eval -p 0x8 "return require('Sys').pid()"` | 按包 IPC 向指定运行中目标进程发送 Lua 表达式求值并打印结果（也可 `./splyra -e "..."`） |
-| `./splyra eval -p 0x8 -f lua/test_selfcheck.lua` | 单次执行本地 Lua 文件并回显输出 |
+| `./splyra eval -p <pkg> "return require('Sys').pid()"` | 按包 IPC 向指定运行中目标进程发送 Lua 表达式求值并打印结果（也可 `./splyra -e "..."`） |
+| `./splyra eval -p <pkg> -f my_test.lua` | 单次执行本地 Lua 文件并回显输出 |
 | `./splyra log -c -t Splyra` | 清空缓冲区并监听指定 Tag 日志 |
 | `./splyra scope list` / `scope add <pkg>` | 查看或申请将包名加入 LSPosed 模块作用域 |
 | `./splyra info` | 查看模块版本、作用域及运行中的目标进程 |
@@ -888,7 +888,7 @@ assert(#Fs.list(dir) == 1)
 - `cb(className, entries, rc)`：`entries` 为数组，每项含 `{ name, sig, signature, fnPtr, resolved }`
   - `fnPtr` 为注册的函数地址（`Ptr`），`resolved` 为 `Native.resolve(fnPtr)` 结果（所属 `.so` 与符号）
 - 不传 `cb` 时自动把所属 `.so + offset` 打印到日志
-- `opts.filter`：类名过滤（子串匹配，如 `"com.ad2001"`）
+- `opts.filter`：类名过滤（子串匹配，如 `"com.example.game"`）
 - 返回句柄支持 `:enable([bool])` / `:isEnabled()` / `:unhook()` / `:isUnhooked()`
 
 ```lua
