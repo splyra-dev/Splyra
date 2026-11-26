@@ -743,6 +743,59 @@ class SplyraCliTests(unittest.TestCase):
         for topic in ("versionCode", "versionName", "keystore.properties", "assembleRelease", "printVersion"):
             self.assertIn(topic, text, f"发布文档缺少 {topic} 说明")
 
+    def test_release_outputs_and_abi_filter(self):
+        """发布产物命名、ABI 过滤、skill 打包任务的约定不能被改坏。"""
+        root = os.path.dirname(os.path.abspath(SPLYRA_PATH))
+        gradle = pathlib.Path(os.path.join(root, "app/build.gradle.kts"))
+        if not gradle.is_file():
+            self.skipTest("app/build.gradle.kts not present")
+        text = gradle.read_text(encoding="utf-8")
+
+        # 只打 arm64-v8a（其余架构由 Zig 编译但被 AGP 过滤掉）
+        self.assertIn('abiFilters', text)
+        self.assertRegex(text, r'abiFilters\s*\+=\s*listOf\("arm64-v8a"\)')
+
+        # APK 后缀用大写 K，避免 QQ 传文件时被改名
+        self.assertIn('.apK', text, "APK 后缀应为 .apK")
+        self.assertIn('"Splyra-$versionNameText.apK"', text)
+
+        # skill zip 命名与位置
+        self.assertIn('splyra-skill-', text)
+        self.assertIn('File(projectDir, "release")', text,
+                      "产物应落在 app/release，不能用 file(\"release\")（会跟随工作目录）")
+
+        # 元数据同步 + 一键发布任务
+        for task in ("updateSkillMeta", "packageSkill", "collectReleaseApk", '"release"'):
+            self.assertIn(task, text, f"缺少任务 {task}")
+
+    def test_skill_metadata_fields_are_auto_syncable(self):
+        """SKILL.md 的版本字段必须存在且格式可被 updateSkillMeta 正则匹配。"""
+        root = os.path.dirname(os.path.abspath(SPLYRA_PATH))
+        skill = os.path.join(root, "doc/splyra-hook/SKILL.md")
+        if not os.path.isfile(skill):
+            self.skipTest("SKILL.md not present")
+        text = pathlib.Path(skill).read_text(encoding="utf-8")
+
+        self.assertTrue(text.startswith("---\n"), "SKILL.md 应以 YAML frontmatter 开头")
+        fm_end = text.index("\n---\n", 4)
+        frontmatter = text[:fm_end]
+
+        for field in ("version", "splyra-version", "cli-version", "last-updated"):
+            pattern = re.compile(rf"(?m)^\s{{2}}{re.escape(field)}:\s*\S+")
+            self.assertRegex(frontmatter, pattern, f"metadata 缺少可同步的 {field} 字段")
+
+    def test_skill_zip_sources_exclude_local_junk(self):
+        """skill 打包不得把 .DS_Store / __pycache__ 等本地残留带进 zip。"""
+        root = os.path.dirname(os.path.abspath(SPLYRA_PATH))
+        gradle = pathlib.Path(os.path.join(root, "app/build.gradle.kts"))
+        if not gradle.is_file():
+            self.skipTest("app/build.gradle.kts not present")
+        text = gradle.read_text(encoding="utf-8")
+        self.assertIn(".DS_Store", text)
+        self.assertIn("__pycache__", text)
+        # zip 内顶层目录必须是 splyra-hook，解压即得完整 skill
+        self.assertIn('into("splyra-hook")', text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

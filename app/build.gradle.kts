@@ -1,3 +1,4 @@
+import java.time.LocalDate
 import java.util.Properties
 
 plugins {
@@ -51,6 +52,12 @@ android {
         versionCode = splyraCommitCount
         versionName = splyraVersionName
 
+        // 只把 arm64-v8a 打进 APK。
+        // Zig 端仍编译全部四个架构到 src/main/jniLibs，这里由 AGP 过滤掉其余三个，
+        // 好处是 native 代码零改动，需要其它 ABI 时只改这一行即可。
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     signingConfigs {
@@ -182,17 +189,25 @@ run {
     }
 }
 
-// ==================== 打包成功后校验签名并给出提示 ====================
-// 挂在 packageRelease 之后，确认 APK 真的被签上而非只是“构建成功”。
-// 闭包里只捕获 File / String 等可序列化值，避免把 Project 带进 configuration cache。
+// ==================== 发布产物：重命名 + 签名校验 ====================
+// 用独立任务而不是挂在 packageRelease 的 doLast 上：
+// packageRelease 一旦 UP-TO-DATE 就不会执行 doLast，产物就不会被重命名。
+// 闭包里只捕获 File / String，避免把 Project 带进 configuration cache。
 val releaseApkDirs: List<File> = listOf(
     file("build/outputs/apk/release"),
     file("build/outputs/apk"),
 )
-run {
-    val versionNameText = splyraVersionName
+
+tasks.register("collectReleaseApk") {
+    group = "release"
+    description = "把 release APK 复制为 app/release/Splyra-<版本>.apK 并校验签名"
+    dependsOn("assembleRelease")
+
+    val versionNameText = splyraVersionName.removeSuffix("-dirty")
     val versionCodeText = splyraCommitCount.toString()
     val apkDirs = releaseApkDirs
+    // 明确指向 app/release，file("release") 会跟随 Gradle 的工作目录而不稳定
+    val releaseOutDir = File(projectDir, "release")
     val apksigner = sequenceOf(
         System.getenv("ANDROID_HOME"),
         System.getenv("ANDROID_SDK_ROOT"),
@@ -206,42 +221,134 @@ run {
         .map { File(it, "apksigner") }
         .firstOrNull { it.canExecute() }
 
-    tasks.matching { it.name == "packageRelease" }.configureEach {
-        doLast {
-            val apk = apkDirs
-                .filter { it.isDirectory }
-                .flatMap { dir ->
-                    dir.walkTopDown().filter { it.isFile && it.name.endsWith(".apk") }.toList()
-                }
-                .maxByOrNull { it.lastModified() }
-            println()
-            if (apk == null) {
-                println("⚠️  未找到 release APK 产物，请检查 build/outputs/apk/release/")
-                return@doLast
+    doLast {
+        val apk = apkDirs
+            .filter { it.isDirectory }
+            .flatMap { dir ->
+                dir.walkTopDown().filter { it.isFile && it.name.endsWith(".apk") }.toList()
             }
-            println("🔐 签名成功：${apk.absolutePath}")
-            println("📦 版本：$versionNameText  (versionCode=$versionCodeText)")
-            if (apksigner != null) {
-                val proc = ProcessBuilder(
-                    apksigner.absolutePath, "verify", "--print-certs", apk.absolutePath
-                ).redirectErrorStream(true).start()
-                val out = proc.inputStream.bufferedReader().readText()
-                val code = proc.waitFor()
-                if (code == 0) {
-                    out.lineSequence()
-                        .firstOrNull { "certificate DN" in it }
-                        ?.let { println("✅ 证书：${it.substringAfter("certificate DN:")}") }
-                    out.lineSequence()
-                        .firstOrNull { "SHA-256 digest" in it }
-                        ?.let { println("🔑 SHA-256：${it.substringAfter("SHA-256 digest:").trim()}") }
-                } else {
-                    println("❌ apksigner 校验失败（退出码 $code）：")
-                    out.trim().lines().take(5).forEach { println("   $it") }
-                }
+            .maxByOrNull { it.lastModified() }
+        println()
+        if (apk == null) {
+            println("⚠️  未找到 release APK 产物，请检查 build/outputs/apk/release/")
+            return@doLast
+        }
+        releaseOutDir.mkdirs()
+        // 后缀故意写成 .apK（大写 K）：QQ 传文件时不会把它识别为 apk 而自动改名/拦截
+        val finalApk = File(releaseOutDir, "Splyra-$versionNameText.apK")
+        apk.copyTo(finalApk, overwrite = true)
+        println("🔐 签名成功：${finalApk.absolutePath}")
+        println("📦 版本：$versionNameText  (versionCode=$versionCodeText)")
+        if (apksigner != null) {
+            val proc = ProcessBuilder(
+                apksigner.absolutePath, "verify", "--print-certs", finalApk.absolutePath
+            ).redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val code = proc.waitFor()
+            if (code == 0) {
+                out.lineSequence()
+                    .firstOrNull { "certificate DN" in it }
+                    ?.let { println("✅ 证书：${it.substringAfter("certificate DN:")}") }
+                out.lineSequence()
+                    .firstOrNull { "SHA-256 digest" in it }
+                    ?.let { println("🔑 SHA-256：${it.substringAfter("SHA-256 digest:").trim()}") }
             } else {
-                println("⚠️  未找到 apksigner，跳过签名校验（设置 ANDROID_HOME 或装 build-tools）")
+                println("❌ apksigner 校验失败（退出码 $code）：")
+                out.trim().lines().take(5).forEach { println("   $it") }
             }
-            println()
+        } else {
+            println("⚠️  未找到 apksigner，跳过签名校验（设置 ANDROID_HOME 或装 build-tools）")
+        }
+        println()
+    }
+}
+
+// ==================== Skill 元数据同步与打包 ====================
+// doc/splyra-hook/ 会单独作为 zip 发布。版本号分散在三处，容易漂移，这里统一处理：
+//   version        -> skill 自身版本，仓库内维护（splyra.json 风格的常量）
+//   splyra-version -> 跟随 APK 的 versionName
+//   cli-version    -> 跟随 ./splyra 脚本里的 __version__
+//   last-updated   -> 执行本任务当天
+// 设计成独立任务而非挂在 assembleRelease 上：构建不改源文件，避免工作区变脏。
+val skillDir: File = rootProject.file("doc/splyra-hook")
+val skillMd: File = File(skillDir, "SKILL.md")
+
+fun readCliVersion(): String {
+    val cli = rootProject.file("splyra")
+    if (!cli.isFile) return "unknown"
+    val m = Regex("""(?m)^__version__\s*=\s*["']([^"']+)["']""").find(cli.readText(Charsets.UTF_8))
+    return m?.groupValues?.get(1) ?: "unknown"
+}
+
+tasks.register("updateSkillMeta") {
+    group = "release"
+    description = "把当前 APK 版本 / CLI 版本 / 日期写回 doc/splyra-hook/SKILL.md"
+
+    // 值在配置阶段算好，闭包里只捕获 String / File，兼容 configuration-cache。
+    // 改写逻辑也放进闭包内部，避免引用脚本级函数而把脚本对象序列化进去。
+    val apkVersion = splyraVersionName.removeSuffix("-dirty")
+    val cliVersion = readCliVersion()
+    val today = LocalDate.now().toString()
+    val target = skillMd
+
+    doLast {
+        if (!target.isFile) {
+            println("⚠️  未找到 $target，跳过 skill 元数据同步")
+            return@doLast
+        }
+        fun setField(text: String, key: String, value: String): String {
+            val re = Regex("(?m)^(\\s{2})" + Regex.escape(key) + ":\\s*.*$")
+            return if (re.containsMatchIn(text)) {
+                re.replace(text, "$1$key: $value")
+            } else {
+                text.replaceFirst(Regex("(?m)^metadata:\\s*$"), "metadata:\n  $key: $value")
+            }
+        }
+        val before = target.readText(Charsets.UTF_8)
+        var after = before
+        after = setField(after, "splyra-version", apkVersion)
+        after = setField(after, "cli-version", cliVersion)
+        after = setField(after, "last-updated", "'$today'")
+        if (after == before) {
+            println("ℹ️  SKILL.md 元数据已是最新（splyra=$apkVersion cli=$cliVersion date=$today）")
+        } else {
+            target.writeText(after, Charsets.UTF_8)
+            println("✅ 已更新 SKILL.md 元数据：splyra-version=$apkVersion cli-version=$cliVersion last-updated=$today")
         }
     }
+}
+
+tasks.register<Zip>("packageSkill") {
+    group = "release"
+    description = "把 doc/splyra-hook 打成 splyra-skill-<版本>.zip（解压即为完整 skill 目录）"
+
+    archiveFileName.set("splyra-skill-${splyraVersionName.removeSuffix("-dirty")}.zip")
+    destinationDirectory.set(File(projectDir, "release"))
+    from(skillDir) {
+        // 排除开发者本地残留，保证 zip 干净
+        exclude("**/.DS_Store", "**/*.swp", "**/__pycache__/**")
+    }
+    // zip 内顶层目录名固定为 splyra-hook
+    into("splyra-hook")
+
+    // 先同步元数据，避免包里版本号落后
+    dependsOn("updateSkillMeta")
+    // 元数据改过之后要重新打包，否则 Gradle 会认为输入没变
+    mustRunAfter("updateSkillMeta")
+
+    doLast {
+        val zf = archiveFile.get().asFile
+        println("📚 Skill 包：${zf.absolutePath} (${zf.length() / 1024} KB)")
+    }
+}
+
+// ==================== 一键发布 ====================
+// ./gradlew release  ->  同步 skill 元数据 + 打 skill zip + 出签名 APK
+// 两个产物都落在 app/release/：
+//   Splyra-<版本>.apK
+//   splyra-skill-<版本>.zip
+tasks.register("release") {
+    group = "release"
+    description = "一键产出发布包：Splyra-<版本>.apK 与 splyra-skill-<版本>.zip"
+    dependsOn("collectReleaseApk", "packageSkill")
 }

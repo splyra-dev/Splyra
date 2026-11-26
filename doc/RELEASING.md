@@ -47,45 +47,77 @@ cp keystore.properties.example keystore.properties
 
 ## 打发布包
 
+一键产出两个发布物：
+
 ```bash
-# 确认版本号
-./gradlew printVersion
-
-# 正式包（需要 keystore.properties；产物在 app/build/outputs/apk/release/）
-./gradlew assembleRelease
-
-# 调试包
-./gradlew assembleDebug
+./gradlew release
 ```
 
-`assembleRelease` 成功后会自动用 `apksigner` 校验产物并打印：
+等价于依次执行 `updateSkillMeta` → `packageSkill` → `assembleRelease` → `collectReleaseApk`。
+产物都在 `app/release/`：
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `Splyra-<版本>.apK` | 签名 APK。**后缀是大写 K**，避免 QQ 传文件时按扩展名自动改名或拦截 |
+| `splyra-skill-<版本>.zip` | skill 包，解压即得 `splyra-hook/` 目录，可直接放进 `~/.claude/skills/` |
+
+`collectReleaseApk` 会用 `apksigner` 校验产物并打印：
 
 ```
-🔐 签名成功：.../app/build/outputs/apk/release/app-release.apk
-📦 版本：0.1.0+d0f3a18  (versionCode=31)
+🔐 签名成功：.../app/release/Splyra-0.1.0+962d18d.apK
+📦 版本：0.1.0+962d18d  (versionCode=34)
 ✅ 证书： CN=KuLiPai
 🔑 SHA-256：09c02bfe...
 ```
 
 看到这一段就说明 APK 确实被签上了、且签名与发布 key 一致，可以直接分发。
 
-Zig 原生库（四个 ABI 的 `libsplyra.so`）由 `preBuild` 自动联动 `buildZigNative` 任务编译进 `src/main/jniLibs/`，不需要单独跑。
+### 只跑其中一部分
+
+```bash
+./gradlew printVersion       # 只看版本号
+./gradlew assembleRelease    # 只出 APK（在 build/outputs/apk/release/，不重命名）
+./gradlew collectReleaseApk  # 出 APK 并重命名到 app/release/
+./gradlew updateSkillMeta    # 只同步 SKILL.md 元数据
+./gradlew packageSkill       # 只打 skill zip（会先同步元数据）
+./gradlew assembleDebug      # 调试包
+```
+
+### ABI
+
+APK 只包含 **arm64-v8a**（`defaultConfig.ndk.abiFilters`）。Zig 端仍编译四个架构到
+`src/main/jniLibs/`，由 AGP 在打包时过滤掉其余三个；需要其它 ABI 时只改
+`abiFilters` 那一行，native 代码无需改动。只留 arm64 可把 APK 从约 10 MB 降到 3.7 MB。
+
+### skill 元数据
+
+`doc/splyra-hook/SKILL.md` 的 frontmatter 有三个版本字段，`updateSkillMeta` 会按各自来源自动更新：
+
+| 字段 | 来源 |
+| :--- | :--- |
+| `version` | skill 自身版本，手动维护 |
+| `splyra-version` | 当前 APK 的 `versionName` |
+| `cli-version` | `./splyra` 里的 `__version__` |
+| `last-updated` | 执行任务当天日期 |
+
+该任务**不挂在 `assembleRelease` 上**，避免每次构建都修改源文件、让版本号带上 `-dirty`。
+`packageSkill` 会先跑它，所以 zip 里的元数据始终是最新的。改完后记得把 `SKILL.md` 一起提交。
+
+Zig 原生库由 `preBuild` 自动联动 `buildZigNative` 编译进 `src/main/jniLibs/`，不需要单独跑。
 
 ## 发布 checklist
 
 1. 提交所有改动（否则版本号会带 `-dirty`）
-2. 需要正式版本号时打 tag：`git tag v0.2.0 && git push --tags`
-3. `./gradlew printVersion` 确认 versionCode / versionName
-4. `./gradlew assembleRelease`
-5. `apksigner verify --print-certs <apk>` 确认签名与发布 key 一致
+2. 需要正式版本号时打 tag：`git tag v0.3.0 && git push --tags`（HEAD 上的 `vX.Y.Z` tag 会成为 versionName 的基础版本）
+3. `./gradlew release` 一键产出 APK 与 skill zip
+4. 检查输出里的 `🔐 / ✅ / 🔑` 三行，确认签名证书是发布 key
+5. 把 `app/release/` 下两个产物发出去
+6. 若 `updateSkillMeta` 改动了 `SKILL.md`，把该文件一起提交
 
 ## skill 包
 
-`doc/splyra-hook/` 是独立发布的 skill，打包时只压这个目录：
-
-```bash
-cd doc && zip -r ../splyra-hook.zip splyra-hook
-```
+`doc/splyra-hook/` 单独作为 zip 发布，由 `./gradlew packageSkill` 产出
+`app/release/splyra-skill-<版本>.zip`，解压后顶层是 `splyra-hook/` 目录。
 
 该目录必须自包含——不得引用仓库里的 `lua/`、`lua-stubs/`、`app/src/`。
-仓库单测 `lua/test_splyra_cli.py::test_skill_package_is_self_contained` 会守住这条。
+仓库单测 `test_skill_package_is_self_contained` 会守住这条。
