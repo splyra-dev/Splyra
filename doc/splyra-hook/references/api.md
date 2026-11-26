@@ -53,6 +53,7 @@
   - [11.5 自省、Smali 反汇编与交叉引用扩展](#115-自省smali-反汇编与交叉引用扩展)
   - [11.6 CLI 结构化输出 (`--json`)](#116-cli-结构化输出---json)
   - [11.7 `Bundle` 模块 (`require("Bundle")`) 与多文件 `.sly` 项目](#117-bundle-模块-requirebundle-与多文件-sly-项目)
+  - [11.8 独立模块 APK 打包 (`./splyra build`)](#118-独立模块-apk-打包-splyra-build)
 
 ---
 
@@ -101,6 +102,7 @@ end
 | :--- | :--- |
 | `./splyra init <dir> [--template basic\|ui\|dex\|il2cpp] [-p <pkg>]` | 创建标准化 Splyra 项目目录（含 `splyra.json`、`.luarc.json` 与 LuaLS 类型提示） |
 | `./splyra -P <dir>` | 将项目目录打包为 `.sly`（ZIP STORE 动静分离）推送运行，支持 `require` 多文件与 `Bundle` 资源，加 `-b` 批量编译 `.luac` |
+| `./splyra build <dir>` | 将项目打包为**独立可安装的 Xposed 模块 APK**（自动改写包名/名称/版本/描述/图标/作用域、按需裁剪 `DexKit`、16KB 对齐并签名）；加 `--sly` 仅产出单文件 `.sly` |
 | `./splyra -p 0x8 -l debug.lua` | 推送脚本（首选 `RemoteFile` 流式直写 -> 自动回退 `Android/media/<pkg>/.splyra/` -> `/data/local/tmp`；可显式 `--media` 或 `--tmp`），强停并拉起目标 |
 | `./splyra -p 0x8 -l debug.lua -b` | 推送前先用宿主机 LuaJIT 编译为 `.luac`（启动更快）。**未指定 `--arch` 时自动按目标 ABI 选择 32/64 位**；显式 `--arch` 或预编译 `.luac` 的 FR2 头与目标 ABI 冲突时直接拒绝执行，`--force` 可跳过 |
 | `./splyra -p 0x8 -l debug.lua -r` | 触发 LSPosed API 102 **模块热重载**（不杀 App）。注意：这仅适用于**更新 Splyra 模块 APK 后**让新代码生效，不会重新执行 Lua 脚本；失败或框架返回 `UNSUPPORTED` 时退出码为 1。若要在不重启 App 的前提下执行新脚本，请用 `splyra eval -p <pkg> -f <script.lua>`，或去掉 `-r` 冷重启 |
@@ -973,3 +975,24 @@ end)
 > - `Bundle.loadDex(path, [opts])` / `Bundle.loadSo(nameOrPath, [opts])`：找不到、提取失败或加载（`DexClassLoader` / `dlopen`）失败时直接抛出 Lua 错误（`luaL_error`）；如需容错回退，请使用 `pcall` 包裹。
 >
 > **补充**：`Java.loadDex(dexPath, optDirOrOpts)` 现也支持传入 `{ optDir?, nativeLibDir?, parent? }` 表，以及 `Java.loadDexBytes(bytes, [parent])` 直接内存加载。
+
+### 11.8 独立模块 APK 打包 (`./splyra build`)
+
+使用 `./splyra build <project_dir>` 可将任意 Splyra 项目秒级封装为**完全独立可安装的 Xposed 模块 APK**（基于 `./gradlew buildStub` 产出的极简 `:stub` 壳，无需 Gradle/源码环境）：
+
+```bash
+# 使用项目或全局 ~/.splyra/keystore.properties 正式签名打包
+./splyra build ./my-mod --name "我的模块" --id com.author.mymod --scope com.target.app
+
+# 本地临时测试签名 + 自动安装到手机（还支持 --ext .apK / --sly 单文件导出）
+./splyra build ./my-mod --debug-sign --install
+```
+
+- **Stub 壳放置与查找顺序**：纯脚本用户拿到发布页分发的 `Splyra-stub-*.apk` 后，只需将其放到全局 **`~/.splyra/stub/`**（或单项目的 `<project>/.splyra/stub/`）即可直接运行 `./splyra build`（无需源码仓库、JDK 或 Gradle）；CLI 按 `--stub` ➔ `SPLYRA_STUB_APK` ➔ `<project>/.splyra/stub/` ➔ `~/.splyra/stub/` ➔ 仓库 `app/release/` 依次查找。
+- **自动按需瘦身 (`dexkit`)**：默认 `"auto"` 扫描 `src/**/*.lua`；仅当脚本显式调用 `require("Dex")` 或 `Java.dex` 时才保留 `libdexkit.so`，否则自动裁剪以减小包体积（若仅使用离线描述符或需强制开关，可用 `--dexkit` / `--no-dexkit` 或在 `splyra.json` 配置 `build.dexkit`）。
+- **Standalone 安全隔离**：打包后的独立模块内嵌只读 `assets/splyra_code.sly` / `assets/splyra_res.sly`（通过 `mmap` 零拷贝挂载），默认锁定内置加载源（不回退外部 `RemoteFile` / `/sdcard/Android/media` / `/data/local/tmp`）、默认关闭 `@splyra_repl` 调试套接字与持久化落盘日志（可按需加 `--debug-repl` / `--session-log` 开启）。
+- **4 级签名密钥优先级**（格式兼容 `keystore.properties`）：
+  1. CLI 显式指定：`--keystore-props <file>` 或 `--keystore <jks> --ks-alias <alias> --ks-pass <pass|env:VAR|file:PATH>`
+  2. 项目目录 `<project>/keystore.properties`（或 `splyra.json` 中 `signing.keystoreProperties`）
+  3. 全局 `~/.splyra/keystore.properties` ➔ 仓库根目录 `keystore.properties`
+  4. `--debug-sign` 自动生成并使用 `~/.splyra/debug.keystore`

@@ -30,6 +30,7 @@ class SplyraModule : XposedModule() {
 
     companion object {
         private const val TAG = "Splyra"
+        private const val FLAG_ENABLE_REPL = 1
 
         private const val DEBUG_LUA_PATH = "/data/local/tmp/a.lua"
         private const val DEBUG_LUAC_PATH = "/data/local/tmp/a.luac"
@@ -78,6 +79,15 @@ class SplyraModule : XposedModule() {
     private external fun nativeStartEngine(scriptBytes: ByteArray, processName: String)
 
     private external fun nativeStartEngineBundle(codeFd: Int, resFd: Int, processName: String)
+
+    private external fun nativeStartEngineEmbeddedApk(apkFd: Int, processName: String, flags: Int): Boolean
+
+    private external fun nativeStartEngineBundleBytes(
+        codeBytes: ByteArray,
+        resBytes: ByteArray?,
+        processName: String,
+        flags: Int,
+    ): Boolean
 
     private fun openRemoteFd(name: String): Int {
         if (remoteUnsupported) return -1
@@ -157,6 +167,59 @@ class SplyraModule : XposedModule() {
         return true
     }
 
+    private fun tryStartEmbeddedStandalone(processName: String): Boolean {
+        val apkPath = try {
+            moduleApplicationInfo.sourceDir
+        } catch (_: Throwable) {
+            null
+        } ?: return false
+
+        return try {
+            java.util.zip.ZipFile(apkPath).use { zip ->
+                val metaEntry = zip.getEntry("assets/splyra_standalone.json")
+                val metaText = metaEntry?.let { entry ->
+                    zip.getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8) }
+                }
+                val codeEntry = zip.getEntry("assets/splyra_code.sly")
+                if (codeEntry == null) {
+                    if (metaText != null) {
+                        Log.w(TAG, "Standalone stub has no embedded assets/splyra_code.sly; package project with splyra build")
+                        return true
+                    }
+                    return false
+                }
+
+                val debugRepl = metaText != null && Regex(""""debugRepl"\s*:\s*true""").containsMatchIn(metaText)
+                val sessionLog = metaText != null && Regex(""""sessionLog"\s*:\s*true""").containsMatchIn(metaText)
+                JavaBridge.enableSessionLogFile = sessionLog
+                val flags = if (debugRepl) FLAG_ENABLE_REPL else 0
+
+                val resEntry = zip.getEntry("assets/splyra_res.sly")
+                val bothStored = codeEntry.method == java.util.zip.ZipEntry.STORED &&
+                    (resEntry == null || resEntry.method == java.util.zip.ZipEntry.STORED)
+
+                if (bothStored) {
+                    val apkFd = ParcelFileDescriptor.open(File(apkPath), ParcelFileDescriptor.MODE_READ_ONLY).detachFd()
+                    if (nativeStartEngineEmbeddedApk(apkFd, processName, flags)) {
+                        Log.i(TAG, "Loaded embedded standalone bundle (mmap, repl=$debugRepl, logFile=$sessionLog)")
+                        return true
+                    }
+                }
+
+                val codeBytes = zip.getInputStream(codeEntry).use { it.readBytes() }
+                val resBytes = resEntry?.let { zip.getInputStream(it).use { s -> s.readBytes() } }
+                if (nativeStartEngineBundleBytes(codeBytes, resBytes, processName, flags)) {
+                    Log.i(TAG, "Loaded embedded standalone bundle (bytes, repl=$debugRepl, logFile=$sessionLog)")
+                    return true
+                }
+                false
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to load embedded standalone bundle: $e", e)
+            false
+        }
+    }
+
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         super.onModuleLoaded(param)
         Log.d(TAG, "onModuleLoaded ${param.processName}")
@@ -165,6 +228,12 @@ class SplyraModule : XposedModule() {
 
             System.loadLibrary("splyra")
             JavaBridge.attachModule(this)
+
+            // 0. Standalone 内嵌模式：锁死内置 .sly 资源与安全收口策略，不回退外部脚本
+            if (tryStartEmbeddedStandalone(param.processName)) {
+                engineStarted = true
+                return
+            }
 
 
             val mainPkg = param.processName.substringBefore(":")

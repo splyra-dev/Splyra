@@ -1225,6 +1225,9 @@ def cmd_init(args):
         "package": target_pkg,
         "entry": "src/main.lua",
         "luac": False,
+        "description": f"Splyra Xposed Module ({proj_name})",
+        "author": "",
+        "scope": [target_pkg] if target_pkg else [],
     }
     luarc = {
         "$schema": "https://raw.githubusercontent.com/LuaLS/vscode-lua/master/setting/schema.json",
@@ -1243,6 +1246,7 @@ def cmd_init(args):
     files = {
         "splyra.json": json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
         ".luarc.json": json.dumps(luarc, ensure_ascii=False, indent=2) + "\n",
+        ".gitignore": "keystore.properties\n*.jks\n*.keystore\ndist/\n*.apk\n*.apK\n*.sly\n*.luac\n__pycache__/\n.DS_Store\n",
         ".splyra/types/splyra.lua": SPLYRA_META_STUBS,
         "src/main.lua": _template_main_lua(template_name),
         "src/utils/helper.lua": (
@@ -1280,7 +1284,7 @@ def load_project_manifest(project_dir):
         abort_cli(f"解析 splyra.json 失败 ({manifest_path}): {e}")
 
 
-def pack_project_bundles(project_dir, compile_luac=False, arch="64"):
+def pack_project_bundles(project_dir, compile_luac=False, arch="64", keep_debug=False):
     """将项目打包为纯 ZIP STORE 的 `code.sly` 与可选 `res.sly`（动静分离 + 确定性 sha256）"""
     if not os.path.isdir(project_dir):
         abort_cli(f"项目目录不存在: {project_dir}")
@@ -1288,7 +1292,7 @@ def pack_project_bundles(project_dir, compile_luac=False, arch="64"):
     manifest = load_project_manifest(project_dir)
     manifest_path = os.path.join(project_dir, "splyra.json")
 
-    skip_names = {".DS_Store", ".gitkeep"}
+    skip_names = {".DS_Store", ".gitkeep", ".gitignore", "keystore.properties"}
     code_entries = []  # (arcname, bytes)
 
     if os.path.isfile(manifest_path):
@@ -1302,16 +1306,20 @@ def pack_project_bundles(project_dir, compile_luac=False, arch="64"):
         for root, dirs, files in os.walk(walk_root):
             dirs[:] = sorted(
                 d for d in dirs
-                if d not in (".git", ".splyra", "__pycache__", "assets", "dex", "libs")
+                if d not in (".git", ".splyra", "__pycache__", "assets", "dex", "libs", "dist")
             )
             for fname in sorted(files):
-                if fname in skip_names or fname.endswith(".sly") or fname in (".luarc.json", "splyra.json"):
+                if (
+                    fname in skip_names
+                    or fname.endswith((".sly", ".apk", ".apK", ".jks", ".keystore"))
+                    or fname in (".luarc.json", "splyra.json")
+                ):
                     continue
                 full = os.path.join(root, fname)
                 rel = os.path.relpath(full, project_dir).replace(os.sep, "/")
                 if compile_luac and fname.lower().endswith(".lua"):
                     out_bc = os.path.join(tmp_compile_dir, f"{len(code_entries)}.luac")
-                    compile_lua_to_luac(full, out_bc, arch=arch)
+                    compile_lua_to_luac(full, out_bc, arch=arch, keep_debug=keep_debug)
                     with open(out_bc, "rb") as bf:
                         code_entries.append((rel + "c", bf.read()))
                 elif fname.lower().endswith((".lua", ".luac", ".json")):
@@ -1379,6 +1387,790 @@ def _resolve_project_pkg_spec(args, project_dir):
         return raw_pkg
     mf = load_project_manifest(project_dir)
     return mf.get("package") or None
+
+
+# ==================== Standalone APK 打包（AXML / resources.arsc 改写 + 16KB 对齐 + 多级签名） ====================
+
+STUB_PLACEHOLDER_PKG = "com.kulipai.splyra.stub.placeholder"
+STUB_PLACEHOLDER_VER_NAME = "__SPLYRA_VER_NAME__"
+STUB_PLACEHOLDER_LABEL = "__SPLYRA_APP_LABEL__"
+STUB_PLACEHOLDER_DESC = "__SPLYRA_APP_DESC__"
+STUB_PLACEHOLDER_VER_CODE = 99999999
+RES_ATTR_VERSION_CODE = 0x0101021B
+
+DEXKIT_USAGE_RE = re.compile(r"""require\s*\(\s*['"]Dex['"]\s*\)|require\s+['"]Dex['"]|\bJava\.dex\b""")
+ANDROID_PKG_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
+
+
+def _decode_utf8_len(buf, pos):
+    b0 = buf[pos]
+    if (b0 & 0x80) == 0:
+        return b0, pos + 1
+    b1 = buf[pos + 1]
+    return ((b0 & 0x7F) << 8) | b1, pos + 2
+
+
+def _encode_utf8_len(val):
+    if val < 0x80:
+        return bytes((val,))
+    return bytes((0x80 | ((val >> 8) & 0x7F), val & 0xFF))
+
+
+def _decode_utf16_len(buf, pos):
+    w0 = struct.unpack_from("<H", buf, pos)[0]
+    if (w0 & 0x8000) == 0:
+        return w0, pos + 2
+    w1 = struct.unpack_from("<H", buf, pos + 2)[0]
+    return ((w0 & 0x7FFF) << 16) | w1, pos + 4
+
+
+def _encode_utf16_len(val):
+    if val < 0x8000:
+        return struct.pack("<H", val)
+    return struct.pack("<HH", 0x8000 | ((val >> 16) & 0x7FFF), val & 0xFFFF)
+
+
+def _parse_string_pool(buf, off):
+    ctype, hdr_size, chunk_size = struct.unpack_from("<HHI", buf, off)
+    if ctype != 0x0001:
+        raise ValueError(f"Expected RES_STRING_POOL_TYPE (0x0001) at {off}, got 0x{ctype:04x}")
+    str_count, style_count, flags, strings_start, styles_start = struct.unpack_from("<IIIII", buf, off + 8)
+    is_utf8 = (flags & 0x100) != 0
+
+    offsets = [struct.unpack_from("<I", buf, off + hdr_size + i * 4)[0] for i in range(str_count)]
+    strings_base = off + strings_start
+    strings = []
+    for rel_off in offsets:
+        p = strings_base + rel_off
+        if is_utf8:
+            _, p = _decode_utf8_len(buf, p)
+            byte_len, p = _decode_utf8_len(buf, p)
+            strings.append(buf[p : p + byte_len].decode("utf-8"))
+        else:
+            char_len, p = _decode_utf16_len(buf, p)
+            strings.append(buf[p : p + char_len * 2].decode("utf-16le"))
+
+    styles_tail = b""
+    if style_count > 0 and styles_start > 0:
+        styles_off = off + styles_start
+        style_offsets_start = off + hdr_size + str_count * 4
+        style_offsets = buf[style_offsets_start : style_offsets_start + style_count * 4]
+        styles_tail = (style_offsets, buf[styles_off : off + chunk_size])
+    else:
+        styles_tail = None
+    return strings, flags, style_count, styles_tail, chunk_size
+
+
+def _build_string_pool(strings, flags, style_count, styles_tail):
+    is_utf8 = (flags & 0x100) != 0
+    hdr_size = 28
+    str_offsets = []
+    blob = bytearray()
+    for s in strings:
+        str_offsets.append(len(blob))
+        raw_u16 = s.encode("utf-16-le")
+        # Android StringPool 字符数必须按 UTF-16 码元计（emoji 等非 BMP 占 2 码元）
+        utf16_units = len(raw_u16) // 2
+        if is_utf8:
+            raw = s.encode("utf-8")
+            blob.extend(_encode_utf8_len(utf16_units))
+            blob.extend(_encode_utf8_len(len(raw)))
+            blob.extend(raw)
+            blob.append(0)
+        else:
+            blob.extend(_encode_utf16_len(utf16_units))
+            blob.extend(raw_u16)
+            blob.extend(b"\x00\x00")
+
+    while len(blob) % 4 != 0:
+        blob.append(0)
+
+    offsets_table_size = (len(strings) + style_count) * 4
+    strings_start = hdr_size + offsets_table_size
+    style_offset_bytes = b""
+    style_data_bytes = b""
+    styles_start = 0
+    if style_count > 0 and styles_tail is not None:
+        style_offset_bytes, style_data_bytes = styles_tail
+        styles_start = strings_start + len(blob)
+
+    total_size = strings_start + len(blob) + len(style_data_bytes)
+    pad = (4 - (total_size % 4)) % 4
+    total_size += pad
+
+    out = bytearray()
+    out.extend(struct.pack("<HHI", 0x0001, hdr_size, total_size))
+    out.extend(struct.pack("<IIIII", len(strings), style_count, flags, strings_start, styles_start))
+    for o in str_offsets:
+        out.extend(struct.pack("<I", o))
+    out.extend(style_offset_bytes)
+    out.extend(blob)
+    out.extend(style_data_bytes)
+    out.extend(b"\x00" * pad)
+    return bytes(out)
+
+
+def patch_axml_manifest(axml_bytes, str_replacements, version_code=None):
+    """改写编译后二进制 AndroidManifest.xml 的 StringPool 占位符与 manifest:versionCode。"""
+    rtype, rhdr, rsize = struct.unpack_from("<HHI", axml_bytes, 0)
+    if rtype != 0x0003:
+        raise ValueError(f"Invalid AXML header type: 0x{rtype:04x}")
+
+    pool_off = rhdr
+    strings, flags, style_count, styles_tail, pool_size = _parse_string_pool(axml_bytes, pool_off)
+
+    # 扫描 ResourceMap chunk (0x0180) 以精准定位 versionCode 属性名索引
+    res_map_ids = []
+    scan_off = pool_off + pool_size
+    if scan_off + 8 <= len(axml_bytes):
+        ct, chs, csz = struct.unpack_from("<HHI", axml_bytes, scan_off)
+        if ct == 0x0180:
+            res_map_ids = [
+                struct.unpack_from("<I", axml_bytes, scan_off + chs + i * 4)[0]
+                for i in range((csz - chs) // 4)
+            ]
+
+    protected_count = len(res_map_ids)
+    new_strings = list(strings)
+    for idx, val in enumerate(new_strings):
+        if idx < protected_count:
+            continue
+        if val in str_replacements:
+            new_strings[idx] = str_replacements[val]
+
+    new_pool = _build_string_pool(new_strings, flags, style_count, styles_tail)
+    tail = bytearray(axml_bytes[pool_off + pool_size :])
+
+    if version_code is not None:
+        patched_vc = False
+        pos = 0
+        while pos + 8 <= len(tail):
+            ct, chs, csz = struct.unpack_from("<HHI", tail, pos)
+            if csz == 0:
+                break
+            if ct == 0x0102:  # RES_XML_START_ELEMENT_TYPE
+                body = pos + chs
+                attr_start, attr_size, attr_count = struct.unpack_from("<HHH", tail, body + 8)
+                for ai in range(attr_count):
+                    aoff = body + attr_start + ai * attr_size
+                    _, aname_idx, _, _, _, dtype, dval = struct.unpack_from("<IIIHBBI", tail, aoff)
+                    is_vc_attr = (
+                        (aname_idx < len(res_map_ids) and res_map_ids[aname_idx] == RES_ATTR_VERSION_CODE)
+                        or (aname_idx < len(strings) and strings[aname_idx] == "versionCode" and dval == STUB_PLACEHOLDER_VER_CODE)
+                    )
+                    if is_vc_attr and dtype in (0x10, 0x11):  # TYPE_INT_DEC / TYPE_INT_HEX
+                        struct.pack_into("<I", tail, aoff + 16, int(version_code) & 0xFFFFFFFF)
+                        patched_vc = True
+            pos += csz
+        if not patched_vc:
+            raise ValueError("Failed to locate android:versionCode attribute in stub AndroidManifest.xml")
+
+    out = bytearray()
+    out.extend(axml_bytes[:pool_off])
+    out.extend(new_pool)
+    out.extend(tail)
+    struct.pack_into("<I", out, 4, len(out))
+    return bytes(out)
+
+
+def patch_resources_arsc(arsc_bytes, new_pkg_name, description=None):
+    """改写 resources.arsc 中的全局描述字符串与 Package 名称，保持 chunk 偏移一致。"""
+    rtype, rhdr, _ = struct.unpack_from("<HHI", arsc_bytes, 0)
+    if rtype != 0x0002:
+        raise ValueError(f"Invalid resources.arsc header type: 0x{rtype:04x}")
+
+    pool_off = rhdr
+    strings, flags, style_count, styles_tail, pool_size = _parse_string_pool(arsc_bytes, pool_off)
+    if description is not None:
+        strings = [description if s == STUB_PLACEHOLDER_DESC else s for s in strings]
+    new_pool = _build_string_pool(strings, flags, style_count, styles_tail)
+
+    rest = bytearray(arsc_bytes[pool_off + pool_size :])
+    if new_pkg_name:
+        if len(new_pkg_name) >= 128:
+            raise ValueError(f"Package name too long for resources.arsc (>127 chars): {new_pkg_name}")
+        encoded_pkg = new_pkg_name.encode("utf-16le").ljust(256, b"\x00")[:256]
+        pos = 0
+        patched_pkg = False
+        while pos + 8 <= len(rest):
+            ct, chs, csz = struct.unpack_from("<HHI", rest, pos)
+            if csz == 0:
+                break
+            if ct == 0x0200 and chs >= 268:  # RES_TABLE_PACKAGE_TYPE
+                rest[pos + 12 : pos + 268] = encoded_pkg
+                patched_pkg = True
+            pos += csz
+        if not patched_pkg:
+            raise ValueError("No RES_TABLE_PACKAGE_TYPE chunk found in resources.arsc")
+
+    out = bytearray()
+    out.extend(arsc_bytes[:pool_off])
+    out.extend(new_pool)
+    out.extend(rest)
+    struct.pack_into("<I", out, 4, len(out))
+    return bytes(out)
+
+
+def _extract_icon_entry_from_arsc(arsc_bytes):
+    try:
+        rtype, rhdr, _ = struct.unpack_from("<HHI", arsc_bytes, 0)
+        if rtype != 0x0002:
+            return None
+        strings, _, _, _, _ = _parse_string_pool(arsc_bytes, rhdr)
+        for s in strings:
+            if re.match(r"^res/.*\.png$", s):
+                return s
+    except Exception:
+        pass
+    return None
+
+
+def derive_default_app_id(mod_name):
+    """从模块名派生合法且不因非 ASCII 撞车的默认 Android 包名。"""
+    raw_name = str(mod_name or "").strip()
+    ascii_part = re.sub(r"[^A-Za-z0-9_]+", "_", raw_name).strip("_").lower()
+    has_non_ascii_or_empty = (not ascii_part) or any(ord(c) > 127 for c in raw_name)
+    if has_non_ascii_or_empty:
+        h6 = hashlib.sha256(raw_name.encode("utf-8")).hexdigest()[:6]
+        slug = f"{ascii_part}_{h6}" if ascii_part else f"mod_{h6}"
+    else:
+        slug = ascii_part
+    if not slug[0].isalpha():
+        slug = "m_" + slug
+    return f"com.splyra.mod.{slug}"
+
+
+def detect_project_uses_dexkit(project_dir):
+    """静态扫描 Lua 源码是否引用了 Dex / Java.dex；命中则保留 libdexkit.so，否则裁剪瘦身。"""
+    src_dir = os.path.join(project_dir, "src")
+    walk_root = src_dir if os.path.isdir(src_dir) else project_dir
+    for root, dirs, files in os.walk(walk_root):
+        dirs[:] = sorted(d for d in dirs if d not in (".git", ".splyra", "__pycache__", "assets", "dex", "libs", "dist"))
+        for fname in sorted(files):
+            if not fname.lower().endswith(".lua"):
+                continue
+            full = os.path.join(root, fname)
+            try:
+                with open(full, "r", encoding="utf-8", errors="ignore") as f:
+                    if DEXKIT_USAGE_RE.search(f.read()):
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def _find_android_build_tool(name):
+    on_path = shutil.which(name)
+    if on_path:
+        return on_path
+    sdk_roots = [
+        os.environ.get("ANDROID_HOME"),
+        os.environ.get("ANDROID_SDK_ROOT"),
+        os.path.expanduser("~/Android/Sdk"),
+    ]
+    for sdk in sdk_roots:
+        if not sdk:
+            continue
+        bt_root = os.path.join(sdk, "build-tools")
+        if not os.path.isdir(bt_root):
+            continue
+        for ver in sorted(os.listdir(bt_root), reverse=True):
+            cand = os.path.join(bt_root, ver, name)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return None
+
+
+def resolve_stub_apk(explicit_path=None, project_dir=None):
+    cli_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = []
+    if explicit_path:
+        candidates.append(explicit_path)
+    env_stub = os.environ.get("SPLYRA_STUB_APK")
+    if env_stub:
+        candidates.append(env_stub)
+
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return os.path.abspath(cand)
+        abort_cli(f"指定的 Stub APK 不存在: {cand}")
+
+    glob_dirs = []
+    if project_dir:
+        glob_dirs.append(os.path.join(os.path.abspath(project_dir), ".splyra", "stub"))
+    glob_dirs.extend([
+        os.path.expanduser("~/.splyra/stub"),
+        os.path.join(cli_dir, "app", "release"),
+    ])
+    found = []
+    for d in glob_dirs:
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            if fn.startswith("Splyra-stub-") and fn.endswith(".apk"):
+                full = os.path.join(d, fn)
+                if os.path.isfile(full):
+                    found.append((os.path.getmtime(full), full))
+    if found:
+        found.sort(reverse=True)
+        return found[0][1]
+
+    unsigned_cand = os.path.join(cli_dir, "stub", "build", "outputs", "apk", "release", "stub-release-unsigned.apk")
+    if os.path.isfile(unsigned_cand):
+        return unsigned_cand
+
+    abort_cli(
+        "未找到 Stub 壳 APK（Splyra-stub-*.apk）。\n"
+        "  请将 Stub APK 放入 ~/.splyra/stub/ 或 <项目>/.splyra/stub/（也可通过 `--stub <path>` / `SPLYRA_STUB_APK` 指定，或在仓库运行 `./gradlew buildStub`）。"
+    )
+
+
+def _parse_keystore_properties(path):
+    props = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+    store_file = props.get("storeFile") or ""
+    if not store_file:
+        abort_cli(f"keystore 配置缺少 storeFile 字段: {path}")
+    if not os.path.isabs(store_file):
+        store_file = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(path)), store_file))
+    if not os.path.isfile(store_file):
+        abort_cli(f"keystore 文件不存在: {store_file} (来自 {path})")
+    alias = props.get("keyAlias") or ""
+    ks_pass = props.get("storePassword") or ""
+    key_pass = props.get("keyPassword") or ks_pass
+    if not alias or not ks_pass:
+        abort_cli(f"keystore 配置缺少 keyAlias 或 storePassword: {path}")
+    return {
+        "source": path,
+        "storeFile": store_file,
+        "keyAlias": alias,
+        "storePassword": ks_pass,
+        "keyPassword": key_pass,
+    }
+
+
+def _resolve_pass_spec(spec):
+    if spec is None:
+        return None
+    if spec.startswith("env:"):
+        var = spec[4:]
+        val = os.environ.get(var)
+        if val is None:
+            abort_cli(f"口令环境变量未设置: {var}")
+        return val
+    if spec.startswith("file:"):
+        fpath = os.path.expanduser(spec[5:])
+        if not os.path.isfile(fpath):
+            abort_cli(f"口令文件不存在: {fpath}")
+        with open(fpath, "r", encoding="utf-8") as f:
+            return f.read().rstrip("\r\n")
+    if spec.startswith("pass:"):
+        return spec[5:]
+    return spec
+
+
+def _ensure_splyra_debug_keystore():
+    splyra_home = os.path.expanduser("~/.splyra")
+    os.makedirs(splyra_home, exist_ok=True)
+    ks_path = os.path.join(splyra_home, "debug.keystore")
+    if not os.path.isfile(ks_path):
+        keytool = shutil.which("keytool")
+        if not keytool:
+            abort_cli("未找到 keytool，无法生成 ~/.splyra/debug.keystore")
+        proc = subprocess.run(
+            [
+                keytool, "-genkeypair", "-v",
+                "-keystore", ks_path,
+                "-storepass", "splyra",
+                "-keypass", "splyra",
+                "-alias", "splyra-debug",
+                "-keyalg", "RSA", "-keysize", "2048", "-validity", "3650",
+                "-dname", "CN=Splyra Debug,O=Splyra",
+            ],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            abort_cli(f"生成调试 keystore 失败:\n{proc.stderr or proc.stdout}")
+    return {
+        "source": f"debug-sign ({ks_path})",
+        "storeFile": ks_path,
+        "keyAlias": "splyra-debug",
+        "storePassword": "splyra",
+        "keyPassword": "splyra",
+        "is_debug": True,
+    }
+
+
+def resolve_signing_config(args, project_dir, manifest=None):
+    """按 4 级优先级解析 APK 签名密钥：CLI 显式参数 -> 项目 keystore.properties -> ~/.splyra / 仓库默认 -> --debug-sign。"""
+    if getattr(args, "unsigned", False):
+        return None
+
+    ks_props_arg = getattr(args, "keystore_props", None)
+    if ks_props_arg:
+        if not os.path.isfile(ks_props_arg):
+            abort_cli(f"指定的 keystore.properties 不存在: {ks_props_arg}")
+        return _parse_keystore_properties(ks_props_arg)
+
+    ks_arg = getattr(args, "keystore", None)
+    if ks_arg:
+        if not os.path.isfile(ks_arg):
+            abort_cli(f"指定的 keystore 文件不存在: {ks_arg}")
+        alias = getattr(args, "ks_alias", None)
+        ks_pass = _resolve_pass_spec(getattr(args, "ks_pass", None))
+        key_pass = _resolve_pass_spec(getattr(args, "key_pass", None)) or ks_pass
+        if not alias or not ks_pass:
+            abort_cli("使用 `--keystore` 时必须同时提供 `--ks-alias` 与 `--ks-pass`（支持 env:VAR / file:PATH）")
+        return {
+            "source": f"CLI ({ks_arg})",
+            "storeFile": os.path.abspath(ks_arg),
+            "keyAlias": alias,
+            "storePassword": ks_pass,
+            "keyPassword": key_pass,
+        }
+
+    # Tier 2: 项目目录 keystore.properties 或 splyra.json signing.keystoreProperties
+    proj_props = os.path.join(project_dir, "keystore.properties")
+    mf_signing = (manifest or {}).get("signing") if isinstance((manifest or {}).get("signing"), dict) else {}
+    if mf_signing.get("keystoreProperties"):
+        cand = mf_signing["keystoreProperties"]
+        proj_props = cand if os.path.isabs(cand) else os.path.join(project_dir, cand)
+    if os.path.isfile(proj_props):
+        return _parse_keystore_properties(proj_props)
+
+    # Tier 3: ~/.splyra/keystore.properties -> 仓库根 keystore.properties
+    cli_dir = os.path.dirname(os.path.abspath(__file__))
+    user_ks = os.path.expanduser("~/.splyra/keystore.properties")
+    if os.path.isfile(user_ks):
+        return _parse_keystore_properties(user_ks)
+    repo_ks = os.path.join(cli_dir, "keystore.properties")
+    if os.path.isfile(repo_ks):
+        cfg = _parse_keystore_properties(repo_ks)
+        cfg["is_repo_fallback"] = True
+        return cfg
+
+    # Tier 4: --debug-sign 兜底
+    if getattr(args, "debug_sign", False):
+        return _ensure_splyra_debug_keystore()
+
+    abort_cli(
+        "未找到 APK 签名密钥配置（Android 安装强制要求签名）。\n"
+        "  任选一种方式配置：\n"
+        "  1) 在项目目录或 ~/.splyra/ 下放置 keystore.properties（格式同 keystore.properties.example）\n"
+        "  2) CLI 传参: --keystore <jks> --ks-alias <alias> --ks-pass env:KS_PASS\n"
+        "  3) 本地临时测试可加 `--debug-sign`（自动生成 ~/.splyra/debug.keystore）"
+    )
+
+
+def _zip_crc(data):
+    import zlib
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def build_standalone_apk(project_dir, args):
+    """将 Splyra 项目目录打包为独立可安装的 Xposed 模块 APK（或 `--sly` 单文件包）。"""
+    proj_dir = os.path.abspath(project_dir)
+    if not os.path.isdir(proj_dir):
+        abort_cli(f"项目目录不存在: {project_dir}")
+
+    manifest = load_project_manifest(proj_dir)
+    build_cfg = manifest.get("build") if isinstance(manifest.get("build"), dict) else {}
+
+    mod_name = getattr(args, "name", None) or manifest.get("name") or os.path.basename(proj_dir) or "SplyraMod"
+    explicit_id = getattr(args, "id", None) or manifest.get("id") or manifest.get("applicationId")
+    app_id = explicit_id or derive_default_app_id(mod_name)
+    if not getattr(args, "sly", False) and not ANDROID_PKG_ID_RE.match(app_id):
+        abort_cli(f"无效模块包名 `{app_id}`（需符合 Android 包名规范，例如 com.author.mymod）")
+
+    ver_name = str(getattr(args, "ver", None) or manifest.get("version") or "1.0.0")
+    ver_code = getattr(args, "ver_code", None)
+    if ver_code is None:
+        ver_code = int(manifest.get("versionCode") or 1)
+    desc = getattr(args, "desc", None) or manifest.get("description") or f"Splyra Module ({mod_name})"
+    author = getattr(args, "author", None) if getattr(args, "author", None) is not None else (manifest.get("author") or "")
+
+    # 作用域优先级: CLI --scope > splyra.json scope[] > [package]
+    scope_list = []
+    cli_scopes = getattr(args, "scope", None)
+    if cli_scopes:
+        for item in cli_scopes:
+            for part in str(item).split(","):
+                p = part.strip()
+                if p and p not in scope_list:
+                    scope_list.append(p)
+    elif isinstance(manifest.get("scope"), list) and manifest["scope"]:
+        for item in manifest["scope"]:
+            p = str(item).strip()
+            if p and p not in scope_list:
+                scope_list.append(p)
+    elif manifest.get("package"):
+        scope_list.append(str(manifest["package"]).strip())
+
+    use_luac = bool(getattr(args, "luac", False) or manifest.get("luac", False))
+    keep_debug = not bool(getattr(args, "strip_debug", False))
+    packed = pack_project_bundles(proj_dir, compile_luac=use_luac, arch="64", keep_debug=keep_debug)
+
+    out_ext = getattr(args, "ext", None) or ".apk"
+    if not out_ext.startswith("."):
+        out_ext = "." + out_ext
+    out_path = getattr(args, "output", None)
+    dist_dir = os.path.join(proj_dir, "dist")
+
+    if getattr(args, "sly", False):
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)) if out_path else dist_dir, exist_ok=True)
+        sly_out = out_path or os.path.join(dist_dir, f"{mod_name}-{ver_name}.sly")
+        with zipfile.ZipFile(sly_out, "w", compression=zipfile.ZIP_STORED) as out_zf:
+            with zipfile.ZipFile(__import__("io").BytesIO(packed["code_bytes"]), "r") as czf:
+                for info in czf.infolist():
+                    zi = zipfile.ZipInfo(info.filename, date_time=(1980, 1, 1, 0, 0, 0))
+                    zi.compress_type = zipfile.ZIP_STORED
+                    out_zf.writestr(zi, czf.read(info.filename))
+            if packed["res_bytes"]:
+                with zipfile.ZipFile(__import__("io").BytesIO(packed["res_bytes"]), "r") as rzf:
+                    for info in rzf.infolist():
+                        zi = zipfile.ZipInfo(info.filename, date_time=(1980, 1, 1, 0, 0, 0))
+                        zi.compress_type = zipfile.ZIP_STORED
+                        out_zf.writestr(zi, rzf.read(info.filename))
+        sz_kb = os.path.getsize(sly_out) / 1024.0
+        log_success(f"单文件 .sly 打包完成: {sly_out} ({sz_kb:.1f} KB)")
+        return {"mode": "sly", "output": os.path.abspath(sly_out)}
+
+    stub_apk = resolve_stub_apk(getattr(args, "stub", None), project_dir=proj_dir)
+    signing_cfg = resolve_signing_config(args, proj_dir, manifest=manifest)
+
+    dexkit_arg = getattr(args, "dexkit", None)
+    if dexkit_arg is True:
+        use_dexkit = True
+        dexkit_reason = "CLI --dexkit"
+    elif dexkit_arg is False:
+        use_dexkit = False
+        dexkit_reason = "CLI --no-dexkit"
+    else:
+        cfg_dexkit = build_cfg.get("dexkit", "auto")
+        if cfg_dexkit is True or str(cfg_dexkit).lower() == "true":
+            use_dexkit = True
+            dexkit_reason = "splyra.json"
+        elif cfg_dexkit is False or str(cfg_dexkit).lower() == "false":
+            use_dexkit = False
+            dexkit_reason = "splyra.json"
+        else:
+            use_dexkit = detect_project_uses_dexkit(proj_dir)
+            dexkit_reason = "auto (命中 Dex 引用)" if use_dexkit else "auto (未引用 Dex，已裁剪 libdexkit.so)"
+
+    debug_repl = bool(getattr(args, "debug_repl", False) or build_cfg.get("debugRepl", False))
+    session_log = bool(getattr(args, "session_log", False) or build_cfg.get("sessionLog", False))
+    static_scope = bool(getattr(args, "static_scope", False) or build_cfg.get("staticScope", False))
+
+    icon_path = getattr(args, "icon", None) or build_cfg.get("icon")
+    icon_bytes = None
+    if icon_path:
+        resolved_icon = icon_path if os.path.isabs(icon_path) else os.path.join(proj_dir, icon_path)
+        if not os.path.isfile(resolved_icon):
+            abort_cli(f"图标文件不存在: {resolved_icon}")
+        with open(resolved_icon, "rb") as icf:
+            icon_bytes = icf.read()
+        if not icon_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            abort_cli(f"图标必须是 PNG 格式: {resolved_icon}")
+
+    zipalign_bin = _find_android_build_tool("zipalign")
+    if not zipalign_bin:
+        abort_cli("未找到 Android `zipalign` 工具，请确保 Android SDK build-tools 在 PATH 或 ANDROID_HOME 中")
+    apksigner_bin = None
+    if signing_cfg:
+        apksigner_bin = _find_android_build_tool("apksigner")
+        if not apksigner_bin:
+            abort_cli("未找到 Android `apksigner` 工具，请确保 Android SDK build-tools 在 PATH 或 ANDROID_HOME 中")
+
+    if out_path:
+        final_apk = os.path.abspath(out_path)
+        os.makedirs(os.path.dirname(final_apk) or ".", exist_ok=True)
+    else:
+        os.makedirs(dist_dir, exist_ok=True)
+        final_apk = os.path.join(dist_dir, f"{mod_name}-{ver_name}{out_ext}")
+
+    standalone_meta = json.dumps(
+        {
+            "standalone": True,
+            "id": app_id,
+            "name": mod_name,
+            "version": ver_name,
+            "versionCode": ver_code,
+            "author": author,
+            "description": desc,
+            "debugRepl": debug_repl,
+            "sessionLog": session_log,
+        },
+        ensure_ascii=False,
+        indent=2,
+    ).encode("utf-8")
+
+    scope_bytes = ("\n".join(scope_list) + ("\n" if scope_list else "")).encode("utf-8")
+    module_prop_bytes = (
+        "minApiVersion=101\n"
+        "targetApiVersion=102\n"
+        f"staticScope={'true' if static_scope else 'false'}\n"
+        "autoHotReload=false\n"
+    ).encode("utf-8")
+
+    with tempfile.TemporaryDirectory(prefix="splyra_build_") as tmpd:
+        unaligned_apk = os.path.join(tmpd, "unaligned.apk")
+        aligned_apk = os.path.join(tmpd, "aligned.apk")
+
+        with zipfile.ZipFile(stub_apk, "r") as in_zf, zipfile.ZipFile(unaligned_apk, "w") as out_zf:
+            target_icon_entry = None
+            if icon_bytes is not None and "resources.arsc" in in_zf.namelist():
+                target_icon_entry = _extract_icon_entry_from_arsc(in_zf.read("resources.arsc"))
+            replaced_icon = False
+            for info in in_zf.infolist():
+                fn = info.filename
+                if fn.startswith("META-INF/") and (
+                    fn.endswith((".SF", ".RSA", ".DSA", ".EC")) or fn == "META-INF/MANIFEST.MF"
+                ):
+                    continue
+                if not use_dexkit and re.match(r"^lib/[^/]+/libdexkit\.so$", fn):
+                    continue
+                if fn in (
+                    "assets/splyra_code.sly",
+                    "assets/splyra_res.sly",
+                    "assets/splyra_standalone.json",
+                    "META-INF/xposed/scope.list",
+                    "META-INF/xposed/module.prop",
+                ):
+                    continue
+
+                data = in_zf.read(fn)
+                if fn == "AndroidManifest.xml":
+                    data = patch_axml_manifest(
+                        data,
+                        {
+                            STUB_PLACEHOLDER_PKG: app_id,
+                            STUB_PLACEHOLDER_VER_NAME: ver_name,
+                            STUB_PLACEHOLDER_LABEL: mod_name,
+                        },
+                        version_code=ver_code,
+                    )
+                elif fn == "resources.arsc":
+                    data = patch_resources_arsc(data, app_id, description=desc)
+                elif icon_bytes is not None and (
+                    fn == target_icon_entry
+                    or (target_icon_entry is None and re.match(r"^res/.*ic_launcher.*\.png$", fn))
+                ):
+                    data = icon_bytes
+                    replaced_icon = True
+
+                must_store = (
+                    info.compress_type == zipfile.ZIP_STORED
+                    or fn == "resources.arsc"
+                    or fn.endswith(".so")
+                    or fn.endswith(".png")
+                )
+                zi = zipfile.ZipInfo(fn, date_time=(1980, 1, 1, 0, 0, 0))
+                zi.compress_type = zipfile.ZIP_STORED if must_store else zipfile.ZIP_DEFLATED
+                out_zf.writestr(zi, data)
+
+            if icon_bytes is not None and not replaced_icon:
+                log_warn("Stub APK 中未找到 res/*.png 图标条目，跳过图标替换")
+
+            injected_entries = [
+                ("assets/splyra_standalone.json", standalone_meta, zipfile.ZIP_DEFLATED),
+                ("assets/splyra_code.sly", packed["code_bytes"], zipfile.ZIP_STORED),
+                ("META-INF/xposed/scope.list", scope_bytes, zipfile.ZIP_DEFLATED),
+                ("META-INF/xposed/module.prop", module_prop_bytes, zipfile.ZIP_DEFLATED),
+            ]
+            if packed["res_bytes"]:
+                injected_entries.append(("assets/splyra_res.sly", packed["res_bytes"], zipfile.ZIP_STORED))
+
+            for arcname, payload, comp in injected_entries:
+                zi = zipfile.ZipInfo(arcname, date_time=(1980, 1, 1, 0, 0, 0))
+                zi.compress_type = comp
+                out_zf.writestr(zi, payload)
+
+        # 16KB 页对齐（兼容 Android 15/16）
+        proc_align = subprocess.run([zipalign_bin, "-P", "16", "-f", "4", unaligned_apk, aligned_apk], capture_output=True, text=True)
+        if proc_align.returncode != 0:
+            proc_align = subprocess.run([zipalign_bin, "-p", "-f", "4", unaligned_apk, aligned_apk], capture_output=True, text=True)
+        if proc_align.returncode != 0:
+            abort_cli(f"zipalign 失败:\n{proc_align.stderr or proc_align.stdout}")
+
+        if signing_cfg:
+            proc_sign = subprocess.run(
+                [
+                    apksigner_bin, "sign",
+                    "--ks", signing_cfg["storeFile"],
+                    "--ks-key-alias", signing_cfg["keyAlias"],
+                    "--ks-pass", "stdin",
+                    "--key-pass", "stdin",
+                    "--v1-signing-enabled", "true",
+                    "--v2-signing-enabled", "true",
+                    "--v3-signing-enabled", "true",
+                    "--out", final_apk,
+                    aligned_apk,
+                ],
+                input=f"{signing_cfg['storePassword']}\n{signing_cfg['keyPassword']}\n",
+                capture_output=True, text=True,
+            )
+            if proc_sign.returncode != 0:
+                abort_cli(f"apksigner 签名失败:\n{proc_sign.stderr or proc_sign.stdout}")
+
+            proc_verify = subprocess.run(
+                [apksigner_bin, "verify", "--print-certs", final_apk],
+                capture_output=True, text=True,
+            )
+            if proc_verify.returncode != 0:
+                abort_cli(f"apksigner 校验失败:\n{proc_verify.stderr or proc_verify.stdout}")
+        else:
+            shutil.copy2(aligned_apk, final_apk)
+
+    size_mb = os.path.getsize(final_apk) / (1024.0 * 1024.0)
+    log_success(f"独立 Xposed 模块 APK 构建完成: {final_apk} ({size_mb:.2f} MB)")
+    log_info(f"模块信息: {mod_name} ({app_id}) v{ver_name} ({ver_code})")
+    if not explicit_id:
+        log_info(f"默认包名已由模块名派生为 `{app_id}`（如需固定请传入 `--id` 或在 splyra.json 设置 `id`）")
+    log_info(f"DexKit: {dexkit_reason} | REPL: {'开启' if debug_repl else '关闭'} | 落盘日志: {'开启' if session_log else '关闭'}")
+    if scope_list:
+        log_info(f"推荐作用域: {', '.join(scope_list)}")
+    if signing_cfg:
+        if signing_cfg.get("is_debug"):
+            log_warn(f"已使用调试密钥签名 ({signing_cfg['source']})，公开发布前请配置正式 keystore")
+        elif signing_cfg.get("is_repo_fallback"):
+            log_warn(
+                f"项目及 ~/.splyra/ 未配置独立 keystore，已回退使用 Splyra 仓库根密钥 "
+                f"({signing_cfg['source']}, alias={signing_cfg['keyAlias']})"
+            )
+        else:
+            log_info(f"签名来源: {signing_cfg['source']} (alias={signing_cfg['keyAlias']})")
+    else:
+        log_warn("产物未签名 (--unsigned)，Android 设备需签名后才能安装")
+
+    if getattr(args, "install", False):
+        ensure_device()
+        log_info(f"正在安装模块 APK -> {final_apk}")
+        res_ins = subprocess.run(adb_prefix() + ["install", "-r", final_apk], capture_output=True, text=True)
+        if res_ins.returncode != 0:
+            abort_cli(f"adb install 失败:\n{res_ins.stderr or res_ins.stdout}")
+        log_success(f"安装成功: {app_id}")
+
+    return {
+        "mode": "apk",
+        "output": final_apk,
+        "id": app_id,
+        "name": mod_name,
+        "version": ver_name,
+        "versionCode": ver_code,
+        "dexkit": use_dexkit,
+        "scope": scope_list,
+    }
+
+
+def cmd_build(args):
+    proj_dir = getattr(args, "project", None) or "."
+    build_standalone_apk(proj_dir, args)
 
 
 def push_project(args, project_dir=None):
@@ -2754,6 +3546,7 @@ def main():
   splyra doctor                 自检本机 adb、设备、LSPosed 与模块状态 (支持 -p <pkg>)
   splyra init my-mod            创建标准化项目目录与 LuaLS 智能提示配置
   splyra -P ./my-mod            打包并运行项目目录（多文件 require + assets 资源支持）
+  splyra build ./my-mod         打包为独立可安装 Xposed 模块 APK（或加 --sly 仅出单文件包）
   splyra -p 0x9 -s a.lua        自动匹配包名并推送运行，实时输出 Splyra 日志 (不阻塞加 --no-log)
   splyra -p 0x9 -s a.lua -b     自动按目标 ABI 编译 .luac 字节码并推送运行 (加快加载)
   splyra compile a.lua          离线编译 a.lua -> a.luac (默认 64 位，32 位加 --arch 32)
@@ -2801,6 +3594,37 @@ def main():
     p_compile.add_argument("-o", "--output", help="输出 .luac 文件路径 (默认: <input>.luac)")
     p_compile.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="目标字节码位宽 (默认: 64)")
     p_compile.add_argument("--keep-debug", action="store_true", help="保留字节码调试行号信息 (默认 strip)")
+
+    p_build = subparsers.add_parser("build", help="将项目目录打包为独立 Xposed 模块 APK（默认）或单文件 .sly")
+    p_build.add_argument("project", nargs="?", default=".", help="Splyra 项目目录路径 (默认: 当前目录)")
+    p_build.add_argument("-P", "--project-opt", dest="project", help="显式指定项目目录路径")
+    p_build.add_argument("-o", "--output", help="输出 APK / .sly 路径 (默认: <project>/dist/<name>-<ver>.apk)")
+    p_build.add_argument("--ext", default=".apk", help="输出文件后缀 (默认: .apk，例如 .apK)")
+    p_build.add_argument("--sly", action="store_true", help="仅打包为单文件 .sly（不封装为独立 APK）")
+    p_build.add_argument("--stub", help="显式指定 Stub 壳 APK 路径 (默认查找 app/release/Splyra-stub-*.apk)")
+    p_build.add_argument("--id", help="覆盖模块包名 / applicationId (如 com.author.mymod)")
+    p_build.add_argument("--name", help="覆盖模块展示名称 (android:label)")
+    p_build.add_argument("--ver", help="覆盖 versionName (默认读取 splyra.json version)")
+    p_build.add_argument("--ver-code", type=int, default=None, help="覆盖 versionCode (默认读取 splyra.json versionCode)")
+    p_build.add_argument("--desc", help="覆盖模块描述 (android:description)")
+    p_build.add_argument("--author", default=None, help="覆盖模块作者名")
+    p_build.add_argument("--scope", action="append", help="推荐作用域包名，可多次传入或逗号分隔")
+    p_build.add_argument("--icon", help="替换模块图标的 PNG 文件路径")
+    p_build.add_argument("-b", "--luac", action="store_true", help="将项目 .lua 编译为 64 位 .luac 字节码打包")
+    p_build.add_argument("--strip-debug", action="store_true", help="编译 .luac 时剥离调试行号 (默认保留行号以利报错排查)")
+    p_build.add_argument("--dexkit", dest="dexkit", action="store_true", default=None, help="强制保留 libdexkit.so")
+    p_build.add_argument("--no-dexkit", dest="dexkit", action="store_false", help="强制裁剪 libdexkit.so（减小包体积）")
+    p_build.add_argument("--debug-repl", action="store_true", help="在独立模块中显式启用 @splyra_repl/@splyra_ipc 调试端口 (默认关闭)")
+    p_build.add_argument("--session-log", action="store_true", help="在独立模块中允许向 Android/media 写入会话日志 (默认关闭)")
+    p_build.add_argument("--static-scope", action="store_true", help="在 module.prop 中开启 staticScope=true")
+    p_build.add_argument("--keystore-props", help="指定 keystore.properties 路径")
+    p_build.add_argument("--keystore", help="指定 .jks/.keystore 文件路径")
+    p_build.add_argument("--ks-alias", help="签名密钥别名")
+    p_build.add_argument("--ks-pass", help="keystore 密码（支持直接值、env:VAR、file:PATH）")
+    p_build.add_argument("--key-pass", help="key 密码（默认与 --ks-pass 相同）")
+    p_build.add_argument("--debug-sign", action="store_true", help="无正式密钥时自动使用 ~/.splyra/debug.keystore 调试签名")
+    p_build.add_argument("--unsigned", action="store_true", help="跳过签名，仅输出对齐后的未签名 APK")
+    p_build.add_argument("--install", action="store_true", help="打包签名后自动 adb install -r 到已连接设备")
 
     p_run = subparsers.add_parser("run", help="启动应用并运行 Lua/.luac 脚本或项目目录")
     p_run.add_argument("package", nargs="?", help="目标包名或片段")
@@ -2907,6 +3731,10 @@ def main():
 
     if args.subcommand == "compile":
         cmd_compile(args)
+        return
+
+    if args.subcommand == "build":
+        cmd_build(args)
         return
 
     if args.subcommand == "doctor":

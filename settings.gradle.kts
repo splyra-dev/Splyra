@@ -24,4 +24,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "Splyra"
 include(":app")
+include(":stub")
  

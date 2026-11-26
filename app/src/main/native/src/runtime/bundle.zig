@@ -175,8 +175,21 @@ pub const ZipArchive = struct {
 var g_lock: sync.SpinLock = .{};
 var g_code: ?ZipArchive = null;
 var g_res: ?ZipArchive = null;
+var g_apk_mmap: ?[]const u8 = null;
 var g_entry_buf: [256]u8 = @splat(0);
 var g_entry_len: usize = 0;
+
+fn clearAllLocked() void {
+    if (g_code) |*c| c.deinit(bundle_alloc);
+    if (g_res) |*r| r.deinit(bundle_alloc);
+    g_code = null;
+    g_res = null;
+    if (g_apk_mmap) |m| {
+        if (m.len > 0) _ = bionic.munmap(@constCast(@ptrCast(m.ptr)), m.len);
+        g_apk_mmap = null;
+    }
+    g_entry_len = 0;
+}
 
 pub fn isActive() bool {
     g_lock.lock();
@@ -187,11 +200,7 @@ pub fn isActive() bool {
 pub fn unmountAll() void {
     g_lock.lock();
     defer g_lock.unlock();
-    if (g_code) |*c| c.deinit(bundle_alloc);
-    if (g_res) |*r| r.deinit(bundle_alloc);
-    g_code = null;
-    g_res = null;
-    g_entry_len = 0;
+    clearAllLocked();
 }
 
 pub fn mountFds(code_fd: c_int, res_fd: c_int) bool {
@@ -216,11 +225,122 @@ pub fn mountFds(code_fd: c_int, res_fd: c_int) bool {
 
     g_lock.lock();
     defer g_lock.unlock();
-    if (g_code) |*old_c| old_c.deinit(bundle_alloc);
-    if (g_res) |*old_r| old_r.deinit(bundle_alloc);
+    clearAllLocked();
     g_code = code_arch;
     g_res = res_arch;
-    g_entry_len = 0;
+    return true;
+}
+
+/// 在只读 APK/ZIP 内存中静默检索指定的 ZIP_STORED (method=0) 条目切片（零拷贝、不分配内存）
+pub fn findStoredEntryInZip(raw: []const u8, target_name: []const u8) ?[]const u8 {
+    if (raw.len < 22) return null;
+    const norm_target = normalizePath(target_name);
+    if (norm_target.len == 0) return null;
+
+    const max_back: usize = @min(raw.len, 22 + 65535);
+    const search_start = raw.len - max_back;
+    var eocd_opt: ?usize = null;
+
+    var pos: usize = raw.len - 22;
+    while (true) {
+        if (std.mem.readInt(u32, raw[pos..][0..4], .little) == 0x06054b50) {
+            const cmt_len = std.mem.readInt(u16, raw[pos + 20 ..][0..2], .little);
+            if (pos + 22 + cmt_len == raw.len) {
+                eocd_opt = pos;
+                break;
+            }
+        }
+        if (pos == search_start) break;
+        pos -= 1;
+    }
+
+    const eocd_pos = eocd_opt orelse return null;
+    const cd_entries = std.mem.readInt(u16, raw[eocd_pos + 10 ..][0..2], .little);
+    const cd_size = std.mem.readInt(u32, raw[eocd_pos + 12 ..][0..4], .little);
+    const cd_offset = std.mem.readInt(u32, raw[eocd_pos + 16 ..][0..4], .little);
+    if (cd_entries == 0xFFFF or @as(u64, cd_offset) + @as(u64, cd_size) > raw.len) return null;
+
+    var cd_pos: usize = cd_offset;
+    const cd_end: usize = cd_offset + cd_size;
+    var i: u16 = 0;
+    while (i < cd_entries and cd_pos + 46 <= cd_end) : (i += 1) {
+        if (std.mem.readInt(u32, raw[cd_pos..][0..4], .little) != 0x02014b50) return null;
+        const method = std.mem.readInt(u16, raw[cd_pos + 10 ..][0..2], .little);
+        const uncomp_size = std.mem.readInt(u32, raw[cd_pos + 24 ..][0..4], .little);
+        const name_len = std.mem.readInt(u16, raw[cd_pos + 28 ..][0..2], .little);
+        const extra_len = std.mem.readInt(u16, raw[cd_pos + 30 ..][0..2], .little);
+        const cmt_len = std.mem.readInt(u16, raw[cd_pos + 32 ..][0..2], .little);
+        const lfh_off = std.mem.readInt(u32, raw[cd_pos + 42 ..][0..4], .little);
+
+        const rec_hdr_end = cd_pos + 46;
+        const total_var = @as(usize, name_len) + @as(usize, extra_len) + @as(usize, cmt_len);
+        if (rec_hdr_end + total_var > cd_end) return null;
+
+        const raw_name = raw[rec_hdr_end .. rec_hdr_end + name_len];
+        cd_pos = rec_hdr_end + total_var;
+
+        if (method != 0) continue;
+        if (!std.mem.eql(u8, normalizePath(raw_name), norm_target)) continue;
+        if (@as(u64, lfh_off) + 30 > raw.len) return null;
+        if (std.mem.readInt(u32, raw[lfh_off..][0..4], .little) != 0x04034b50) return null;
+
+        const lfh_name_len = std.mem.readInt(u16, raw[lfh_off + 26 ..][0..2], .little);
+        const lfh_extra_len = std.mem.readInt(u16, raw[lfh_off + 28 ..][0..2], .little);
+        const data_off_u64 = @as(u64, lfh_off) + 30 + @as(u64, lfh_name_len) + @as(u64, lfh_extra_len);
+        if (data_off_u64 + @as(u64, uncomp_size) > raw.len) return null;
+
+        const data_off: usize = @intCast(data_off_u64);
+        return raw[data_off .. data_off + uncomp_size];
+    }
+    return null;
+}
+
+/// 从模块自身 APK fd 单次 mmap 零拷贝挂载内置 `assets/splyra_code.sly` 与 `assets/splyra_res.sly`
+pub fn mountEmbeddedFromApkFd(apk_fd: c_int) bool {
+    if (apk_fd < 0) return false;
+    defer _ = bionic.close(apk_fd);
+
+    const size_off = bionic.lseek(apk_fd, 0, bionic.SEEK_END);
+    if (size_off <= 0) return false;
+    _ = bionic.lseek(apk_fd, 0, bionic.SEEK_SET);
+
+    const size: usize = @intCast(size_off);
+    const mapped = bionic.mmap(null, size, bionic.PROT_READ, bionic.MAP_PRIVATE, apk_fd, 0);
+    if (mapped == null or mapped == bionic.MAP_FAILED) {
+        logErr("[Bundle] mmap standalone APK failed", .{});
+        return false;
+    }
+
+    const slice: [*]const u8 = @ptrCast(mapped.?);
+    const apk_raw = slice[0..size];
+
+    const code_slice = findStoredEntryInZip(apk_raw, "assets/splyra_code.sly") orelse {
+        _ = bionic.munmap(mapped.?, size);
+        return false;
+    };
+
+    var code_arch = ZipArchive.parse(bundle_alloc, code_slice, false, null) catch |err| {
+        logErr("[Bundle] failed to parse embedded splyra_code.sly: {s}", .{@errorName(err)});
+        _ = bionic.munmap(mapped.?, size);
+        return false;
+    };
+
+    var res_arch: ?ZipArchive = null;
+    if (findStoredEntryInZip(apk_raw, "assets/splyra_res.sly")) |res_slice| {
+        res_arch = ZipArchive.parse(bundle_alloc, res_slice, false, null) catch |err| blk: {
+            logWarn("[Bundle] failed to parse embedded splyra_res.sly: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+    }
+
+    g_lock.lock();
+    defer g_lock.unlock();
+    clearAllLocked();
+    g_code = code_arch;
+    g_res = res_arch;
+    g_apk_mmap = apk_raw;
+    // code_arch / res_arch 已接管成功；若上述分支提前 return 均已自行 munmap
+    _ = &code_arch;
     return true;
 }
 
@@ -245,11 +365,9 @@ pub fn mountBytes(code_bytes: []const u8, res_bytes: ?[]const u8) bool {
 
     g_lock.lock();
     defer g_lock.unlock();
-    if (g_code) |*old_c| old_c.deinit(bundle_alloc);
-    if (g_res) |*old_r| old_r.deinit(bundle_alloc);
+    clearAllLocked();
     g_code = code_arch;
     g_res = res_arch;
-    g_entry_len = 0;
     return true;
 }
 
@@ -751,4 +869,18 @@ test "bundle ZipArchive parse, entry resolution, and module lookup" {
 
     try std.testing.expect(resolveLuaModule("../secret") == null);
     try std.testing.expectEqualStrings("{\"ok\":true}", findFile("assets/config.json").?);
+
+    // 模拟内嵌 assets/splyra_code.sly 与 assets/splyra_res.sly 的外层 APK ZIP
+    const mock_apk = try buildTestStoreZip(alloc, &.{
+        .{ .name = "AndroidManifest.xml", .data = "mock_axml" },
+        .{ .name = "assets/splyra_code.sly", .data = code_zip },
+        .{ .name = "assets/splyra_res.sly", .data = res_zip },
+    });
+    defer alloc.free(mock_apk);
+
+    const emb_code = findStoredEntryInZip(mock_apk, "assets/splyra_code.sly") orelse return error.MissingEmbeddedCode;
+    const emb_res = findStoredEntryInZip(mock_apk, "assets/splyra_res.sly") orelse return error.MissingEmbeddedRes;
+    try std.testing.expectEqualSlices(u8, code_zip, emb_code);
+    try std.testing.expectEqualSlices(u8, res_zip, emb_res);
+    try std.testing.expect(findStoredEntryInZip(mock_apk, "assets/missing.sly") == null);
 }

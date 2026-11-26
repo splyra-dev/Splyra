@@ -1,0 +1,8 @@
+{
+  "standalone": true,
+  "debugRepl": false,
+  "sessionLog": false,
+  "name": "Splyra Standalone Stub",
+  "author": "",
+  "description": "Built with Splyra"
+}

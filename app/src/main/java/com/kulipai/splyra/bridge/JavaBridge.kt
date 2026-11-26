@@ -62,6 +62,9 @@ object JavaBridge {
     @Volatile
     private var packageReady = false
 
+    @Volatile
+    var enableSessionLogFile = true
+
     private val regexCache = object : LinkedHashMap<String, Pattern>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pattern>?): Boolean = size > 128
     }
@@ -308,6 +311,7 @@ object JavaBridge {
     }
 
     private fun initSessionLogFileAsync(app: Application) {
+        if (!enableSessionLogFile) return
         if (!logFileInitialized.compareAndSet(false, true)) return
         if (app.packageName == "android") return
 

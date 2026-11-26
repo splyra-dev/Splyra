@@ -808,6 +808,198 @@ class SplyraCliTests(unittest.TestCase):
         # zip 内顶层目录必须是 splyra-hook，解压即得完整 skill
         self.assertIn('into("splyra-hook")', text)
 
+    def test_build_dexkit_auto_detection(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = os.path.join(tmpd, "proj")
+            splyra.cmd_init(argparse.Namespace(directory=proj, template="basic", package="com.example.demo", force=False))
+            self.assertFalse(splyra.detect_project_uses_dexkit(proj))
+
+            with open(os.path.join(proj, "src", "extra.lua"), "w", encoding="utf-8") as f:
+                f.write("local d = require('Dex')\n")
+            self.assertTrue(splyra.detect_project_uses_dexkit(proj))
+
+            with open(os.path.join(proj, "src", "extra.lua"), "w", encoding="utf-8") as f:
+                f.write("local m = Java.dex.method('Lx;->y()V')\n")
+            self.assertTrue(splyra.detect_project_uses_dexkit(proj))
+
+    def test_build_signing_config_priority_and_env_pass(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            jks1 = os.path.join(tmpd, "cli.jks")
+            jks2 = os.path.join(tmpd, "proj.jks")
+            for p in (jks1, jks2):
+                with open(p, "wb") as f:
+                    f.write(b"dummy-jks")
+
+            proj = os.path.join(tmpd, "proj")
+            os.makedirs(proj, exist_ok=True)
+            props_file = os.path.join(proj, "keystore.properties")
+            with open(props_file, "w", encoding="utf-8") as f:
+                f.write(f"storeFile=proj.jks\nstorePassword=p1\nkeyAlias=a1\nkeyPassword=p2\n")
+            shutil.copy2(jks2, os.path.join(proj, "proj.jks"))
+
+            with patch.dict(os.environ, {"TEST_KS_PASS": "secret_env"}):
+                cfg_cli = splyra.resolve_signing_config(
+                    argparse.Namespace(
+                        unsigned=False, keystore_props=None,
+                        keystore=jks1, ks_alias="cli_alias", ks_pass="env:TEST_KS_PASS", key_pass=None, debug_sign=False,
+                    ),
+                    proj,
+                )
+            self.assertEqual(cfg_cli["keyAlias"], "cli_alias")
+            self.assertEqual(cfg_cli["storePassword"], "secret_env")
+            self.assertEqual(cfg_cli["keyPassword"], "secret_env")
+
+            cfg_proj = splyra.resolve_signing_config(
+                argparse.Namespace(
+                    unsigned=False, keystore_props=None,
+                    keystore=None, ks_alias=None, ks_pass=None, key_pass=None, debug_sign=False,
+                ),
+                proj,
+            )
+            self.assertEqual(cfg_proj["keyAlias"], "a1")
+            self.assertEqual(cfg_proj["keyPassword"], "p2")
+
+    def test_build_sly_single_bundle(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = os.path.join(tmpd, "sly-mod")
+            splyra.cmd_init(argparse.Namespace(directory=proj, template="basic", package="com.example.demo", force=False))
+            out_sly = os.path.join(tmpd, "custom.sly")
+            res = splyra.build_standalone_apk(proj, argparse.Namespace(
+                sly=True, output=out_sly, ext=".apk", name=None, id=None, ver=None, ver_code=None,
+                desc=None, author=None, scope=None, icon=None, luac=False, strip_debug=False,
+                dexkit=None, debug_repl=False, session_log=False, static_scope=False,
+                stub=None, unsigned=True, keystore_props=None, keystore=None, ks_alias=None,
+                ks_pass=None, key_pass=None, debug_sign=False, install=False,
+            ))
+            self.assertEqual(res["mode"], "sly")
+            self.assertTrue(os.path.isfile(out_sly))
+            with zipfile.ZipFile(out_sly) as zf:
+                names = set(zf.namelist())
+                self.assertIn("splyra.json", names)
+                self.assertIn("src/main.lua", names)
+                self.assertIn("assets/config.json", names)
+                for info in zf.infolist():
+                    self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+
+    def test_build_standalone_apk_e2e_with_real_stub(self):
+        root = os.path.dirname(os.path.abspath(SPLYRA_PATH))
+        rel_dir = os.path.join(root, "app", "release")
+        stubs = sorted(
+            os.path.join(rel_dir, f) for f in os.listdir(rel_dir)
+            if f.startswith("Splyra-stub-") and f.endswith(".apk")
+        ) if os.path.isdir(rel_dir) else []
+        if not stubs:
+            self.skipTest("Splyra-stub APK not built yet (run ./gradlew buildStub)")
+        aapt2 = splyra._find_android_build_tool("aapt2")
+        zipalign = splyra._find_android_build_tool("zipalign")
+        apksigner = splyra._find_android_build_tool("apksigner")
+        if not (aapt2 and zipalign and apksigner and shutil.which("keytool")):
+            self.skipTest("Android build-tools / keytool not available")
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            ks = os.path.join(tmpd, "test.jks")
+            subprocess.run(
+                [
+                    "keytool", "-genkeypair", "-keystore", ks,
+                    "-storepass", "testpass", "-keypass", "testpass",
+                    "-alias", "testkey", "-keyalg", "RSA", "-keysize", "2048",
+                    "-validity", "30", "-dname", "CN=Test",
+                ],
+                check=True, capture_output=True, text=True,
+            )
+
+            proj = os.path.join(tmpd, "mod-proj")
+            splyra.cmd_init(argparse.Namespace(directory=proj, template="basic", package="com.ad2001.frida0x5", force=False))
+            with open(os.path.join(proj, "dex", "demo.dex"), "wb") as f:
+                f.write(b"dex\n039\x00test")
+            with open(os.path.join(proj, "libs", "arm64-v8a", "libdemo.so"), "wb") as f:
+                f.write(b"\x7fELFtest")
+            fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+            icon_file = os.path.join(proj, "assets", "icon.png")
+            with open(icon_file, "wb") as f:
+                f.write(fake_png)
+
+            self.assertEqual(
+                splyra.derive_default_app_id("my-mod"),
+                "com.splyra.mod.my_mod",
+            )
+            id_cn1 = splyra.derive_default_app_id("测试模块1")
+            id_cn2 = splyra.derive_default_app_id("测试模块2")
+            self.assertNotEqual(id_cn1, id_cn2)
+            self.assertRegex(id_cn1, splyra.ANDROID_PKG_ID_RE)
+            self.assertRegex(id_cn2, splyra.ANDROID_PKG_ID_RE)
+
+            out_apk = os.path.join(tmpd, "MyStandalone.apK")
+            emoji_label = "Emoji🔧模块"
+            emoji_desc = "中文🎯emoji描述🚀"
+            info = splyra.build_standalone_apk(proj, argparse.Namespace(
+                sly=False, output=out_apk, ext=".apK", name=emoji_label, id="com.example.splyramod",
+                ver="2.3.4", ver_code=42, desc=emoji_desc, author="kulipai",
+                scope=["com.ad2001.frida0x5", "com.example.extra"], icon="assets/icon.png",
+                luac=False, strip_debug=False, dexkit=None, debug_repl=False, session_log=False,
+                static_scope=True, stub=stubs[-1], unsigned=False, keystore_props=None,
+                keystore=ks, ks_alias="testkey", ks_pass="testpass", key_pass=None,
+                debug_sign=False, install=False,
+            ))
+            self.assertEqual(info["id"], "com.example.splyramod")
+            self.assertFalse(info["dexkit"], "unused Dex should auto-strip libdexkit.so")
+
+            with zipfile.ZipFile(out_apk, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("lib/arm64-v8a/libsplyra.so", names)
+                self.assertNotIn("lib/arm64-v8a/libdexkit.so", names)
+                self.assertIn("assets/splyra_code.sly", names)
+                self.assertIn("assets/splyra_res.sly", names)
+                self.assertEqual(zf.getinfo("lib/arm64-v8a/libsplyra.so").compress_type, zipfile.ZIP_STORED)
+                self.assertEqual(zf.getinfo("resources.arsc").compress_type, zipfile.ZIP_STORED)
+                self.assertEqual(zf.getinfo("assets/splyra_code.sly").compress_type, zipfile.ZIP_STORED)
+                self.assertEqual(zf.getinfo("assets/splyra_res.sly").compress_type, zipfile.ZIP_STORED)
+                self.assertIn("staticScope=true", zf.read("META-INF/xposed/module.prop").decode("utf-8"))
+                self.assertEqual(
+                    zf.read("META-INF/xposed/scope.list").decode("utf-8").splitlines(),
+                    ["com.ad2001.frida0x5", "com.example.extra"],
+                )
+                png_entries = [n for n in names if n.startswith("res/") and n.endswith(".png")]
+                self.assertTrue(png_entries)
+                self.assertEqual(zf.read(png_entries[0]), fake_png)
+
+            badging = subprocess.run([aapt2, "dump", "badging", out_apk], capture_output=True, text=True, check=True).stdout
+            self.assertIn("package: name='com.example.splyramod'", badging)
+            self.assertIn("versionCode='42'", badging)
+            self.assertIn("versionName='2.3.4'", badging)
+            self.assertIn(f"application-label:'{emoji_label}'", badging)
+
+            # Emoji / 非 BMP 字符串池必须严格按 UTF-16 码元计数：xmltree 与 resources 都不得损坏
+            xmltree = subprocess.run(
+                [aapt2, "dump", "xmltree", "--file", "AndroidManifest.xml", out_apk],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertIn(emoji_label, xmltree)
+            res_dump = subprocess.run(
+                [aapt2, "dump", "resources", out_apk],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertIn(emoji_desc, res_dump)
+
+            subprocess.run([zipalign, "-c", "-P", "16", "4", out_apk], check=True, capture_output=True)
+            subprocess.run([apksigner, "verify", "--print-certs", out_apk], check=True, capture_output=True)
+
+            # Adding require("Dex") should keep libdexkit.so under dexkit="auto"
+            with open(os.path.join(proj, "src", "main.lua"), "a", encoding="utf-8") as f:
+                f.write('\nlocal Dex = require("Dex")\n')
+            out_apk2 = os.path.join(tmpd, "WithDex.apk")
+            info2 = splyra.build_standalone_apk(proj, argparse.Namespace(
+                sly=False, output=out_apk2, ext=".apk", name="DexMod", id="com.example.dexmod",
+                ver="1.0.0", ver_code=1, desc=None, author=None, scope=None, icon=None,
+                luac=False, strip_debug=False, dexkit=None, debug_repl=False, session_log=False,
+                static_scope=False, stub=stubs[-1], unsigned=True, keystore_props=None,
+                keystore=None, ks_alias=None, ks_pass=None, key_pass=None,
+                debug_sign=False, install=False,
+            ))
+            self.assertTrue(info2["dexkit"])
+            with zipfile.ZipFile(out_apk2, "r") as zf2:
+                self.assertIn("lib/arm64-v8a/libdexkit.so", zf2.namelist())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -25,12 +25,14 @@ const repl_server = @import("repl/server.zig");
 const memory = @import("memory/mod.zig");
 
 const TAG: [*:0]const u8 = "Splyra";
+const FLAG_ENABLE_REPL: jni.jint = 1;
 
 // ==================== 1. JNI 入口（SplyraModule / JavaBridge） ====================
 fn initEngineLocked(
     env: [*c]jni.JNIEnv,
     thiz: jni.jobject,
     process_name: jni.jstring,
+    enable_repl: bool,
 ) ?*lua.lua_State {
     sys_lib.initJniBridge(env, thiz);
     java_lib.initJniBridge(env, thiz);
@@ -45,7 +47,7 @@ fn initEngineLocked(
         }
     }
 
-    // 创建全局唯一 LuaJIT 实例、注入全局工具与内置模块、启动 REPL
+    // 创建全局唯一 LuaJIT 实例、注入全局工具与内置模块；Standalone 默认按 flags 决定是否开放 REPL
     const L = lua_engine.initStateOnce() orelse return null;
     builtins.register(L);
     log_lib.register(L);
@@ -59,8 +61,25 @@ fn initEngineLocked(
     crypto_lib.register(L);
     fs_lib.register(L);
     bundle_lib.register(L);
-    repl_server.start();
+    if (enable_repl) {
+        repl_server.start();
+    }
     return L;
+}
+
+fn runMountedBundleLocked(L: ?*lua.lua_State) void {
+    const entry = bundle.resolveEntryScript() orelse {
+        log.e(TAG, "No entry script found inside .sly bundle (expected src/main.lua or manifest entry)", .{});
+        return;
+    };
+
+    var chunk_buf: [280:0]u8 = @splat(0);
+    const copy_n = @min(entry.name.len, chunk_buf.len - 2);
+    chunk_buf[0] = '@';
+    if (copy_n > 0) @memcpy(chunk_buf[1..][0..copy_n], entry.name[0..copy_n]);
+    chunk_buf[1 + copy_n] = 0;
+
+    lua_engine.runStartupScriptNamed(L, entry.data, @ptrCast(&chunk_buf));
 }
 
 fn nativeStartEngine(
@@ -72,7 +91,7 @@ fn nativeStartEngine(
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = initEngineLocked(env, thiz, process_name) orelse return;
+    const L = initEngineLocked(env, thiz, process_name, true) orelse return;
     if (script_bytes == null) return;
     const len = env.*.*.GetArrayLength.?(env, script_bytes);
     if (len <= 0) return;
@@ -97,24 +116,79 @@ fn nativeStartEngineBundle(
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = initEngineLocked(env, thiz, process_name) orelse return;
+    const L = initEngineLocked(env, thiz, process_name, true) orelse return;
     if (!mounted) {
         log.e(TAG, "Bundle mount failed; skipping startup script", .{});
         return;
     }
 
-    const entry = bundle.resolveEntryScript() orelse {
-        log.e(TAG, "No entry script found inside .sly bundle (expected src/main.lua or manifest entry)", .{});
-        return;
+    runMountedBundleLocked(L);
+}
+
+fn nativeStartEngineEmbeddedApk(
+    env: [*c]jni.JNIEnv,
+    thiz: jni.jobject,
+    apk_fd: jni.jint,
+    process_name: jni.jstring,
+    flags: jni.jint,
+) callconv(.c) jni.jboolean {
+    if (!bundle.mountEmbeddedFromApkFd(@intCast(apk_fd))) {
+        return 0;
+    }
+
+    lua_engine.lock();
+    defer lua_engine.unlock();
+
+    const enable_repl = (flags & FLAG_ENABLE_REPL) != 0;
+    const L = initEngineLocked(env, thiz, process_name, enable_repl) orelse return 0;
+    runMountedBundleLocked(L);
+    return 1;
+}
+
+fn nativeStartEngineBundleBytes(
+    env: [*c]jni.JNIEnv,
+    thiz: jni.jobject,
+    code_bytes: jni.jbyteArray,
+    res_bytes: jni.jbyteArray,
+    process_name: jni.jstring,
+    flags: jni.jint,
+) callconv(.c) jni.jboolean {
+    if (code_bytes == null) return 0;
+    const code_len = env.*.*.GetArrayLength.?(env, code_bytes);
+    if (code_len <= 0) return 0;
+
+    const code_elems = env.*.*.GetByteArrayElements.?(env, code_bytes, null) orelse return 0;
+    defer env.*.*.ReleaseByteArrayElements.?(env, code_bytes, code_elems, 2);
+    const code_ptr: [*]const u8 = @ptrCast(code_elems);
+    const code_slice = code_ptr[0..@intCast(code_len)];
+
+    var res_elems: [*c]jni.jbyte = null;
+    var res_slice: ?[]const u8 = null;
+    if (res_bytes != null) {
+        const res_len = env.*.*.GetArrayLength.?(env, res_bytes);
+        if (res_len > 0) {
+            if (env.*.*.GetByteArrayElements.?(env, res_bytes, null)) |re| {
+                res_elems = re;
+                const rptr: [*]const u8 = @ptrCast(re);
+                res_slice = rptr[0..@intCast(res_len)];
+            }
+        }
+    }
+    defer if (res_elems != null) {
+        env.*.*.ReleaseByteArrayElements.?(env, res_bytes, res_elems, 2);
     };
 
-    var chunk_buf: [280:0]u8 = @splat(0);
-    const copy_n = @min(entry.name.len, chunk_buf.len - 2);
-    chunk_buf[0] = '@';
-    if (copy_n > 0) @memcpy(chunk_buf[1..][0..copy_n], entry.name[0..copy_n]);
-    chunk_buf[1 + copy_n] = 0;
+    if (!bundle.mountBytes(code_slice, res_slice)) {
+        return 0;
+    }
 
-    lua_engine.runStartupScriptNamed(L, entry.data, @ptrCast(&chunk_buf));
+    lua_engine.lock();
+    defer lua_engine.unlock();
+
+    const enable_repl = (flags & FLAG_ENABLE_REPL) != 0;
+    const L = initEngineLocked(env, thiz, process_name, enable_repl) orelse return 0;
+    runMountedBundleLocked(L);
+    return 1;
 }
 
 fn nativeInitLogFile(
@@ -280,6 +354,16 @@ const splyra_module_methods = [_]jni.JNINativeMethod{
         .name = "nativeStartEngineBundle",
         .signature = "(IILjava/lang/String;)V",
         .fnPtr = @ptrCast(@constCast(&nativeStartEngineBundle)),
+    },
+    .{
+        .name = "nativeStartEngineEmbeddedApk",
+        .signature = "(ILjava/lang/String;I)Z",
+        .fnPtr = @ptrCast(@constCast(&nativeStartEngineEmbeddedApk)),
+    },
+    .{
+        .name = "nativeStartEngineBundleBytes",
+        .signature = "([B[BLjava/lang/String;I)Z",
+        .fnPtr = @ptrCast(@constCast(&nativeStartEngineBundleBytes)),
     },
     .{
         .name = "nativeInvokeMainCallback",
