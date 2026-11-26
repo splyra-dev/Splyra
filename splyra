@@ -1037,19 +1037,19 @@ SPLYRA_META_STUBS = """---@meta
 ---@field dex Dex
 
 ---@class Native
----@field hook fun(addrOrSym: any, callbacks: table): any
----@field hookExport fun(lib: string, sym: string, callbacks: table): any
+---@field hook fun(addrOrSym: any, sig: string, fake: fun(orig: any, ...): any, guardLibc?: boolean): any
+---@field attach fun(addrOrSym: any, optsOrFn: table|fun(args: any, ctx: any), guardLibc?: boolean): any
 ---@field onLoad fun(lib: string, fn: fun(base: any, handle: any))
+---@field symbol fun(modOrHandle: any, sym: string): any
 ---@field resolve fun(sym: string, lib?: string): any
 ---@field gotHook fun(targetSym: string, replacement: any, libFilter?: string): any
 ---@field hookRegisterNatives fun(cb: fun(cls: string, entries: table, rc: integer), opts?: table): any
-
----@class Memory
+-- 内存读写/扫描/补丁全部挂在 Native 上（没有独立的 require("Memory") 模块）
 ---@field readU8 fun(addr: any): integer
 ---@field readU32 fun(addr: any): integer
 ---@field readU64 fun(addr: any): integer
----@field readPointer fun(addr: any): any
----@field readString fun(addr: any, maxLen?: integer): string
+---@field readPtr fun(addr: any): any
+---@field readCString fun(addr: any, maxLen?: integer): string?
 ---@field writeBytes fun(addr: any, bytes: string): boolean
 ---@field scan fun(pattern: string, opts?: table): any[]
 
@@ -1084,7 +1084,8 @@ SPLYRA_META_STUBS = """---@meta
 ---@field classes fun(imageOrFilter?: any): table[]
 ---@field class fun(nsOrName: string, name?: string, imageName?: string): table?
 ---@field choose fun(clsOrName: any, limit?: integer): table[]
----@field dumpCs fun(outPath: string, filter?: string): boolean
+---@field object fun(ptr: any): table?
+---@field dumpCs fun(outPath?: string, filter?: string): any
 
 ---@class Json
 ---@field null userdata

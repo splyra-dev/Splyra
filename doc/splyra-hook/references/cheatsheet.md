@@ -201,13 +201,14 @@ p:offset(0x28):nop()
 ```lua
 local Il2Cpp = require("Il2Cpp")
 Il2Cpp.perform(function()
-    local Player = Il2Cpp.findClass("Assembly-CSharp.dll", "Player")
-    local m = Player:findMethod("get_HP", 0)
-    m:hook(function(chain) return 9999 end)
+    local img = Il2Cpp.image("Assembly-CSharp")       -- 可省略 .dll，大小写不敏感
+    local Player = img:class("Game", "Player")        -- 或 Il2Cpp.class("Game.Player")
+    local m = Player:method("get_HP", 0)              -- (方法名, 参数个数)
+    m:mock(9999)                                      -- 常量/函数替换返回值（不改 .text）
 end)
 ```
 
-详细见 api.md §7。
+详细见 api.md §7（`Il2Cpp.findClass` / `Class:findMethod` 均不存在，请用 `Il2Cpp.class` / `Il2Cpp.image(...):class` + `Class:method`）。
 
 ## Dex（§10）
 

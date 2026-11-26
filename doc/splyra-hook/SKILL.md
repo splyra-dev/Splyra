@@ -92,6 +92,8 @@ end
 | `onPackageLoaded(param)` | 默认 ClassLoader 就绪，AppComponentFactory 之前 | 脱壳、拦截壳的 ClassLoader |
 | `onPackageReady(param)` | 最终 ClassLoader 就绪（**最常用**） | Java 反射 / Hook，无需 `Java.perform` |
 | `onApplicationCreate(app)` | Application.onCreate 之后 | 拿 Context、初始化 Ui 悬浮窗 |
+| `onSystemServerStarting(param)` | 仅系统进程 | `system_server` 服务层 Hook |
+| `onSubPackageReady(param)` | 副包/插件包加载完成（主包走 `onPackageReady`） | 副进程或插件包内的 Hook |
 
 `onPackageReady` 里 **不需要** `Java.perform` 包装。在 REPL 或 `onNativeInit` 里才需要。
 
@@ -120,8 +122,8 @@ find /tmp/t_out/sources/com/example -name "*.java"
 | Java 方法拦截/改返回值 | `Java.use(cls).method:hook(fn)` / `:replaceReturn(v)` | §8 |
 | 要精准锁定重载/混淆名 | `Java.use(cls):findMethod({...})` 系列 | §8.6 |
 | so 里的 native 函数 | `Native.symbol(mod, name):hook(...)` / `Native.attach` | §4 |
-| Unity 游戏 | `Il2Cpp.perform(fn)` + `Il2Cpp.findClass` | §7 |
-| `Dex.with(fn)` / `Dex.cached(...)` | §10 |
+| Unity 游戏 | `Il2Cpp.perform(fn)` + `Il2Cpp.class(...)` / `Il2Cpp.image(...):class(...)` | §7 |
+| Dex 会话 / 版本感知缓存 | `Dex.with(fn)` / `Dex.cached(...)` | §10 |
 | 逆向自省与 Smali 反汇编 | `:info()`/`:summary()`/`:xrefs()`/`:smali()`/`:snippet()` | §10 |
 | JSON / 加解密 / 安全文件读写 | `Json` / `Crypto` / `Fs` / `Native.hookRegisterNatives` | §11 |
 | 悬浮窗 UI | `Ui.Overlay(...)` | §9 |
@@ -179,6 +181,43 @@ adb logcat -d -s Splyra | tail -50 | sed 's/.*Splyra  : //'
 用 `--no-log` + 事后 `adb logcat -d` 的好处：脚本崩了也能拿到完整日志；挂前台 logcat 会一直阻塞，得手动 Ctrl-C。
 
 注意 `-s` 会 `force-stop` 再 `monkey` 拉起，**每次都是冷启动**，所以要给足 `sleep`（简单脚本 6~8 秒，跑 Dex 全量扫描给 15 秒以上）。
+
+### 多文件项目：`init` + `-P`（推荐用于超过一个文件的脚本）
+
+单个脚本用 `-s` 够了。需要 `require` 多文件、或要随包带 `assets/` / `dex/` / `so` 时用项目模式：
+
+```bash
+./splyra init my-mod -p com.example.app        # basic|ui|dex|il2cpp 四种模板
+./splyra -p com.example.app -P ./my-mod        # 打包成 code.sly/res.sly 并推送
+```
+
+生成的项目结构：
+
+```
+my-mod/
+├── splyra.json          # { name, version, package, entry, luac }
+├── .luarc.json          # 指向 .splyra/types，编辑器补全用
+├── .splyra/types/splyra.lua
+├── src/main.lua         # 入口（splyra.json 的 entry 可改）
+├── src/utils/helper.lua # require("utils.helper")
+├── assets/              # 进 res.sly，用 Bundle.read("assets/xxx") 读
+├── dex/                 # 进 res.sly，用 Bundle.loadDex("demo.dex")
+└── libs/<abi>/lib*.so   # 进 res.sly，用 Bundle.loadSo("libdemo.so")
+```
+
+`require("utils.helper")` 会在包内自动检索 `src/` 和包根，`.luac` 优先于 `.lua`；加 `-b` 会把全部源码编成 `.luac`。
+
+```lua
+local Bundle = require("Bundle")
+local cfg  = Bundle.read("assets/config.json")      -- 找不到返回 nil
+local cl   = Bundle.loadDex("demo.dex")             -- 找不到/DCL 失败会抛错
+local mod  = Bundle.loadSo("libdemo.so")            -- 按 Sys.abi() 选目录并 dlopen
+mod:call("add", "int (*)(int,int)", 1, 2)           -- 返回的是完整 Module，可 :hook/:call
+```
+
+工程细节（`Bundle.extract` 缓存目录、只读 `0444` 规则、`inMemory` 加载）见 `references/api.md` §11.7。
+
+> **改了脚本用 `-P` 重推后再 `eval`？** `-P` 同样会 `force-stop` 冷启动。只想热改一个文件时，直接对现成包里的模块 `require` 是拿不到新内容的——包在进程启动时已 `mmap` 固定，改完必须重推重启。
 
 ### 日志只认 Tag `Splyra`
 
@@ -312,6 +351,8 @@ end
 | `IllegalAccessError: not method descriptor` | `Dex.method` 传了类描述符 | 传完整 `Lcom/x/Y;->flag(I)V` |
 | `eval aborted: exceeded 200M Lua VM instructions` | 脚本里有死循环或超长循环 | 是代码问题，检查循环退出条件；不要加大 `--timeout` |
 | `eval` 在后台目标进程上连续超时（无死循环、未卡 DexKit） | Android Freezer 将后台 cached 进程冻结（REPL 线程卡在 `do_freezer_trap`），无法响应 socket | 将目标 App 切回前台（或 `adb shell am start` 唤醒）后再 `eval` |
+| `Bundle.loadSo/loadDex: '...' not found in bundle` 直接中断脚本 | 这两个 API 找不到或加载失败会 `luaL_error` 抛出，不像 `Bundle.read` 返回 `nil` | 用 `pcall` 包裹，或先用 `Bundle.exists(path)` 判断；`Bundle.extract` 才是软失败（返回 `nil, err`） |
+| `-P` 推送显示成功但目标启动后没跑新脚本 | 包在进程启动时 `mmap` 固定，热改文件不会进已运行的进程；或 Tier 2 写入成功但模块读不到该外部目录 | 重推并冷启动；确认日志里有 `Loaded bundle (RemoteFile:...)` / `(Media:...)` / `(Tmp:...)` 之一 |
 | `尚未加入 Splyra 的 LSPosed 作用域，已中止` | 新目标未授权 | `./splyra scope add <pkg>`；确认授权后再推 |
 | `设备上未安装目标应用` | 包名写错或应用已卸载 | `./splyra info` 看已安装/作用域列表 |
 | `-r` 跑完脚本没变化 | `-r` 是模块热重载，不重跑 Lua | 用 `eval -p <pkg> -f <script.lua>`，或去掉 `-r` 冷重启 |
@@ -329,10 +370,10 @@ end
 - `references/test_m1.lua` — Java 反射检索全量用例（含诊断分级）
 - `references/test_find_api.lua` — Java `findMethod`/`findField`/`findConstructor` 继承链与动态分支用例
 - `references/test_dex.lua` — Dex 模块全量用例
-- `references/test_m2_lazy_and_scan.lua` — Dex 惰性加载、全 APK 检索、交叉引用、内存 DEX（19 项）
+- `references/test_m2_lazy_and_scan.lua` — Dex 惰性加载、全 APK 检索、交叉引用、内存 DEX（21 项）
 - `references/test_m2_warm_cache.lua` — 热缓存零 DexKit 加载验证（两阶段运行）
-- `references/test_m3_and_suggestions.lua` — Json/Crypto/Fs/smali/xrefs/分页/自动失效（22 项）
-- `references/test_splyra_cli.py` — CLI 单元测试（16 项，含注入防护/中文路径/JSON 输出/项目打包与三档推送）
+- `references/test_m3_and_suggestions.lua` — Json/Crypto/Fs/smali/xrefs/分页/自动失效（23 项）
+- `references/test_splyra_cli.py` — CLI 单元测试（17 项，含注入防护/中文路径/JSON 输出/项目打包与三档推送/文档与存根一致性）
 - `references/examples/0x*_exp.lua` — 各 FridaLabs 小目标的实战脚本
 
 ### 测试脚本的运行方式

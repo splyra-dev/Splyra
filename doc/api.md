@@ -1,6 +1,6 @@
 # Splyra Lua API 参考手册
 
-本文档覆盖 Splyra 引擎的全部全局函数、内置模块（`Native`、`Log`、`Sys`、`Il2Cpp`、`Java`、`Ui`、`Dex`、`Json`、`Crypto`、`Fs`）、核心对象方法及 `splyra` 命令行用法。
+本文档覆盖 Splyra 引擎的全部全局函数、内置模块（`Native`、`Log`、`Sys`、`Il2Cpp`、`Java`、`Ui`、`Dex`、`Json`、`Crypto`、`Fs`、`Bundle`）、核心对象方法及 `splyra` 命令行用法。
 
 ---
 
@@ -45,13 +45,14 @@
   - [10.1 惰性加载、会话管理、内存 DEX 与版本感知缓存](#101-惰性加载会话管理内存-dex-与版本感知缓存)
   - [10.2 查询条件 DSL (`findClass` / `findMethod` / `findField` / `batchFind*`)](#102-查询条件-dsl-findclass--findmethod--findfield--batchfind)
   - [10.3 `DexClass` / `DexMethod` / `DexField` 结果对象与交叉引用](#103-dexclass--dexmethod--dexfield-结果对象与交叉引用)
-- [11. 内置实用工具模块与自省扩展 (`Json` / `Crypto` / `Fs` / `Native.hookRegisterNatives`)](#11-内置实用工具模块与自省扩展-json--crypto--fs--nativehookregisternatives)
+- [11. 内置实用工具模块与自省扩展 (`Json` / `Crypto` / `Fs` / `Native.hookRegisterNatives` / `Bundle`)](#11-内置实用工具模块与自省扩展-json--crypto--fs--nativehookregisternatives--bundle)
   - [11.1 `Json` 模块 (`require("Json")`)](#111-json-模块-requirejson)
   - [11.2 `Crypto` 模块 (`require("Crypto")`)](#112-crypto-模块-requirecrypto)
   - [11.3 `Fs` 模块 (`require("Fs")`)](#113-fs-模块-requirefs)
   - [11.4 `Native.hookRegisterNatives([cb], [opts])`](#114-nativehookregisternativescb-opts)
   - [11.5 自省、Smali 反汇编与交叉引用扩展](#115-自省smali-反汇编与交叉引用扩展)
   - [11.6 CLI 结构化输出 (`--json`)](#116-cli-结构化输出---json)
+  - [11.7 `Bundle` 模块 (`require("Bundle")`) 与多文件 `.sly` 项目](#117-bundle-模块-requirebundle-与多文件-sly-项目)
 
 ---
 
@@ -66,6 +67,7 @@ Splyra 对应 LibXposed API 102 将 Native 与 Java 入口按实际加载阶段�
 | `onPackageReady(param)` | 主包 `onPackageReady`（应用最终 `ClassLoader` 已就绪，仅主包触发一次；副包/插件包如 MIUI `contentcatcher` 走可选 `onSubPackageReady`） | `{ packageName, isFirstPackage, classLoader, defaultClassLoader, appInfo, appComponentFactory }` | **最常用 Java Hook 主入口**，直接 `Java.use(...)` 无需 `Java.perform` 或手写 `isFirstPackage` 判断 |
 | `onApplicationCreate(app)` | `Application.onCreate()` 执行后 | `app`（`JavaInstance`） | 读取 `Context`/资源、初始化 UI 悬浮窗 |
 | `onSystemServerStarting(param)` | `onSystemServerStarting`（仅系统进程） | `{ packageName = "android", classLoader }` | `system_server` 服务层 Hook |
+| `onSubPackageReady(param)` | 副包/插件包（如 MIUI `contentcatcher`）加载完成；主包走 `onPackageReady` | 与 `onPackageReady` 相同 | 副进程/插件包内的 Java Hook |
 
 ```lua
 local Native = require("Native")
@@ -116,6 +118,16 @@ end
 | `./splyra scripts` | 查看 LSPosed RemoteFile 托管的脚本，可 `rm` 或 `clear` |
 
 ### 2.1 安全检查与退出码约定
+
+**三档脚本投递通道**（`-s` / `push` / `-P` 共用，优先级从高到低；高优先级写入成功后会自动清理低优先级位置的旧文件，避免启动时加载到过期脚本）：
+
+| 通道 | 触发方式 | 落地位置 | 适用场景 |
+| :--- | :--- | :--- | :--- |
+| Tier 1 RemoteFile | 默认首选 | LSPosed 托管文件（无真实路径） | 框架支持 `PROP_CAP_REMOTE`（`./splyra info` 显示 Supported） |
+| Tier 2 Android/media | Tier 1 不可用时自动回退，或显式 `--media` | `/sdcard/Android/media/<pkg>/.splyra/`（自动放 `.nomedia`） | 免 Root、无可写私有目录；需模块自身可读该路径 |
+| Tier 3 /data/local/tmp | Tier 1/2 均失败，或显式 `--tmp` / `--dest` | `/data/local/tmp/splyra_<pkg>.lua` 等 | 兜底调试 |
+
+> `--media` 与 `--tmp` 互斥；`--media` 必须指定 `-p`。注意 Tier 2 能否被目标进程读到，取决于模块自身对该外部目录的读取权限——写入成功不等于目标进程可加载，失败时日志会体现为未加载任何启动脚本。
 
 在推送脚本与 `am force-stop` **之前**，CLI 会依次校验：
 
@@ -784,9 +796,9 @@ local cls = targets.userMgr:toJava()
 
 ---
 
-## 11. 内置实用工具模块与自省扩展 (`Json` / `Crypto` / `Fs` / `Native.hookRegisterNatives`)
+## 11. 内置实用工具模块与自省扩展 (`Json` / `Crypto` / `Fs` / `Native.hookRegisterNatives` / `Bundle`)
 
-基于 Zig `std.json`、`std.crypto` 与 Linux 原生系统调用直接提供零外部依赖的常用逆向能力。所有模块均为纯 Zig 实现，不依赖任何外部 `.so`。
+基于 Zig `std.json`、`std.crypto` 与 Linux 原生系统调用直接提供零外部依赖的常用逆向能力。所有模块均为纯 Zig 实现，不依赖任何外部 `.so`。`Bundle`（§11.7）额外提供 `.sly` 包内只读文件系统与资源/DEX/SO 释放加载能力。
 
 ### 11.1 `Json` 模块 (`require("Json")`)
 

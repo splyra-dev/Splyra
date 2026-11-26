@@ -97,6 +97,8 @@ return Java   -- ← 必须有，否则 require 拿到的是 unknown
 
 **不要**加 `$schema` 字段：VS Code 会尝试从 GitHub 拉取 schema，在无网络或受限环境会报「不受信任」警告。该字段只影响 `.luarc.json` 自身的校验提示，对补全无作用。
 
+> 注意：`./splyra init` 生成的 `.luarc.json` 当前仍带 `$schema`（见 `splyra` 的 `cmd_init`）。在该字段被移除前，生成的项目在无网环境可能看到该警告，手动删掉即可，不影响补全。
+
 ## 各编辑器
 
 | 编辑器 | 做法 |
@@ -136,6 +138,20 @@ PY
 ```
 
 当前覆盖：Native 58/58、Sys 20/20、Log 13/13（均 100%）。
+
+> 正则必须是 `Native\w*` 而不是 `Native|NativePtr|NativeModule`：`NativeAttachArgs` / `NativeAttachRetval` / `NativeHookHandle` 等方法簇的前缀各不相同，写成枚举会漏掉它们，从而误报「缺失」。
+
+### 尚未提供存根的模块
+
+`lua-stubs/` 目前只覆盖 8 个模块。以下模块**没有**对应 `.lua`，在这些模块上写代码不会有补全：
+
+| 模块 | 成员 |
+| :--- | :--- |
+| `Bundle` | `read` / `exists` / `list` / `info` / `extract` / `loadDex` / `loadSo`（见 `references/api.md` §11.7） |
+| `Il2Cpp` | `perform` / `init` / `isReady` / `assemblies` / `image` / `class` / `classes` / `choose` / `dumpCs` / `object` |
+| `Ui` | `Overlay` / `Tab` / `Text` / `Button` / `Switch` / `Slider` / `Input` / `state` / `LogView` / `ReplBox` 等 |
+
+补全时按本文件「三条硬性规则」新建 `Bundle.lua` / `Il2Cpp.lua` / `Ui.lua` 即可。`./splyra init` 生成的项目已把三者（连同更完整的其它模块）以 `---@class` 形式写进 `.splyra/types/splyra.lua`，可直接参考或复制。
 
 ## 已知限制
 

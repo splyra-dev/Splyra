@@ -4,6 +4,8 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import pathlib
+import re
 import shutil
 import sys
 import tempfile
@@ -449,6 +451,48 @@ class SplyraCliTests(unittest.TestCase):
             self.assertNotIn("Il2Cpp.domain", il_main)
             self.assertNotIn("domain fun()", il_stubs)
             self.assertIn("Il2Cpp.assemblies()", il_main)
+
+            # Native stub must not advertise APIs the engine never exports.
+            # hookExport / hook(mod, callbacks) were both wrong; the real signature is
+            # hook(target, sig, fake, [guard_libc]) with a separate attach().
+            self.assertNotIn("hookExport", il_stubs)
+            self.assertIn("sig: string, fake:", il_stubs)
+            self.assertIn("---@field attach", il_stubs)
+            # 内存 API 挂在 Native 上，没有 require("Memory") 这个模块
+            self.assertNotIn("---@class Memory", il_stubs)
+            self.assertIn("---@field readU8", il_stubs)
+
+    def test_docs_toc_covers_every_numbered_section(self):
+        """doc/api.md 与 references 副本必须逐节收录在目录中，且两份内容一致。"""
+        root = os.path.dirname(os.path.abspath(SPLYRA_PATH))
+        for rel in ("doc/api.md", "doc/splyra-hook/references/api.md"):
+            path = os.path.join(root, rel)
+            if not os.path.isfile(path):
+                self.skipTest(f"{rel} not present")
+            lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
+            toc_start = next(i for i, l in enumerate(lines) if l.strip() == "## 目录")
+            toc_end = next(i for i, l in enumerate(lines[toc_start + 1:], toc_start + 1) if l.startswith("## "))
+            listed = {
+                m.group(1)
+                for line in lines[toc_start:toc_end]
+                for m in [re.search(r"\]\(#([^)]+)\)", line)]
+                if m
+            }
+            headings = [l for l in lines if re.match(r"^#{2,4} \d", l)]
+            self.assertTrue(headings, f"{rel} has no numbered sections")
+            # 目录必须至少包含每一个编号章节的序号（宽松匹配，避免 GitHub 中文 slug 差异）
+            for h in headings:
+                num = re.match(r"^#{2,4} (\d+\.\d+|\d+)", h).group(1)
+                self.assertTrue(
+                    any(a.startswith(num.replace(".", "") + "-") or a.startswith(num + "-")
+                        or f"-{num.replace('.', '')}-" in a for a in listed),
+                    f"{rel}: section '{h.strip()}' missing from TOC",
+                )
+        a = pathlib.Path(os.path.join(root, "doc/api.md"))
+        b = pathlib.Path(os.path.join(root, "doc/splyra-hook/references/api.md"))
+        if a.is_file() and b.is_file():
+            self.assertEqual(a.read_text(encoding="utf-8"), b.read_text(encoding="utf-8"),
+                             "doc/api.md and references/api.md have drifted apart")
 
     def test_push_tiers_content_write_media_fallback_and_sha_skip(self):
         # 1. push_via_remote_file uses content write first and accepts stream ok
