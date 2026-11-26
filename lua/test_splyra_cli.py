@@ -963,6 +963,21 @@ class SplyraCliTests(unittest.TestCase):
                 self.assertTrue(png_entries)
                 self.assertEqual(zf.read(png_entries[0]), fake_png)
 
+                dex_blob = b"".join(zf.read(n) for n in names if re.match(r"^classes\d*\.dex$", n))
+                for cls_desc in (
+                    b"Lcom/kulipai/splyra/loader/SplyraModule;",
+                    b"Lcom/kulipai/splyra/bridge/JavaBridge;",
+                    b"Lcom/kulipai/splyra/bridge/ui/UiBridge;",
+                    b"Lcom/kulipai/splyra/bridge/dex/DexBridge;",
+                    b"Lcom/kulipai/splyra/stub/StubInfoActivity;",
+                ):
+                    self.assertIn(cls_desc, dex_blob, f"Missing compiled class {cls_desc!r} in output APK DEX")
+
+            dexdump = splyra._find_android_build_tool("dexdump")
+            if dexdump:
+                dex_info = subprocess.run([dexdump, out_apk], capture_output=True, text=True, check=True).stdout
+                self.assertIn("Class descriptor  : 'Lcom/kulipai/splyra/loader/SplyraModule;'", dex_info)
+
             badging = subprocess.run([aapt2, "dump", "badging", out_apk], capture_output=True, text=True, check=True).stdout
             self.assertIn("package: name='com.example.splyramod'", badging)
             self.assertIn("versionCode='42'", badging)

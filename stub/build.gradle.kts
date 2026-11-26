@@ -76,6 +76,7 @@ android {
 
     sourceSets["main"].apply {
         java.directories.add("build/generated/sharedRuntimeSrc")
+        kotlin.directories.add("build/generated/sharedRuntimeSrc")
         jniLibs.directories.add("../app/src/main/jniLibs")
     }
 }
@@ -101,7 +102,7 @@ tasks.register("buildStub") {
     val versionTag = splyraStubVersionTag
     val srcDir = stubReleaseDir
     val outDir = rootReleaseDir
-    val aapt2 = sequenceOf(
+    val buildToolsDir = sequenceOf(
         System.getenv("ANDROID_HOME"),
         System.getenv("ANDROID_SDK_ROOT"),
         System.getProperty("user.home")?.let { "$it/Android/Sdk" },
@@ -111,8 +112,9 @@ tasks.register("buildStub") {
         .flatMap { dir ->
             dir.listFiles()?.sortedByDescending { it.name }?.asSequence() ?: emptySequence()
         }
-        .map { File(it, "aapt2") }
-        .firstOrNull { it.canExecute() }
+        .firstOrNull { File(it, "aapt2").canExecute() }
+    val aapt2 = buildToolsDir?.let { File(it, "aapt2") }?.takeIf { it.canExecute() }
+    val dexdump = buildToolsDir?.let { File(it, "dexdump") }?.takeIf { it.canExecute() }
 
     doLast {
         val apk = srcDir
@@ -147,6 +149,47 @@ tasks.register("buildStub") {
             require(soEntry.method == ZipEntry.STORED) {
                 "libsplyra.so 必须为 ZIP_STORED（实际 method=${soEntry.method}）"
             }
+
+            val dexEntries = zip.entries().asSequence()
+                .filter { it.name.matches(Regex("""classes\d*\.dex""")) }
+                .toList()
+            if (dexEntries.isEmpty()) {
+                throw GradleException("Stub APK 缺少 classes.dex！")
+            }
+            val dexCorpus = dexEntries.joinToString("\n") { e ->
+                zip.getInputStream(e).use { it.readBytes().toString(Charsets.ISO_8859_1) }
+            }
+            val requiredClasses = listOf(
+                "Lcom/kulipai/splyra/loader/SplyraModule;",
+                "Lcom/kulipai/splyra/bridge/JavaBridge;",
+                "Lcom/kulipai/splyra/bridge/ui/UiBridge;",
+                "Lcom/kulipai/splyra/bridge/dex/DexBridge;",
+                "Lcom/kulipai/splyra/stub/StubInfoActivity;",
+            )
+            val missingClasses = requiredClasses.filter { it !in dexCorpus }
+            if (missingClasses.isNotEmpty()) {
+                throw GradleException("Stub DEX 缺少核心运行时类：${missingClasses.joinToString(", ")}")
+            }
+        }
+
+        if (dexdump != null) {
+            val proc = ProcessBuilder(
+                dexdump.absolutePath, dest.absolutePath
+            ).redirectErrorStream(true).start()
+            val dexOut = proc.inputStream.bufferedReader().readText()
+            val rc = proc.waitFor()
+            if (rc != 0) {
+                throw GradleException("dexdump 校验失败 ($rc):\n${dexOut.take(500)}")
+            }
+            for (desc in listOf(
+                "Class descriptor  : 'Lcom/kulipai/splyra/loader/SplyraModule;'",
+                "Class descriptor  : 'Lcom/kulipai/splyra/bridge/JavaBridge;'",
+                "Class descriptor  : 'Lcom/kulipai/splyra/stub/StubInfoActivity;'",
+            )) {
+                if (desc !in dexOut) {
+                    throw GradleException("dexdump 未在 Stub DEX 中找到已编译类定义: $desc")
+                }
+            }
         }
 
         if (aapt2 != null) {
@@ -166,7 +209,7 @@ tasks.register("buildStub") {
         val kb = dest.length() / 1024
         println()
         println("📦 Stub 壳 APK 构建并校验通过：${dest.absolutePath} (${kb} KB)")
-        println("   • 零 <provider> 冲突  • 无 mipmap-anydpi  • .so ZIP_STORED  • 唯一 AXML 占位符就绪")
+        println("   • 零 <provider> 冲突  • 无 mipmap-anydpi  • .so ZIP_STORED  • DEX 核心类校验通过  • 唯一 AXML 占位符就绪")
         println()
     }
 }
