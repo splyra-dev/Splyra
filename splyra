@@ -8,6 +8,7 @@ import os
 import sys
 import json
 import base64
+import hashlib
 import subprocess
 import argparse
 import time
@@ -18,6 +19,8 @@ import socket
 import struct
 import tempfile
 import threading
+import urllib.parse
+import zipfile
 from datetime import datetime
 from collections import deque
 
@@ -25,8 +28,10 @@ __version__ = "1.0.0"
 
 MODULE_PKG = "com.kulipai.splyra"
 RECEIVER = f"{MODULE_PKG}/.cli.CliReceiver"
+CLI_PROVIDER_URI = f"content://{MODULE_PKG}.cli/remote"
 DEFAULT_REMOTE_LUA = "/data/local/tmp/a.lua"
 DEFAULT_REMOTE_LUAC = "/data/local/tmp/a.luac"
+DEFAULT_REMOTE_SLY = "/data/local/tmp/a.sly"
 DEFAULT_LOG_TAGS = ["Splyra"]
 DEFAULT_REPL_PORT = 27042
 LUAJIT_BC_MAGIC = b"\x1bLJ"
@@ -90,6 +95,24 @@ def default_remote_path(pkg=None, is_luac=False):
 def remote_script_name(pkg=None, is_luac=False):
     ext = "luac" if is_luac else "lua"
     return f"splyra_{pkg}.{ext}" if pkg else f"splyra_default.{ext}"
+
+
+def remote_bundle_names(pkg=None):
+    if pkg:
+        return (
+            f"splyra_code_{pkg}.sly",
+            f"splyra_res_{pkg}.sly",
+            f"splyra_res_{pkg}.sha256",
+        )
+    return (
+        "splyra_default.sly",
+        "splyra_default_res.sly",
+        "splyra_default_res.sha256",
+    )
+
+
+def media_script_dir(pkg):
+    return f"/sdcard/Android/media/{pkg}/.splyra"
 
 
 INLINE_B64_MAX_RAW = 32 * 1024
@@ -250,12 +273,76 @@ def send_module_broadcast(action, extras=None):
     return out
 
 
-# ==================== LSPosed RemoteFile 传输与管理 ====================
+# ==================== LSPosed RemoteFile & Android/media 传输管理 ====================
 
-def push_via_remote_file(raw_bytes, name, stale_name=None):
+def _normalize_stale_list(stale_name=None, stale_names=None):
+    out = []
+    for item in ([stale_name] if stale_name else []) + list(stale_names or []):
+        if item and item not in out:
+            out.append(item)
+    return out
+
+
+def push_via_content_provider(raw_bytes, name, stale_names=None):
+    """通过 ContentProvider.openFile + `adb shell content write` 管道流直写 RemoteFile（零 1MB Binder 限制）"""
+    uri = f"{CLI_PROVIDER_URI}/{name}"
+    stales = [s for s in (stale_names or []) if s and s != name]
+    if stales:
+        uri += "?stale=" + urllib.parse.quote(",".join(stales), safe=",")
+    try:
+        res = subprocess.run(
+            ["adb", "shell", "content", "write", "--uri", uri],
+            input=raw_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+    except Exception as e:
+        return "fallback", str(e)
+    combined = (res.stdout + b"\n" + res.stderr).decode("utf-8", errors="replace").strip()
+    if "UNSUPPORTED:" in combined or "PROP_CAP_REMOTE" in combined:
+        return "unsupported", combined
+    if res.returncode == 0 and "Exception" not in combined and "Error while" not in combined:
+        return "ok", f"OK: streamed {name} ({len(raw_bytes)}B)"
+    return "fallback", combined or f"content write exit {res.returncode}"
+
+
+def read_remote_file_text(name):
+    """读取 RemoteFile 小文本（如 res.sha256），失败或不存在返回 None"""
+    uri = f"{CLI_PROVIDER_URI}/{name}"
+    try:
+        res = subprocess.run(
+            ["adb", "shell", "content", "read", "--uri", uri],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+    except Exception:
+        return None
+    err_txt = res.stderr.decode("utf-8", errors="replace")
+    if res.returncode != 0 or "Exception" in err_txt or "FileNotFoundException" in err_txt:
+        return None
+    txt = res.stdout.decode("utf-8", errors="replace").strip()
+    if not txt or "Exception" in txt:
+        return None
+    return txt
+
+
+def push_via_remote_file(raw_bytes, name, stale_name=None, stale_names=None):
+    stales = _normalize_stale_list(stale_name, stale_names)
+    stales = [s for s in stales if s != name]
+
+    mode, msg = push_via_content_provider(raw_bytes, name, stale_names=stales)
+    if mode == "ok":
+        return True, msg
+    if mode == "unsupported":
+        return False, msg
+
+    # 回退到 Broadcast 写入（兼容旧版本 APK，并在需要时清理多个旧文件）
+    primary_stale = stales[0] if stales else None
     extras = {"op": "push", "name": name}
-    if stale_name and stale_name != name:
-        extras["stale"] = stale_name
+    if primary_stale:
+        extras["stale"] = primary_stale
 
     stage_remote = None
     tmp_local = None
@@ -277,6 +364,8 @@ def push_via_remote_file(raw_bytes, name, stale_name=None):
 
         res = send_module_broadcast("com.kulipai.splyra.ACTION_SCRIPT", extras)
         if res and res.startswith("OK:"):
+            if len(stales) > 1:
+                delete_remote_script(stales[1], extra_names=stales[2:])
             return True, res
         return False, res or "no broadcast response"
     finally:
@@ -307,10 +396,13 @@ def list_remote_scripts():
     return None, res
 
 
-def delete_remote_script(name, stale_name=None):
+def delete_remote_script(name, stale_name=None, extra_names=None):
+    all_names = _normalize_stale_list(stale_name, [name] + list(extra_names or []))
     extras = {"op": "rm", "name": name}
     if stale_name and stale_name != name:
         extras["stale"] = stale_name
+    if len(all_names) > 1:
+        extras["names"] = ",".join(all_names)
     res = send_module_broadcast("com.kulipai.splyra.ACTION_SCRIPT", extras)
     return bool(res and res.startswith("OK:")), res
 
@@ -318,6 +410,66 @@ def delete_remote_script(name, stale_name=None):
 def clear_remote_scripts():
     res = send_module_broadcast("com.kulipai.splyra.ACTION_SCRIPT", {"op": "clear"})
     return bool(res and res.startswith("OK:")), res
+
+
+def push_via_media(raw_bytes, pkg, filename, stale_files=None):
+    """Tier 2: 推送到 `/sdcard/Android/media/<pkg>/.splyra/<filename>` 并自动创建 `.nomedia`"""
+    mdir = media_script_dir(pkg)
+    dst = f"{mdir}/{filename}"
+    q_dir = shlex.quote(mdir)
+    adb_shell_script(f"mkdir -p {q_dir} && : > {q_dir}/.nomedia", check=False)
+    tf = tempfile.NamedTemporaryFile(prefix="splyra_media_", delete=False)
+    tmp_local = tf.name
+    try:
+        tf.write(raw_bytes)
+        tf.close()
+        out, err = adb_cmd("push", tmp_local, dst)
+        if out is None:
+            return False, f"adb push to {dst} failed: {err}"
+        stales = [f"{mdir}/{s}" for s in (stale_files or []) if s and s != filename]
+        if stales:
+            adb_shell_argv("rm", "-f", *stales, check=False)
+        return True, dst
+    finally:
+        if os.path.exists(tmp_local):
+            try:
+                os.unlink(tmp_local)
+            except OSError:
+                pass
+
+
+def read_media_file_text(pkg, filename):
+    path = f"{media_script_dir(pkg)}/{filename}"
+    out, err = adb_shell_argv("cat", path, check=True)
+    if out is None:
+        return None
+    return out.strip()
+
+
+def clear_media_pkg_dir(pkg):
+    if not pkg:
+        return
+    mdir = media_script_dir(pkg)
+    adb_shell_argv(
+        "rm", "-f",
+        f"{mdir}/code.sly", f"{mdir}/res.sly", f"{mdir}/res.sha256",
+        f"{mdir}/script.lua", f"{mdir}/script.luac",
+        check=False,
+    )
+
+
+def clear_tmp_pkg_files(pkg):
+    if not pkg:
+        return
+    adb_shell_argv(
+        "rm", "-f",
+        default_remote_path(pkg, is_luac=False),
+        default_remote_path(pkg, is_luac=True),
+        f"/data/local/tmp/splyra_code_{pkg}.sly",
+        f"/data/local/tmp/splyra_res_{pkg}.sly",
+        f"/data/local/tmp/splyra_res_{pkg}.sha256",
+        check=False,
+    )
 
 
 def get_module_info(force_refresh=False):
@@ -710,8 +862,17 @@ def cmd_compile(args):
 
 
 def cmd_push(args):
-    """推送脚本（默认优先写入 LSPosed RemoteFile，不支持或显式 --tmp/--dest 时写入 /data/local/tmp）"""
-    src = args.script
+    """推送单脚本或项目目录（默认 RemoteFile -> 自动回退 Android/media -> /data/local/tmp）"""
+    project_dir = getattr(args, "project", None)
+    src = getattr(args, "script", None)
+    if not project_dir and src and os.path.isdir(src):
+        project_dir = src
+    if project_dir:
+        return push_project(args, project_dir=project_dir)
+
+    if not src:
+        log_error("请指定要推送的脚本路径或使用 -P <项目目录>")
+        return False
     if not os.path.exists(src):
         log_error(f"本地脚本不存在: {src}")
         return False
@@ -733,6 +894,14 @@ def cmd_push(args):
 
     custom_dest = getattr(args, "dest", None)
     force_tmp = bool(getattr(args, "tmp", False))
+    force_media = bool(getattr(args, "media", False))
+    if force_media and force_tmp:
+        log_error("--media 与 --tmp 不能同时使用")
+        return False
+    if force_media and not pkg:
+        log_error("--media 模式必须指定目标应用包名 (-p)")
+        return False
+
     dst = custom_dest or default_remote_path(pkg, is_luac=is_luac)
 
     tmp_luac = None
@@ -746,25 +915,49 @@ def cmd_push(args):
             log_info(f"已编译为 {arch}-bit LuaJIT .luac ({size}B)")
             push_src = tmp_luac
 
-        if not custom_dest and not force_tmp:
-            with open(push_src, "rb") as pf:
-                payload_bytes = pf.read()
+        with open(push_src, "rb") as pf:
+            payload_bytes = pf.read()
+
+        # Tier 1: RemoteFile（默认首选）
+        if not custom_dest and not force_tmp and not force_media:
             rname = remote_script_name(pkg, is_luac=is_luac)
             r_stale = remote_script_name(pkg, is_luac=not is_luac)
+            b_code, b_res, b_sha = remote_bundle_names(pkg)
             log_info(f"推送脚本 (RemoteFile): {src} -> {rname}")
-            ok_rf, msg_rf = push_via_remote_file(payload_bytes, rname, stale_name=r_stale)
+            ok_rf, msg_rf = push_via_remote_file(
+                payload_bytes, rname, stale_names=[r_stale, b_code, b_res, b_sha]
+            )
             if ok_rf:
                 if pkg:
-                    adb_shell_argv(
-                        "rm", "-f",
-                        default_remote_path(pkg, is_luac=False),
-                        default_remote_path(pkg, is_luac=True),
-                        check=False,
-                    )
+                    clear_media_pkg_dir(pkg)
+                    clear_tmp_pkg_files(pkg)
                 log_success(f"推送完成 (RemoteFile: {rname}, {len(payload_bytes)}B)")
                 return True
-            log_warn(f"RemoteFile 推送不可用 ({msg_rf})，自动回退到 /data/local/tmp")
+            if pkg:
+                log_warn(f"RemoteFile 推送不可用 ({msg_rf})，自动回退到 Android/media")
+            else:
+                log_warn(f"RemoteFile 推送不可用 ({msg_rf})，自动回退到 /data/local/tmp")
 
+        # Tier 2: Android/media/<pkg>/.splyra/ （免 Root 自动回退或显式 --media）
+        if not custom_dest and not force_tmp and pkg:
+            mname = "script.luac" if is_luac else "script.lua"
+            mstale = ["script.lua" if is_luac else "script.luac", "code.sly", "res.sly", "res.sha256"]
+            log_info(f"推送脚本 (Android/media): {src} -> {media_script_dir(pkg)}/{mname}")
+            ok_m, res_m = push_via_media(payload_bytes, pkg, mname, stale_files=mstale)
+            if ok_m:
+                r_lua = remote_script_name(pkg, is_luac=False)
+                r_luac = remote_script_name(pkg, is_luac=True)
+                b_code, b_res, b_sha = remote_bundle_names(pkg)
+                delete_remote_script(r_lua, extra_names=[r_luac, b_code, b_res, b_sha])
+                clear_tmp_pkg_files(pkg)
+                log_success(f"推送完成 (Android/media: {res_m}, {len(payload_bytes)}B)")
+                return True
+            if force_media:
+                log_error(f"Android/media 推送失败: {res_m}")
+                return False
+            log_warn(f"Android/media 推送失败 ({res_m})，继续回退到 /data/local/tmp")
+
+        # Tier 3: /data/local/tmp/ 或显式 --dest
         log_info(f"推送脚本: {src} -> {dst}")
         out, err = adb_cmd("push", push_src, dst)
         if out is None:
@@ -775,14 +968,20 @@ def cmd_push(args):
             log_warn(f"chmod 777 警告: {chmod_err}")
         if not custom_dest:
             stale = default_remote_path(pkg, is_luac=not is_luac)
-            if stale != dst:
-                adb_shell_argv("rm", "-f", stale, check=False)
-            if force_tmp and pkg:
-                # 清除同包 RemoteFile，防止旧 RemoteFile 优先级高于新推送的 --tmp 文件
-                delete_remote_script(
-                    remote_script_name(pkg, is_luac=True),
-                    remote_script_name(pkg, is_luac=False),
-                )
+            extra_tmp = [stale] if stale != dst else []
+            if pkg:
+                extra_tmp.extend([
+                    f"/data/local/tmp/splyra_code_{pkg}.sly",
+                    f"/data/local/tmp/splyra_res_{pkg}.sly",
+                    f"/data/local/tmp/splyra_res_{pkg}.sha256",
+                ])
+                r_lua = remote_script_name(pkg, is_luac=False)
+                r_luac = remote_script_name(pkg, is_luac=True)
+                b_code, b_res, b_sha = remote_bundle_names(pkg)
+                delete_remote_script(r_lua, extra_names=[r_luac, b_code, b_res, b_sha])
+                clear_media_pkg_dir(pkg)
+            if extra_tmp:
+                adb_shell_argv("rm", "-f", *extra_tmp, check=False)
         log_success("推送完成 (777 权限已就绪)")
         return True
     finally:
@@ -791,6 +990,523 @@ def cmd_push(args):
                 os.unlink(tmp_luac)
             except OSError:
                 pass
+
+
+# ==================== 项目模板与 .sly Bundle 打包 (`init` / `-P`) ====================
+
+SPLYRA_META_STUBS = """---@meta
+
+---@class Log
+---@field v fun(...: any)
+---@field d fun(...: any)
+---@field i fun(...: any)
+---@field w fun(...: any)
+---@field e fun(...: any)
+---@field setTag fun(tag: string)
+---@field getTag fun(): string
+---@field dump fun(val: any, depth?: integer)
+---@field hex fun(addr: any, len: integer)
+
+---@class Sys
+---@field pid fun(): integer
+---@field tid fun(): integer
+---@field uid fun(): integer
+---@field packageName fun(): string
+---@field processName fun(): string
+---@field abi fun(): string
+---@field sdkInt fun(): integer
+---@field lastError fun(): string?
+---@field onMain fun(fn: fun()): boolean
+---@field async fun(fn: fun(), delayMs?: integer)
+---@field setTimeout fun(delayMs: integer, fn: fun())
+
+---@class Bundle
+---@field read fun(path: string): string?
+---@field exists fun(path: string): boolean
+---@field list fun(prefix?: string): string[]
+---@field info fun(): {active: boolean, codeCount: integer, resCount: integer, entry: string?, manifest: string?}
+---@field extract fun(path: string, opts?: string|{dest?: string, baseDir?: string, readonly?: boolean, executable?: boolean, mode?: integer, force?: boolean}): string?, string?
+---@field loadDex fun(path: string, opts?: {parent?: any, optDir?: string, nativeLibDir?: string, inMemory?: boolean, asAppLoader?: boolean, force?: boolean, dest?: string, baseDir?: string}): any, string?
+---@field loadSo fun(nameOrPath: string, opts?: {lazy?: boolean, force?: boolean, dest?: string, baseDir?: string}): any
+
+---@class Java
+---@field use fun(clsName: string): any
+---@field application fun(): any
+---@field topActivity fun(): any
+---@field classLoader fun(): any
+---@field dex Dex
+
+---@class Native
+---@field hook fun(addrOrSym: any, callbacks: table): any
+---@field hookExport fun(lib: string, sym: string, callbacks: table): any
+---@field onLoad fun(lib: string, fn: fun(base: any, handle: any))
+---@field resolve fun(sym: string, lib?: string): any
+---@field gotHook fun(targetSym: string, replacement: any, libFilter?: string): any
+---@field hookRegisterNatives fun(cb: fun(cls: string, entries: table, rc: integer), opts?: table): any
+
+---@class Memory
+---@field readU8 fun(addr: any): integer
+---@field readU32 fun(addr: any): integer
+---@field readU64 fun(addr: any): integer
+---@field readPointer fun(addr: any): any
+---@field readString fun(addr: any, maxLen?: integer): string
+---@field writeBytes fun(addr: any, bytes: string): boolean
+---@field scan fun(pattern: string, opts?: table): any[]
+
+---@class Dex
+---@field open fun(opts?: table): any
+---@field with fun(fn: fun(d: any)): any
+---@field cached fun(key: string, optsOrFn: any, fn?: fun(d: any)): any
+---@field class fun(nameOrDesc: string): any
+---@field method fun(fullDesc: string): any
+---@field field fun(fullDesc: string): any
+
+---@class Ui
+---@field Overlay fun(idOrFn: any, fn?: fun()): any
+---@field Tab fun(title: string, fn: fun()): any
+---@field Column fun(fn: fun()): any
+---@field Row fun(fn: fun()): any
+---@field Text fun(textOrState: any): any
+---@field Button fun(text: string, onClick?: fun()): any
+---@field Switch fun(title: string, stateOrBool: any, onChange?: fun(v: boolean)): any
+---@field Slider fun(title: string, valOrState: any, min: number, max: number, step?: number, onChange?: fun(v: number)): any
+---@field Input fun(hint: string, stateOrText?: any, onChange?: fun(s: string)): any
+---@field state fun(defaultVal: any, persistKey?: string): any
+---@field LogView fun(opts?: table): any
+---@field ReplBox fun(opts?: table): any
+
+---@class Il2Cpp
+---@field init fun(libName?: string): boolean
+---@field isReady fun(): boolean
+---@field perform fun(fn: fun(), optsOrLib?: string|table)
+---@field assemblies fun(): table[]
+---@field image fun(name: string): table?
+---@field classes fun(imageOrFilter?: any): table[]
+---@field class fun(nsOrName: string, name?: string, imageName?: string): table?
+---@field choose fun(clsOrName: any, limit?: integer): table[]
+---@field dumpCs fun(outPath: string, filter?: string): boolean
+
+---@class Json
+---@field null userdata
+---@field encode fun(v: any, opts?: table): string
+---@field decode fun(s: string, opts?: table): any
+---@field tryDecode fun(s: string): any, string?
+
+---@class Crypto
+---@field md5 fun(data: string, raw?: boolean): string
+---@field sha256 fun(data: string, raw?: boolean): string
+---@field hmacSha256 fun(key: string, data: string, raw?: boolean): string
+---@field aesEncrypt fun(key: string, data: string, opts?: table): string, string?
+---@field aesDecrypt fun(key: string, data: string, opts?: table): string?, string?
+
+---@class Fs
+---@field read fun(path: string): string?
+---@field write fun(path: string, data: string): boolean
+---@field append fun(path: string, data: string): boolean
+---@field exists fun(path: string): boolean
+---@field list fun(dir: string): string[]?
+---@field mkdir fun(dir: string): boolean
+---@field remove fun(path: string): boolean
+
+---@param val any
+---@param maxDepth? integer
+---@return string
+function dump(val, maxDepth) end
+
+---@param moduleParam? any
+function onNativeInit() end
+function onPackageLoaded(param) end
+function onPackageReady(param) end
+function onApplicationCreate(app) end
+function onSystemServerStarting(param) end
+"""
+
+
+def _template_main_lua(template_name):
+    if template_name == "ui":
+        return """local Log = require("Log")
+local Sys = require("Sys")
+local Ui = require("Ui")
+local Bundle = require("Bundle")
+local Helper = require("utils.helper")
+
+function onApplicationCreate(app)
+    Helper.greet("ui-mod")
+    local cfg = Bundle.read("assets/config.json") or "{}"
+    local enabled = Ui.state(false, "demo_switch")
+    Ui.Overlay("main", function()
+        Ui.Tab("控制", function()
+            Ui.Text("Splyra Project Overlay"):bold()
+            Ui.Switch("功能开关", enabled, function(v)
+                Log.i("[ui]", "switch ->", tostring(v))
+            end)
+            Ui.Text("Assets: " .. cfg):textSize(11)
+        end)
+        Ui.Tab("日志", function() Ui.LogView() end)
+        Ui.Tab("REPL", function() Ui.ReplBox() end)
+    end):title("Splyra Mod"):theme("dark"):width(300):height(360):expanded(true)
+    Log.i("[project]", "UI initialized in", Sys.packageName())
+end
+"""
+    if template_name == "dex":
+        return """local Log = require("Log")
+local Dex = require("Dex")
+local Sys = require("Sys")
+local Helper = require("utils.helper")
+
+function onPackageReady(param)
+    Helper.greet("dex-mod")
+    local pkg = param.packageName
+    local target = Dex.cached("main_entry_v1", function(d)
+        return {
+            methods = d:findMethods({ packages = { pkg }, limit = 5 }),
+        }
+    end)
+    Log.i("[dex-mod]", "cached methods=", #(target.methods or {}), "pid=", Sys.pid())
+end
+"""
+    if template_name == "il2cpp":
+        return """local Log = require("Log")
+local Il2Cpp = require("Il2Cpp")
+local Helper = require("utils.helper")
+
+function onPackageReady(param)
+    Helper.greet("il2cpp-mod")
+    Il2Cpp.perform(function()
+        local assemblies = Il2Cpp.assemblies() or {}
+        Log.i("[il2cpp-mod]", "runtime ready, assemblies=", #assemblies)
+    end)
+end
+"""
+    return """local Log = require("Log")
+local Sys = require("Sys")
+local Bundle = require("Bundle")
+local Helper = require("utils.helper")
+
+function onNativeInit()
+    Helper.greet("native")
+    local cfg = Bundle.read("assets/config.json")
+    Log.i("[project]", "onNativeInit asset=", tostring(cfg))
+end
+
+function onPackageReady(param)
+    Log.i("[project]", "onPackageReady pkg=", param.packageName, "proc=", Sys.processName())
+end
+"""
+
+
+def cmd_init(args):
+    """生成标准化 Splyra 项目目录与 LuaLS 智能提示配置"""
+    project_dir = os.path.abspath(args.directory)
+    proj_name = os.path.basename(project_dir.rstrip(os.sep)) or "splyra-mod"
+    template_name = getattr(args, "template", "basic") or "basic"
+    target_pkg = getattr(args, "package", None) or ""
+    force = bool(getattr(args, "force", False))
+
+    if os.path.exists(project_dir) and os.listdir(project_dir) and not force:
+        abort_cli(f"目录非空: {project_dir}（如需在已有目录中覆盖写入，请加 `--force`）")
+
+    for sub in (".splyra/types", "src/utils", "assets", "dex", "libs/arm64-v8a"):
+        os.makedirs(os.path.join(project_dir, sub), exist_ok=True)
+
+    manifest = {
+        "name": proj_name,
+        "version": "1.0.0",
+        "package": target_pkg,
+        "entry": "src/main.lua",
+        "luac": False,
+    }
+    luarc = {
+        "$schema": "https://raw.githubusercontent.com/LuaLS/vscode-lua/master/setting/schema.json",
+        "runtime.version": "LuaJIT",
+        "workspace.library": [".splyra/types"],
+        "workspace.ignoreDir": [".git", ".splyra", "assets", "dex", "libs"],
+        "diagnostics.globals": [
+            "onNativeInit",
+            "onPackageLoaded",
+            "onPackageReady",
+            "onApplicationCreate",
+            "onSystemServerStarting",
+        ],
+    }
+
+    files = {
+        "splyra.json": json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        ".luarc.json": json.dumps(luarc, ensure_ascii=False, indent=2) + "\n",
+        ".splyra/types/splyra.lua": SPLYRA_META_STUBS,
+        "src/main.lua": _template_main_lua(template_name),
+        "src/utils/helper.lua": (
+            'local Log = require("Log")\n'
+            "local M = {}\n"
+            "function M.greet(tag)\n"
+            '    Log.i("[" .. tostring(tag) .. "]", "Helper loaded from .sly bundle!")\n'
+            "end\n"
+            "return M\n"
+        ),
+        "assets/config.json": json.dumps({"banner": f"Splyra {proj_name}", "enabled": True}, ensure_ascii=False, indent=2) + "\n",
+    }
+    for rel, content in files.items():
+        full = os.path.join(project_dir, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    log_success(f"已创建 Splyra 项目 ({template_name} 模板): {project_dir}")
+    pkg_hint = target_pkg or "<pkg>"
+    print(f"{Color.GRAY}下一步: `./splyra -p {pkg_hint} -P {args.directory}`{Color.RESET}")
+
+
+def load_project_manifest(project_dir):
+    manifest_path = os.path.join(project_dir, "splyra.json")
+    if not os.path.isfile(manifest_path):
+        return {}
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            abort_cli(f"splyra.json 格式错误（根节点必须是 JSON 对象）: {manifest_path}")
+        return data
+    except Exception as e:
+        abort_cli(f"解析 splyra.json 失败 ({manifest_path}): {e}")
+
+
+def pack_project_bundles(project_dir, compile_luac=False, arch="64"):
+    """将项目打包为纯 ZIP STORE 的 `code.sly` 与可选 `res.sly`（动静分离 + 确定性 sha256）"""
+    if not os.path.isdir(project_dir):
+        abort_cli(f"项目目录不存在: {project_dir}")
+
+    manifest = load_project_manifest(project_dir)
+    manifest_path = os.path.join(project_dir, "splyra.json")
+
+    skip_names = {".DS_Store", ".gitkeep"}
+    code_entries = []  # (arcname, bytes)
+
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, "rb") as f:
+            code_entries.append(("splyra.json", f.read()))
+
+    src_dir = os.path.join(project_dir, "src")
+    walk_root = src_dir if os.path.isdir(src_dir) else project_dir
+    tmp_compile_dir = tempfile.mkdtemp(prefix="splyra_proj_bc_") if compile_luac else None
+    try:
+        for root, dirs, files in os.walk(walk_root):
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in (".git", ".splyra", "__pycache__", "assets", "dex", "libs")
+            )
+            for fname in sorted(files):
+                if fname in skip_names or fname.endswith(".sly") or fname in (".luarc.json", "splyra.json"):
+                    continue
+                full = os.path.join(root, fname)
+                rel = os.path.relpath(full, project_dir).replace(os.sep, "/")
+                if compile_luac and fname.lower().endswith(".lua"):
+                    out_bc = os.path.join(tmp_compile_dir, f"{len(code_entries)}.luac")
+                    compile_lua_to_luac(full, out_bc, arch=arch)
+                    with open(out_bc, "rb") as bf:
+                        code_entries.append((rel + "c", bf.read()))
+                elif fname.lower().endswith((".lua", ".luac", ".json")):
+                    with open(full, "rb") as sf:
+                        code_entries.append((rel, sf.read()))
+    finally:
+        if tmp_compile_dir and os.path.isdir(tmp_compile_dir):
+            shutil.rmtree(tmp_compile_dir, ignore_errors=True)
+
+    if not code_entries or not any(name.endswith((".lua", ".luac")) for name, _ in code_entries):
+        abort_cli(f"项目中未找到任何 .lua/.luac 脚本: {project_dir}")
+
+    code_buf = __import__("io").BytesIO()
+    with zipfile.ZipFile(code_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for arcname, raw in code_entries:
+            zi = zipfile.ZipInfo(arcname, date_time=(1980, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_STORED
+            zf.writestr(zi, raw)
+
+    # 资源包：assets/ + dex/ + libs/
+    res_entries = []
+    for res_sub in ("assets", "dex", "libs"):
+        sub_dir = os.path.join(project_dir, res_sub)
+        if not os.path.isdir(sub_dir):
+            continue
+        for root, dirs, files in os.walk(sub_dir):
+            dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__"))
+            for fname in sorted(files):
+                if fname in skip_names or fname.endswith(".sly"):
+                    continue
+                full = os.path.join(root, fname)
+                rel = os.path.relpath(full, project_dir).replace(os.sep, "/")
+                with open(full, "rb") as rf:
+                    res_entries.append((rel, rf.read()))
+
+    res_bytes = None
+    res_sha256 = None
+    if res_entries:
+        hasher = hashlib.sha256()
+        res_buf = __import__("io").BytesIO()
+        with zipfile.ZipFile(res_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            for arcname, raw in res_entries:
+                hasher.update(arcname.encode("utf-8"))
+                hasher.update(b"\x00")
+                hasher.update(raw)
+                zi = zipfile.ZipInfo(arcname, date_time=(1980, 1, 1, 0, 0, 0))
+                zi.compress_type = zipfile.ZIP_STORED
+                zf.writestr(zi, raw)
+        res_bytes = res_buf.getvalue()
+        res_sha256 = hasher.hexdigest()
+
+    return {
+        "manifest": manifest,
+        "code_bytes": code_buf.getvalue(),
+        "res_bytes": res_bytes,
+        "res_sha256": res_sha256,
+        "code_files": len(code_entries),
+        "res_files": len(res_entries),
+    }
+
+
+def _resolve_project_pkg_spec(args, project_dir):
+    raw_pkg = getattr(args, "package", None)
+    if raw_pkg:
+        return raw_pkg
+    mf = load_project_manifest(project_dir)
+    return mf.get("package") or None
+
+
+def push_project(args, project_dir=None):
+    """打包并推送 Splyra 项目（RemoteFile 首选 -> Android/media 自动回退 -> /data/local/tmp），支持 res.sly 哈希跳过"""
+    proj_dir = project_dir or getattr(args, "project", None)
+    if not proj_dir:
+        log_error("请指定项目目录 (-P)")
+        return False
+
+    manifest = load_project_manifest(proj_dir)
+    pkg_spec = getattr(args, "package", None) or manifest.get("package")
+    pkg = resolve_package(pkg_spec) if pkg_spec else None
+
+    force_tmp = bool(getattr(args, "tmp", False))
+    force_media = bool(getattr(args, "media", False))
+    if force_media and force_tmp:
+        log_error("--media 与 --tmp 不能同时使用")
+        return False
+    if force_media and not pkg:
+        log_error("--media 模式需要指定目标应用包名 (-p 或 splyra.json package)")
+        return False
+
+    want_luac = bool(getattr(args, "luac", False) or manifest.get("luac", False))
+    explicit_arch = getattr(args, "arch", None)
+    force = bool(getattr(args, "force", False))
+    arch = resolve_bytecode_arch(pkg, explicit_arch=explicit_arch, force=force) if want_luac else "64"
+
+    bundle_data = pack_project_bundles(proj_dir, compile_luac=want_luac, arch=arch)
+    code_bytes = bundle_data["code_bytes"]
+    res_bytes = bundle_data["res_bytes"]
+    res_sha = bundle_data["res_sha256"]
+
+    log_info(
+        f"项目打包完成: {proj_dir} (code={bundle_data['code_files']} files / {format_human_size(len(code_bytes))}"
+        + (f", res={bundle_data['res_files']} files / {format_human_size(len(res_bytes))}" if res_bytes else ", 无额外资源")
+        + (", .luac" if want_luac else "")
+        + ")"
+    )
+
+    r_code, r_res, r_sha = remote_bundle_names(pkg)
+    s_lua = remote_script_name(pkg, is_luac=False)
+    s_luac = remote_script_name(pkg, is_luac=True)
+
+    # Tier 1: RemoteFile (支持流式直写与 res.sha256 哈希跳过)
+    if not force_tmp and not force_media:
+        ok_code, msg_code = push_via_remote_file(code_bytes, r_code, stale_names=[s_lua, s_luac])
+        if ok_code:
+            if pkg:
+                clear_media_pkg_dir(pkg)
+                clear_tmp_pkg_files(pkg)
+            if res_bytes:
+                remote_sha = read_remote_file_text(r_sha)
+                if remote_sha == res_sha:
+                    log_info(f"资源包无变化，跳过推送 ({r_res}, sha256={res_sha[:12]})")
+                else:
+                    ok_res, msg_res = push_via_remote_file(res_bytes, r_res)
+                    if not ok_res:
+                        log_error(f"推送资源包失败 ({r_res}): {msg_res}")
+                        return False
+                    push_via_remote_file(res_sha.encode("ascii"), r_sha)
+                    log_success(f"资源包已更新 ({r_res}, {len(res_bytes)}B)")
+            else:
+                delete_remote_script(r_res, stale_name=r_sha)
+            log_success(f"项目推送完成 (RemoteFile: {r_code}, {len(code_bytes)}B)")
+            return True
+
+        if pkg:
+            log_warn(f"RemoteFile 不可用 ({msg_code})，自动回退到 Android/media")
+        else:
+            log_warn(f"RemoteFile 不可用 ({msg_code})，自动回退到 /data/local/tmp")
+
+    # Tier 2: Android/media/<pkg>/.splyra/
+    if not force_tmp and pkg:
+        ok_m, res_m = push_via_media(code_bytes, pkg, "code.sly", stale_files=["script.lua", "script.luac"])
+        if ok_m:
+            delete_remote_script(r_code, extra_names=[r_res, r_sha, s_lua, s_luac])
+            clear_tmp_pkg_files(pkg)
+            if res_bytes:
+                media_sha = read_media_file_text(pkg, "res.sha256")
+                if media_sha == res_sha:
+                    log_info(f"资源包无变化，跳过推送 (res.sly, sha256={res_sha[:12]})")
+                else:
+                    ok_mr, msg_mr = push_via_media(res_bytes, pkg, "res.sly")
+                    if not ok_mr:
+                        log_error(f"推送 Android/media 资源包失败: {msg_mr}")
+                        return False
+                    push_via_media(res_sha.encode("ascii"), pkg, "res.sha256")
+                    log_success(f"资源包已更新 (Android/media/res.sly, {len(res_bytes)}B)")
+            else:
+                mdir = media_script_dir(pkg)
+                adb_shell_argv("rm", "-f", f"{mdir}/res.sly", f"{mdir}/res.sha256", check=False)
+            log_success(f"项目推送完成 (Android/media: {res_m}, {len(code_bytes)}B)")
+            return True
+        if force_media:
+            log_error(f"Android/media 推送失败: {res_m}")
+            return False
+        log_warn(f"Android/media 推送失败 ({res_m})，继续回退到 /data/local/tmp")
+
+    # Tier 3: /data/local/tmp/
+    tmp_code = f"/data/local/tmp/splyra_code_{pkg}.sly" if pkg else DEFAULT_REMOTE_SLY
+    tmp_res = f"/data/local/tmp/splyra_res_{pkg}.sly" if pkg else "/data/local/tmp/a_res.sly"
+    tf = tempfile.NamedTemporaryFile(prefix="splyra_tmp_sly_", delete=False)
+    try:
+        tf.write(code_bytes)
+        tf.close()
+        out, err = adb_cmd("push", tf.name, tmp_code)
+        if out is None:
+            log_error(f"adb push {tmp_code} 失败: {err}")
+            return False
+        adb_shell_argv("chmod", "777", tmp_code, check=False)
+    finally:
+        if os.path.exists(tf.name):
+            os.unlink(tf.name)
+
+    if res_bytes:
+        tf_res = tempfile.NamedTemporaryFile(prefix="splyra_tmp_res_", delete=False)
+        try:
+            tf_res.write(res_bytes)
+            tf_res.close()
+            out_r, err_r = adb_cmd("push", tf_res.name, tmp_res)
+            if out_r is None:
+                log_error(f"adb push {tmp_res} 失败: {err_r}")
+                return False
+            adb_shell_argv("chmod", "777", tmp_res, check=False)
+        finally:
+            if os.path.exists(tf_res.name):
+                os.unlink(tf_res.name)
+    else:
+        adb_shell_argv("rm", "-f", tmp_res, check=False)
+
+    if pkg:
+        delete_remote_script(r_code, extra_names=[r_res, r_sha, s_lua, s_luac])
+        clear_media_pkg_dir(pkg)
+        adb_shell_argv(
+            "rm", "-f", default_remote_path(pkg, False), default_remote_path(pkg, True), check=False
+        )
+    log_success(f"项目推送完成 ({tmp_code}, {len(code_bytes)}B)")
+    return True
 
 
 def build_logcat_cmd(tags, tail_lines=None):
@@ -848,14 +1564,26 @@ def cmd_log(args, proc=None):
 
 def cmd_run(args):
     """一键运行/热测工作流"""
-    pkg = resolve_package(args.package)
+    project_dir = getattr(args, "project", None)
+    if getattr(args, "script", None) and os.path.isdir(args.script) and not project_dir:
+        project_dir = args.script
+        args.project = project_dir
+    pkg_spec = getattr(args, "package", None)
+    if not pkg_spec and project_dir:
+        pkg_spec = _resolve_project_pkg_spec(args, project_dir)
+        args.package = pkg_spec
+
+    pkg = resolve_package(pkg_spec)
     if not pkg:
-        log_error("必须指定目标应用包名 (-p)！例如: splyra -p 0x9 -s a.lua")
+        log_error("必须指定目标应用包名 (-p)，或在项目 splyra.json 中配置 package！例如: splyra -p 0x9 -s a.lua")
         sys.exit(1)
 
     validate_target_package(pkg, require_scope=True, force=bool(getattr(args, "force", False)))
 
-    if args.script:
+    if project_dir:
+        if not push_project(args, project_dir=project_dir):
+            sys.exit(1)
+    elif args.script:
         if not cmd_push(args):
             sys.exit(1)
 
@@ -1048,7 +1776,11 @@ def cmd_repl(args):
     """类似 Frida CLI 的交互式 Lua 终端（支持同时 -p 启动目标、-s/-l 推脚本，并实时输出后台日志）"""
     port = args.port
     script = getattr(args, "script", None)
+    project_dir = getattr(args, "project", None)
     package = getattr(args, "package", None)
+    if not package and project_dir:
+        package = _resolve_project_pkg_spec(args, project_dir)
+        args.package = package
     pkg = resolve_package(package) if package else None
     if pkg:
         validate_target_package(pkg, require_scope=True, force=bool(getattr(args, "force", False)))
@@ -1057,24 +1789,35 @@ def cmd_repl(args):
         sys.exit(1)
 
     cleared_during_launch = False
-    if script:
+    if project_dir:
+        if not push_project(args, project_dir=project_dir):
+            sys.exit(1)
+    elif script:
         if not cmd_push(args):
             sys.exit(1)
     elif pkg and not getattr(args, "reload", False):
-        # 未传 -l/-s 脚本时写入空脚本占位，避免误执行全局默认脚本且不覆盖其他包脚本
+        # 未传 -l/-s/-P 脚本时写入空脚本占位，避免误执行全局默认脚本且不覆盖其他包脚本
         use_tmp = bool(getattr(args, "tmp", False)) or bool(getattr(args, "dest", None))
+        use_media = bool(getattr(args, "media", False))
         placed_remote = False
-        if not use_tmp:
+        if not use_tmp and not use_media:
             rname = remote_script_name(pkg, is_luac=False)
             r_stale = remote_script_name(pkg, is_luac=True)
-            placed_remote, _ = push_via_remote_file(b"", rname, stale_name=r_stale)
+            b_code, b_res, b_sha = remote_bundle_names(pkg)
+            placed_remote, _ = push_via_remote_file(b"", rname, stale_names=[r_stale, b_code, b_res, b_sha])
             if placed_remote:
-                adb_shell_argv(
-                    "rm", "-f",
-                    default_remote_path(pkg, is_luac=False),
-                    default_remote_path(pkg, is_luac=True),
-                    check=False,
-                )
+                clear_media_pkg_dir(pkg)
+                clear_tmp_pkg_files(pkg)
+        if not placed_remote and not use_tmp and not getattr(args, "dest", None):
+            placed_remote, _ = push_via_media(
+                b"", pkg, "script.lua", stale_files=["script.luac", "code.sly", "res.sly", "res.sha256"]
+            )
+            if placed_remote:
+                r_lua = remote_script_name(pkg, is_luac=False)
+                r_luac = remote_script_name(pkg, is_luac=True)
+                b_code, b_res, b_sha = remote_bundle_names(pkg)
+                delete_remote_script(r_lua, extra_names=[r_luac, b_code, b_res, b_sha])
+                clear_tmp_pkg_files(pkg)
         if not placed_remote:
             dst = getattr(args, "dest", None) or default_remote_path(pkg)
             stale_luac = default_remote_path(pkg, is_luac=True)
@@ -1082,10 +1825,11 @@ def cmd_repl(args):
             q_stale = shlex.quote(stale_luac)
             adb_shell_script(f": > {q_dst} && chmod 777 {q_dst} && rm -f {q_stale}", check=False)
             if use_tmp and not getattr(args, "dest", None):
-                delete_remote_script(
-                    remote_script_name(pkg, is_luac=True),
-                    remote_script_name(pkg, is_luac=False),
-                )
+                clear_media_pkg_dir(pkg)
+                r_lua = remote_script_name(pkg, is_luac=False)
+                r_luac = remote_script_name(pkg, is_luac=True)
+                b_code, b_res, b_sha = remote_bundle_names(pkg)
+                delete_remote_script(r_luac, extra_names=[r_lua, b_code, b_res, b_sha])
 
     if pkg:
         if getattr(args, "reload", False):
@@ -1658,8 +2402,8 @@ def cmd_scripts(args):
         if files is None:
             abort_cli(f"获取 RemoteFile 列表失败: {err}")
         if pkg:
-            prefix = f"splyra_{pkg}."
-            files = [f for f in files if f.get("name", "").startswith(prefix)]
+            prefixes = (f"splyra_{pkg}.", f"splyra_code_{pkg}.", f"splyra_res_{pkg}.")
+            files = [f for f in files if f.get("name", "").startswith(prefixes)]
         if json_mode:
             emit_json({"ok": True, "action": "list", "package": pkg, "files": files})
             return
@@ -1675,9 +2419,11 @@ def cmd_scripts(args):
 
     if action == "rm":
         if pkg:
+            b_code, b_res, b_sha = remote_bundle_names(pkg)
             ok, msg = delete_remote_script(
                 remote_script_name(pkg, is_luac=False),
                 remote_script_name(pkg, is_luac=True),
+                extra_names=[b_code, b_res, b_sha],
             )
             if not ok:
                 abort_cli(f"删除 RemoteFile 失败: {msg}")
@@ -1936,11 +2682,14 @@ def cmd_doctor(args):
             else:
                 check_warn(f"目标进程当前未运行", f"运行 `./splyra -p {pkg} -s <script.lua>` 拉起注入")
 
-            # 脚本部署检查（RemoteFile + /data/local/tmp 双路径）
+            # 脚本部署检查（Tier 1 RemoteFile + Tier 2 Android/media + Tier 3 /data/local/tmp）
             found_scripts = []
             rf_files, _ = list_remote_scripts()
             if rf_files:
+                b_code, b_res, _ = remote_bundle_names(pkg)
+                d_code, d_res, _ = remote_bundle_names(None)
                 wanted = {
+                    b_code, b_res, d_code, d_res,
                     remote_script_name(pkg, is_luac=True),
                     remote_script_name(pkg, is_luac=False),
                     remote_script_name(None, is_luac=True),
@@ -1951,9 +2700,18 @@ def cmd_doctor(args):
                         sz = rf.get("size", -1)
                         sz_str = format_human_size(sz) if isinstance(sz, int) and sz >= 0 else "?"
                         found_scripts.append(f"[RemoteFile] {rf['name']} ({sz_str})")
+            mdir = media_script_dir(pkg)
+            for mf in ("code.sly", "res.sly", "script.luac", "script.lua"):
+                cand = f"{mdir}/{mf}"
+                ls_out, _ = adb_shell_argv("ls", "-l", cand, check=False)
+                if ls_out and "No such file" not in ls_out:
+                    found_scripts.append(f"[Media] {ls_out.splitlines()[0]}")
             for cand in (
+                f"/data/local/tmp/splyra_code_{pkg}.sly",
+                f"/data/local/tmp/splyra_res_{pkg}.sly",
                 default_remote_path(pkg, is_luac=True),
                 default_remote_path(pkg, is_luac=False),
+                DEFAULT_REMOTE_SLY,
                 DEFAULT_REMOTE_LUAC,
                 DEFAULT_REMOTE_LUA,
             ):
@@ -1984,6 +2742,8 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""常用示例:
   splyra doctor                 自检本机 adb、设备、LSPosed 与模块状态 (支持 -p <pkg>)
+  splyra init my-mod            创建标准化项目目录与 LuaLS 智能提示配置
+  splyra -P ./my-mod            打包并运行项目目录（多文件 require + assets 资源支持）
   splyra -p 0x9 -s a.lua        自动匹配包名并推送运行，实时输出 Splyra 日志 (不阻塞加 --no-log)
   splyra -p 0x9 -s a.lua -b     自动按目标 ABI 编译 .luac 字节码并推送运行 (加快加载)
   splyra compile a.lua          离线编译 a.lua -> a.luac (默认 64 位，32 位加 --arch 32)
@@ -2001,6 +2761,7 @@ def main():
     parser.add_argument("--version", action="version", version=f"splyra {__version__}")
     parser.add_argument("-p", "--package", help="目标应用包名，或片段名 (自动在 LSPosed 作用域与已安装应用中唯一匹配)")
     parser.add_argument("-s", "-l", "--script", "--lua", help="本地 Lua/.luac 脚本路径")
+    parser.add_argument("-P", "--project", help="本地 Splyra 项目目录路径（打包为 .sly 运行）")
     parser.add_argument("-b", "--luac", action="store_true", help="推送/执行前自动用 luajit -b 编译为 .luac 字节码")
     parser.add_argument("--arch", choices=["64", "32"], default=None, help="字节码目标位宽 (不指定则按目标 ABI 自动匹配，compile 默认 64)")
     parser.add_argument("--force", action="store_true", help="强制跳过作用域与字节码 ABI 冲突校验")
@@ -2010,7 +2771,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=60.0, help="eval 请求读取响应超时时间（秒，默认: 60）")
     parser.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help=f"REPL 本地转发端口 (默认: {DEFAULT_REPL_PORT})")
     parser.add_argument("--dest", help=f"强制推送到设备具体路径 (默认优先使用 LSPosed RemoteFile；无包名回退路径为 {DEFAULT_REMOTE_LUA})")
-    parser.add_argument("--tmp", action="store_true", help="强制使用 /data/local/tmp 推送而非 LSPosed RemoteFile")
+    parser.add_argument("--media", action="store_true", help="优先/强制使用 /sdcard/Android/media/<pkg>/.splyra/ 通道（免 Root）")
+    parser.add_argument("--tmp", action="store_true", help="强制使用 /data/local/tmp 推送而非 RemoteFile / Android/media")
     parser.add_argument("--no-log", action="store_true", help="启动后不自动追踪日志")
     parser.add_argument("--no-clear", action="store_true", help="启动时不清空旧 logcat")
     parser.add_argument("-c", "--clear", action="store_true", help="清空 logcat")
@@ -2018,24 +2780,32 @@ def main():
 
     subparsers = parser.add_subparsers(dest="subcommand", help="子命令")
 
+    p_init = subparsers.add_parser("init", help="创建 Splyra 项目模板与 LuaLS 智能提示配置")
+    p_init.add_argument("directory", help="要创建的项目目录名或路径")
+    p_init.add_argument("--template", choices=["basic", "ui", "dex", "il2cpp"], default="basic", help="项目模板 (默认: basic)")
+    p_init.add_argument("-p", "--package", default=argparse.SUPPRESS, help="预设目标应用包名写入 splyra.json")
+    p_init.add_argument("--force", action="store_true", default=argparse.SUPPRESS, help="允许在非空目录中覆盖初始化")
+
     p_compile = subparsers.add_parser("compile", help="离线使用 `luajit -b` 编译 .lua 为 .luac 字节码")
     p_compile.add_argument("input", help="输入 .lua 源文件路径")
     p_compile.add_argument("-o", "--output", help="输出 .luac 文件路径 (默认: <input>.luac)")
     p_compile.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="目标字节码位宽 (默认: 64)")
     p_compile.add_argument("--keep-debug", action="store_true", help="保留字节码调试行号信息 (默认 strip)")
 
-    p_run = subparsers.add_parser("run", help="启动应用并运行 Lua/.luac 脚本")
+    p_run = subparsers.add_parser("run", help="启动应用并运行 Lua/.luac 脚本或项目目录")
     p_run.add_argument("package", nargs="?", help="目标包名或片段")
-    p_run.add_argument("script", nargs="?", help="本地 Lua/.luac 脚本")
+    p_run.add_argument("script", nargs="?", help="本地 Lua/.luac 脚本或项目目录")
     p_run.add_argument("-p", "--package-opt", dest="package", help="目标包名或片段")
     p_run.add_argument("-s", "-l", "--script-opt", dest="script", help="本地 Lua/.luac 脚本")
+    p_run.add_argument("-P", "--project", default=argparse.SUPPRESS, help="本地 Splyra 项目目录路径")
     p_run.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="推送前编译为 .luac 字节码")
     p_run.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认自动匹配)")
     p_run.add_argument("--force", action="store_true", default=argparse.SUPPRESS, help="强制跳过作用域与 ABI 校验")
     p_run.add_argument("-r", "--reload", action="store_true", help="热重载模式")
     p_run.add_argument("--no-log", action="store_true", default=argparse.SUPPRESS, help="不跟踪日志")
     p_run.add_argument("--no-clear", action="store_true", default=argparse.SUPPRESS, help="启动时不清空旧 logcat")
-    p_run.add_argument("--tmp", action="store_true", default=argparse.SUPPRESS, help="强制使用 /data/local/tmp 推送而非 RemoteFile")
+    p_run.add_argument("--media", action="store_true", default=argparse.SUPPRESS, help="使用 Android/media 通道")
+    p_run.add_argument("--tmp", action="store_true", default=argparse.SUPPRESS, help="强制使用 /data/local/tmp 推送")
     p_run.add_argument("-t", "--tag", default=argparse.SUPPRESS, help="日志 Tag")
 
     p_info = subparsers.add_parser("info", help="查看 Splyra & LSPosed 状态")
@@ -2048,14 +2818,16 @@ def main():
     p_scope.add_argument("scope_action", choices=["list", "add"], default="list", nargs="?")
     p_scope.add_argument("target_package", nargs="?", help="包名或片段")
 
-    p_push = subparsers.add_parser("push", help="推送本地脚本到手机端（默认优先 LSPosed RemoteFile）")
-    p_push.add_argument("script", help="本地 Lua/.luac 脚本路径")
+    p_push = subparsers.add_parser("push", help="推送本地脚本或项目到手机端（默认优先 LSPosed RemoteFile）")
+    p_push.add_argument("script", nargs="?", help="本地 Lua/.luac 脚本或项目目录路径")
     p_push.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名（按包名隔离存储）")
+    p_push.add_argument("-P", "--project", default=argparse.SUPPRESS, help="本地 Splyra 项目目录路径")
     p_push.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="推送前编译为 .luac 字节码")
     p_push.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认自动匹配)")
     p_push.add_argument("--force", action="store_true", default=argparse.SUPPRESS, help="强制跳过 ABI 校验")
     p_push.add_argument("--dest", default=argparse.SUPPRESS, help=f"强制推送到手机端路径 (跳过 RemoteFile)")
-    p_push.add_argument("--tmp", action="store_true", default=argparse.SUPPRESS, help="强制使用 /data/local/tmp 推送而非 RemoteFile")
+    p_push.add_argument("--media", action="store_true", default=argparse.SUPPRESS, help="使用 Android/media 通道")
+    p_push.add_argument("--tmp", action="store_true", default=argparse.SUPPRESS, help="强制使用 /data/local/tmp 推送")
 
     p_scripts = subparsers.add_parser("scripts", help="管理 LSPosed RemoteFile 托管脚本 (list/rm/clear)")
     p_scripts.add_argument("scripts_action", choices=["list", "rm", "clear"], default="list", nargs="?", help="操作类型")
@@ -2103,11 +2875,13 @@ def main():
     p_repl = subparsers.add_parser("repl", help="进入类似 Frida 的交互式 Lua 终端")
     p_repl.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名或片段 (自动匹配并拉起)")
     p_repl.add_argument("-s", "-l", "--script", "--lua", default=argparse.SUPPRESS, help="进入 REPL 前先推送 Lua/.luac 脚本")
+    p_repl.add_argument("-P", "--project", default=argparse.SUPPRESS, help="进入 REPL 前先打包推送项目目录")
     p_repl.add_argument("-b", "--luac", action="store_true", default=argparse.SUPPRESS, help="推送前编译为 .luac 字节码")
     p_repl.add_argument("--arch", choices=["64", "32"], default=argparse.SUPPRESS, help="字节码目标位宽 (默认自动匹配)")
     p_repl.add_argument("--force", action="store_true", default=argparse.SUPPRESS, help="强制跳过作用域与 ABI 校验")
     p_repl.add_argument("-r", "--reload", action="store_true", default=argparse.SUPPRESS, help="使用 API 102 热重载模式")
     p_repl.add_argument("--dest", default=argparse.SUPPRESS, help=f"强制使用指定本地路径 (默认优先 RemoteFile)")
+    p_repl.add_argument("--media", action="store_true", default=argparse.SUPPRESS, help="使用 Android/media 通道")
     p_repl.add_argument("--tmp", action="store_true", default=argparse.SUPPRESS, help="强制使用 /data/local/tmp 而非 RemoteFile")
     p_repl.add_argument("--no-log", action="store_true", default=argparse.SUPPRESS, help="关闭 REPL 实时后台日志输出")
     p_repl.add_argument("--no-clear", action="store_true", default=argparse.SUPPRESS, help="启动时不清空旧 logcat")
@@ -2117,6 +2891,10 @@ def main():
     args = parser.parse_args()
     set_json_mode(getattr(args, "json", False))
 
+    if args.subcommand == "init":
+        cmd_init(args)
+        return
+
     if args.subcommand == "compile":
         cmd_compile(args)
         return
@@ -2125,7 +2903,7 @@ def main():
         cmd_doctor(args)
         return
 
-    if args.subcommand in ("info", "reload", "scope", "push", "scripts", "log", "logs", "run", "eval", "repl") or args.top_eval or args.package or args.script:
+    if args.subcommand in ("info", "reload", "scope", "push", "scripts", "log", "logs", "run", "eval", "repl") or args.top_eval or args.package or args.script or getattr(args, "project", None):
         ensure_device()
 
     if args.subcommand == "info":
@@ -2154,7 +2932,7 @@ def main():
         args.code = args.top_eval
         args.file = None
         cmd_eval(args)
-    elif args.package or args.script:
+    elif args.package or args.script or getattr(args, "project", None):
         cmd_run(args)
     else:
         parser.print_help()

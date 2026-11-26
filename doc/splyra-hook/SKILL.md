@@ -213,13 +213,15 @@ adb logcat -d -s Splyra | grep "\[mytest\]"
 每次运行都会把本次完整日志自动落盘到目标应用目录（如 `/sdcard/Android/media/<pkg>/splyra_logs/*.log`），可用 `logs` 子命令直接查看、导出或清理：
 
 ```bash
+./splyra init my-mod                 # 创建项目模板 + LuaLS 类型补全 (.luarc.json)
+./splyra -P ./my-mod [-p <pkg>]       # 打包项目为 .sly（支持 require 多文件与 Bundle.read/extract/loadDex/loadSo）
 ./splyra logs                         # 列出设备上所有应用的持久日志摘要
 ./splyra logs show -p <pkg> -n 100    # 查看最新一次会话日志末尾 100 行（支持 -g 过滤）
 ./splyra logs pull -p <pkg> --all     # 拉取全部会话日志到本地
 ./splyra logs clean -p <pkg> --keep 3 # 仅保留最新 3 份，清理旧日志
 ./splyra scripts                      # 查看 LSPosed RemoteFile 托管脚本 (rm/clear)
 ./splyra -p <pkg> -s my_test.lua -r   # 触发 API 102 模块热重载（仅适用于更新模块 APK 后；热运行脚本请用 eval -f）
-./splyra -p <pkg> -s my_test.lua -b   # 编译成 .luac 再推（默认通过 RemoteFile 交付，加 --tmp 回退 /data/local/tmp）
+./splyra -p <pkg> -s my_test.lua -b   # 编译成 .luac 再推（默认 RemoteFile，免 Root 自动回退/可用 --media，或加 --tmp）
 ./splyra repl -p <pkg>                # 交互式 Lua 终端，可边试边调
 ./splyra eval -p <pkg> -f my_test.lua --timeout 120   # 向已运行进程单次注入（支持自定义超时）
 ./splyra eval --json -p <pkg> "return 1+1"            # AI/自动化脚本推荐：严格 JSON 输出
@@ -309,6 +311,7 @@ end
 | 日志打印长文本后进程崩 | 早期版本的日志环形缓冲越界 bug | 升级到最新版 Splyra |
 | `IllegalAccessError: not method descriptor` | `Dex.method` 传了类描述符 | 传完整 `Lcom/x/Y;->flag(I)V` |
 | `eval aborted: exceeded 200M Lua VM instructions` | 脚本里有死循环或超长循环 | 是代码问题，检查循环退出条件；不要加大 `--timeout` |
+| `eval` 在后台目标进程上连续超时（无死循环、未卡 DexKit） | Android Freezer 将后台 cached 进程冻结（REPL 线程卡在 `do_freezer_trap`），无法响应 socket | 将目标 App 切回前台（或 `adb shell am start` 唤醒）后再 `eval` |
 | `尚未加入 Splyra 的 LSPosed 作用域，已中止` | 新目标未授权 | `./splyra scope add <pkg>`；确认授权后再推 |
 | `设备上未安装目标应用` | 包名写错或应用已卸载 | `./splyra info` 看已安装/作用域列表 |
 | `-r` 跑完脚本没变化 | `-r` 是模块热重载，不重跑 Lua | 用 `eval -p <pkg> -f <script.lua>`，或去掉 `-r` 冷重启 |
@@ -323,13 +326,13 @@ end
 - `references/api.md` — 完整 API 手册（写代码前必查）
 - `references/cheatsheet.md` — 一页版 API 速查
 - `references/test_selfcheck.lua` — Native/Sys/Log 基础自检
-- `references/test_m1.lua` — Java 反射检索全量用例（33 项，含诊断分级）
-- `references/test_find_api.lua` — Java findMethod/findField/findConstructor 继承链用例（39 项）
-- `references/test_dex.lua` — Dex 模块全量用例（93 项）
+- `references/test_m1.lua` — Java 反射检索全量用例（含诊断分级）
+- `references/test_find_api.lua` — Java `findMethod`/`findField`/`findConstructor` 继承链与动态分支用例
+- `references/test_dex.lua` — Dex 模块全量用例
 - `references/test_m2_lazy_and_scan.lua` — Dex 惰性加载、全 APK 检索、交叉引用、内存 DEX（19 项）
 - `references/test_m2_warm_cache.lua` — 热缓存零 DexKit 加载验证（两阶段运行）
 - `references/test_m3_and_suggestions.lua` — Json/Crypto/Fs/smali/xrefs/分页/自动失效（22 项）
-- `references/test_splyra_cli.py` — CLI 单元测试（10 项，含注入防护/中文路径/JSON 输出）
+- `references/test_splyra_cli.py` — CLI 单元测试（16 项，含注入防护/中文路径/JSON 输出/项目打包与三档推送）
 - `references/examples/0x*_exp.lua` — 各 FridaLabs 小目标的实战脚本
 
 ### 测试脚本的运行方式

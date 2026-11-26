@@ -1,0 +1,27 @@
+{
+  "runtime.version": "LuaJIT",
+  "workspace.library": [
+    "lua-stubs"
+  ],
+  "workspace.checkThirdParty": false,
+  "workspace.ignoreDir": [
+    ".git",
+    "app",
+    "build"
+  ],
+  "diagnostics.globals": [
+    "dump",
+    "onNativeInit",
+    "onPackageLoaded",
+    "onPackageReady",
+    "onApplicationCreate",
+    "onSystemServerStarting",
+    "onSubPackageReady"
+  ],
+  "diagnostics.disable": [
+    "unused-local",
+    "unused-function"
+  ],
+  "runtime.pathStrict": false,
+  "diagnostics.libraryFiles": "Disable"
+}

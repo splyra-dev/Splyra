@@ -27,6 +27,16 @@ pub const O_WRONLY: c_int = 1;
 pub const O_CREAT: c_int = 0o100;
 pub const O_TRUNC: c_int = 0o1000;
 pub const MS_ASYNC: c_int = 1;
+pub const PROT_READ: c_int = 1;
+pub const MAP_PRIVATE: c_int = 2;
+pub const SEEK_SET: c_int = 0;
+pub const SEEK_END: c_int = 2;
+pub const MAP_FAILED: ?*anyopaque = @ptrFromInt(~@as(usize, 0));
+
+pub const F_OK: c_int = 0;
+pub const X_OK: c_int = 1;
+pub const W_OK: c_int = 2;
+pub const R_OK: c_int = 4;
 
 pub extern fn socket(domain: c_int, sock_type: c_int, protocol: c_int) callconv(.c) c_int;
 pub extern fn bind(sockfd: c_int, addr: *const anyopaque, addrlen: u32) callconv(.c) c_int;
@@ -35,8 +45,17 @@ pub extern fn open(pathname: [*:0]const u8, flags: c_int, ...) callconv(.c) c_in
 pub extern fn read(fd: c_int, buf: [*]u8, count: usize) callconv(.c) isize;
 pub extern fn write(fd: c_int, buf: [*]const u8, count: usize) callconv(.c) isize;
 pub extern fn close(fd: c_int) callconv(.c) c_int;
+pub extern fn lseek(fd: c_int, offset: isize, whence: c_int) callconv(.c) isize;
+pub extern fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: isize) callconv(.c) ?*anyopaque;
+pub extern fn munmap(addr: *anyopaque, len: usize) callconv(.c) c_int;
 pub extern fn mprotect(addr: *anyopaque, len: usize, prot: c_int) callconv(.c) c_int;
 pub extern fn msync(addr: *anyopaque, len: usize, flags: c_int) callconv(.c) c_int;
+pub extern fn mkdir(pathname: [*:0]const u8, mode: c_uint) callconv(.c) c_int;
+pub extern fn chmod(pathname: [*:0]const u8, mode: c_uint) callconv(.c) c_int;
+pub extern fn fchmod(fd: c_int, mode: c_uint) callconv(.c) c_int;
+pub extern fn rename(oldpath: [*:0]const u8, newpath: [*:0]const u8) callconv(.c) c_int;
+pub extern fn unlink(pathname: [*:0]const u8) callconv(.c) c_int;
+pub extern fn access(pathname: [*:0]const u8, mode: c_int) callconv(.c) c_int;
 
 // ==================== dl_iterate_phdr ====================
 pub const DlPhdrInfo = extern struct {

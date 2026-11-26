@@ -59,6 +59,8 @@ var mid_is_package_ready: jni.jmethodID = null;
 var mid_get_app_loader: jni.jmethodID = null;
 var mid_set_app_loader: jni.jmethodID = null;
 var mid_load_dex: jni.jmethodID = null;
+var mid_load_dex_ext: jni.jmethodID = null;
+var mid_load_dex_bytes: jni.jmethodID = null;
 var mid_get_application: jni.jmethodID = null;
 var mid_get_top_activity: jni.jmethodID = null;
 var mid_find_class: jni.jmethodID = null;
@@ -248,6 +250,8 @@ pub fn initJniBridge(env: [*c]jni.JNIEnv, thiz: jni.jobject) void {
         mid_get_app_loader = getStaticMid(env, b, "getAppClassLoader", "()Ljava/lang/ClassLoader;");
         mid_set_app_loader = getStaticMid(env, b, "setAppClassLoader", "(Ljava/lang/ClassLoader;)V");
         mid_load_dex = getStaticMid(env, b, "loadDex", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/ClassLoader;");
+        mid_load_dex_ext = getStaticMid(env, b, "loadDexWithParent", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/ClassLoader;");
+        mid_load_dex_bytes = getStaticMid(env, b, "loadDexBytes", "([BLjava/lang/ClassLoader;)Ljava/lang/ClassLoader;");
         mid_get_application = getStaticMid(env, b, "getApplication", "()Landroid/app/Application;");
         mid_get_top_activity = getStaticMid(env, b, "getTopActivity", "()Landroid/app/Activity;");
         mid_find_class = getStaticMid(env, b, "findClass", "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/Class;");
@@ -968,6 +972,35 @@ fn l_load_dex(L: ?*lua.lua_State) callconv(.c) c_int {
     const jp = optJString(L, env, 1) orelse return lua.luaL_error(L, "dexPath string required");
     const jopt = optJString(L, env, 2);
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_load_dex, jp, jopt);
+    raiseJavaExceptionIfAny(L, env);
+    return pushJavaGlobalRef(L, env, res);
+}
+
+fn l_load_dex_ext(L: ?*lua.lua_State) callconv(.c) c_int {
+    const env = requireBridge(L);
+    _ = env.*.*.PushLocalFrame.?(env, 16);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+    const jp = optJString(L, env, 1) orelse return lua.luaL_error(L, "dexPath string required");
+    const jopt = optJString(L, env, 2);
+    const jlib = optJString(L, env, 3);
+    const jparent = extractJavaRef(L, 4);
+    const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_load_dex_ext, jp, jopt, jlib, jparent);
+    raiseJavaExceptionIfAny(L, env);
+    return pushJavaGlobalRef(L, env, res);
+}
+
+fn l_load_dex_bytes(L: ?*lua.lua_State) callconv(.c) c_int {
+    const env = requireBridge(L);
+    _ = env.*.*.PushLocalFrame.?(env, 16);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+    var len: usize = 0;
+    const ptr = lua.luaL_checklstring(L, 1, &len);
+    if (ptr == null or len == 0) return lua.luaL_error(L, "dexBytes string required");
+    const jparent = extractJavaRef(L, 2);
+    const jlen: jni.jsize = @intCast(len);
+    const jarr = env.*.*.NewByteArray.?(env, jlen) orelse return lua.luaL_error(L, "NewByteArray failed");
+    env.*.*.SetByteArrayRegion.?(env, jarr, 0, jlen, @ptrCast(ptr));
+    const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_load_dex_bytes, jarr, jparent);
     raiseJavaExceptionIfAny(L, env);
     return pushJavaGlobalRef(L, env, res);
 }
@@ -3090,8 +3123,15 @@ const LUA_JAVA_OO_SCRIPT =
     \\    Java._setClassLoader(getRef(loader))
     \\end
     \\
-    \\function Java.loadDex(dexPath, optDir)
-    \\    return wrapInstance(Java._loadDex(dexPath, optDir))
+    \\function Java.loadDex(dexPath, optDirOrOpts)
+    \\    if type(optDirOrOpts) == "table" then
+    \\        return wrapInstance(Java._loadDexExt(dexPath, optDirOrOpts.optDir, optDirOrOpts.nativeLibDir, getRef(optDirOrOpts.parent)))
+    \\    end
+    \\    return wrapInstance(Java._loadDex(dexPath, optDirOrOpts))
+    \\end
+    \\
+    \\function Java.loadDexBytes(dexBytes, parent)
+    \\    return wrapInstance(Java._loadDexBytes(dexBytes, getRef(parent)))
     \\end
     \\
     \\function Java.application()
@@ -3269,6 +3309,8 @@ fn luaopen_java(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "_getClassLoader", .func = l_get_class_loader },
         .{ .name = "_setClassLoader", .func = l_set_class_loader },
         .{ .name = "_loadDex", .func = l_load_dex },
+        .{ .name = "_loadDexExt", .func = l_load_dex_ext },
+        .{ .name = "_loadDexBytes", .func = l_load_dex_bytes },
         .{ .name = "_application", .func = l_raw_application },
         .{ .name = "_topActivity", .func = l_raw_top_activity },
         .{ .name = "_findClass", .func = l_raw_find_class },

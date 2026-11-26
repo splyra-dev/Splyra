@@ -8,6 +8,7 @@ const log = @import("libs/log.zig");
 const lua_engine = @import("runtime/lua_engine.zig");
 const module_registry = @import("runtime/module_registry.zig");
 const hook_manager = @import("runtime/hook_manager.zig");
+const bundle = @import("runtime/bundle.zig");
 const builtins = @import("lua_api/builtins.zig");
 const log_lib = @import("lua_api/log_lib.zig");
 const sys_lib = @import("lua_api/sys_lib.zig");
@@ -19,18 +20,18 @@ const dex_lib = @import("lua_api/dex_lib.zig");
 const json_lib = @import("lua_api/json_lib.zig");
 const crypto_lib = @import("lua_api/crypto_lib.zig");
 const fs_lib = @import("lua_api/fs_lib.zig");
+const bundle_lib = @import("lua_api/bundle_lib.zig");
 const repl_server = @import("repl/server.zig");
 const memory = @import("memory/mod.zig");
 
 const TAG: [*:0]const u8 = "Splyra";
 
 // ==================== 1. JNI 入口（SplyraModule / JavaBridge） ====================
-fn nativeStartEngine(
+fn initEngineLocked(
     env: [*c]jni.JNIEnv,
     thiz: jni.jobject,
-    script_bytes: jni.jbyteArray,
     process_name: jni.jstring,
-) callconv(.c) void {
+) ?*lua.lua_State {
     sys_lib.initJniBridge(env, thiz);
     java_lib.initJniBridge(env, thiz);
     native_lib.initJniRegisterNatives(env);
@@ -44,11 +45,8 @@ fn nativeStartEngine(
         }
     }
 
-    lua_engine.lock();
-    defer lua_engine.unlock();
-
     // 创建全局唯一 LuaJIT 实例、注入全局工具与内置模块、启动 REPL
-    const L = lua_engine.initStateOnce() orelse return;
+    const L = lua_engine.initStateOnce() orelse return null;
     builtins.register(L);
     log_lib.register(L);
     sys_lib.register(L);
@@ -60,8 +58,21 @@ fn nativeStartEngine(
     json_lib.register(L);
     crypto_lib.register(L);
     fs_lib.register(L);
+    bundle_lib.register(L);
     repl_server.start();
+    return L;
+}
 
+fn nativeStartEngine(
+    env: [*c]jni.JNIEnv,
+    thiz: jni.jobject,
+    script_bytes: jni.jbyteArray,
+    process_name: jni.jstring,
+) callconv(.c) void {
+    lua_engine.lock();
+    defer lua_engine.unlock();
+
+    const L = initEngineLocked(env, thiz, process_name) orelse return;
     if (script_bytes == null) return;
     const len = env.*.*.GetArrayLength.?(env, script_bytes);
     if (len <= 0) return;
@@ -72,6 +83,38 @@ fn nativeStartEngine(
 
     const bytes_ptr: [*]const u8 = @ptrCast(elems);
     lua_engine.runStartupScript(L, bytes_ptr[0..@intCast(len)]);
+}
+
+fn nativeStartEngineBundle(
+    env: [*c]jni.JNIEnv,
+    thiz: jni.jobject,
+    code_fd: jni.jint,
+    res_fd: jni.jint,
+    process_name: jni.jstring,
+) callconv(.c) void {
+    const mounted = bundle.mountFds(@intCast(code_fd), @intCast(res_fd));
+
+    lua_engine.lock();
+    defer lua_engine.unlock();
+
+    const L = initEngineLocked(env, thiz, process_name) orelse return;
+    if (!mounted) {
+        log.e(TAG, "Bundle mount failed; skipping startup script", .{});
+        return;
+    }
+
+    const entry = bundle.resolveEntryScript() orelse {
+        log.e(TAG, "No entry script found inside .sly bundle (expected src/main.lua or manifest entry)", .{});
+        return;
+    };
+
+    var chunk_buf: [280:0]u8 = @splat(0);
+    const copy_n = @min(entry.name.len, chunk_buf.len - 2);
+    chunk_buf[0] = '@';
+    if (copy_n > 0) @memcpy(chunk_buf[1..][0..copy_n], entry.name[0..copy_n]);
+    chunk_buf[1 + copy_n] = 0;
+
+    lua_engine.runStartupScriptNamed(L, entry.data, @ptrCast(&chunk_buf));
 }
 
 fn nativeInitLogFile(
@@ -234,6 +277,11 @@ const splyra_module_methods = [_]jni.JNINativeMethod{
         .fnPtr = @ptrCast(@constCast(&nativeStartEngine)),
     },
     .{
+        .name = "nativeStartEngineBundle",
+        .signature = "(IILjava/lang/String;)V",
+        .fnPtr = @ptrCast(@constCast(&nativeStartEngineBundle)),
+    },
+    .{
         .name = "nativeInvokeMainCallback",
         .signature = "(I)V",
         .fnPtr = @ptrCast(@constCast(&nativeInvokeMainCallback)),
@@ -372,6 +420,8 @@ test {
     _ = @import("core/sync.zig");
     _ = @import("runtime/module_registry.zig");
     _ = @import("runtime/lua_engine.zig");
+    _ = @import("runtime/bundle.zig");
+    _ = @import("lua_api/bundle_lib.zig");
     _ = @import("repl/eval.zig");
     _ = memory;
     _ = @import("il2cpp/mod.zig");

@@ -14,7 +14,10 @@
 ./splyra -p <pkg> -s a.lua -b --arch 32         # 显式指定 32 位，与目标 ABI 冲突会拒绝
 ./splyra -p <pkg> -s a.lua -r                   # 模块热重载（仅更新模块 APK 后有效，不重跑 Lua）
 ./splyra -p <pkg> -s a.lua --force              # 跳过作用域/ABI 预检（慎用）
-./splyra -p <pkg> -s a.lua --tmp                # 强制用 /data/local/tmp 而非 RemoteFile
+./splyra init my-mod                            # 生成项目骨架 + LuaLS 补全
+./splyra -P ./my-mod [-b]                       # 打包运行 .sly 项目（RemoteFile -> --media -> --tmp）
+./splyra -p <pkg> -s a.lua --media              # 走免 Root /sdcard/Android/media/<pkg>/.splyra/
+./splyra -p <pkg> -s a.lua --tmp                # 强制用 /data/local/tmp 而非 RemoteFile / media
 ./splyra repl -p <pkg>                          # 交互式 Lua 终端
 ./splyra eval -p <pkg> -f a.lua                 # 向已运行进程注入（改脚本后热跑用这个）
 ./splyra eval -p <pkg> "return 1+1" --timeout 30
@@ -107,7 +110,15 @@ Java.array("byte", 16)
 Java.proxy({"java.lang.Runnable"}, function(m, args) end)
 Java.topActivity(); Java.application(); Java.context()
 Java.backtrace("tag")
-Java.loadDex("/data/local/tmp/extra.dex")      -- 动态加 DexClassLoader
+Java.loadDex("/data/local/tmp/extra.dex")      -- 动态加 DexClassLoader（支持 { parent, nativeLibDir }）
+Java.loadDexBytes(dexBytes, [parent])          -- InMemoryDexClassLoader 免落盘
+
+-- .sly 多文件项目（Bundle，无需手动路径管理）
+local Bundle = require("Bundle")
+Bundle.read("assets/config.json")              -- 读取包内字节
+Bundle.extract("assets/config.json")           -- SHA256 缓存释放到应用私有 code_cache
+local cl, p = Bundle.loadDex("demo.dex")       -- 0444 只读释放并加载 DEX（或 { inMemory = true }）
+local mod = Bundle.loadSo("libdemo.so")        -- 自动匹配 Sys.abi() 并 dlopen 返回 Module
 ```
 
 ## Java 反射检索（§8.6）

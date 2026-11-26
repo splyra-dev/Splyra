@@ -119,14 +119,18 @@ fn l_arch(L: ?*lua.lua_State) callconv(.c) c_int {
     return 1;
 }
 
-fn l_abi(L: ?*lua.lua_State) callconv(.c) c_int {
-    const abi_name: []const u8 = switch (builtin.cpu.arch) {
+pub fn currentAbi() []const u8 {
+    return switch (builtin.cpu.arch) {
         .aarch64, .aarch64_be => "arm64-v8a",
         .arm, .armeb, .thumb, .thumbeb => "armeabi-v7a",
         .x86_64 => "x86_64",
         .x86 => "x86",
         else => @tagName(builtin.cpu.arch),
     };
+}
+
+fn l_abi(L: ?*lua.lua_State) callconv(.c) c_int {
+    const abi_name = currentAbi();
     lua.lua_pushlstring(L, abi_name.ptr, abi_name.len);
     return 1;
 }
@@ -199,10 +203,14 @@ fn l_process_name(L: ?*lua.lua_State) callconv(.c) c_int {
     return 1;
 }
 
+pub fn currentPackageName(buf: *[512]u8) []const u8 {
+    const proc = resolveProcessName(buf);
+    return if (std.mem.indexOfScalar(u8, proc, ':')) |colon| proc[0..colon] else proc;
+}
+
 fn l_package_name(L: ?*lua.lua_State) callconv(.c) c_int {
     var buf: [512]u8 = undefined;
-    const proc = resolveProcessName(&buf);
-    const pkg = if (std.mem.indexOfScalar(u8, proc, ':')) |colon| proc[0..colon] else proc;
+    const pkg = currentPackageName(&buf);
     lua.lua_pushlstring(L, pkg.ptr, pkg.len);
     return 1;
 }

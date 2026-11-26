@@ -48,10 +48,14 @@ pub fn initStateOnce() ?*lua.lua_State {
 
 /// 在持有 lock() 时加载并执行入口脚本，完成后若存在 onNativeInit() 则触发
 pub fn runStartupScript(L: ?*lua.lua_State, script: []const u8) void {
+    runStartupScriptNamed(L, script, "main.lua");
+}
+
+pub fn runStartupScriptNamed(L: ?*lua.lua_State, script: []const u8, chunk_name: [*:0]const u8) void {
     g_last_init_error_len = 0;
     if (script.len == 0) return;
 
-    if (lua.luaL_loadbuffer(L, script.ptr, script.len, "main.lua") != lua.LUA_OK or
+    if (lua.luaL_loadbuffer(L, script.ptr, script.len, chunk_name) != lua.LUA_OK or
         lua.lua_pcall(L, 0, lua.LUA_MULTRET, 0) != lua.LUA_OK)
     {
         var err_len: usize = 0;

@@ -36,6 +36,11 @@
                 <action android:name="com.kulipai.splyra.ACTION_SCRIPT" />
             </intent-filter>
         </receiver>
+
+        <provider
+            android:name=".cli.CliBridgeProvider"
+            android:authorities="com.kulipai.splyra.cli"
+            android:exported="true" />
     </application>
 
 </manifest>

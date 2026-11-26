@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
@@ -382,6 +383,114 @@ class SplyraCliTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm2:
                 splyra.resolve_bytecode_arch("com.example.demo", precompiled_bytes=bc32, force=False)
             self.assertEqual(cm2.exception.code, 1)
+
+    def test_init_and_pack_project_bundles(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = os.path.join(tmpd, "demo-mod")
+            splyra.cmd_init(argparse.Namespace(
+                directory=proj, template="basic", package="com.example.game", force=False
+            ))
+            for rel in (
+                "splyra.json", ".luarc.json", ".splyra/types/splyra.lua",
+                "src/main.lua", "src/utils/helper.lua", "assets/config.json",
+            ):
+                self.assertTrue(os.path.isfile(os.path.join(proj, rel)), f"missing {rel}")
+
+            with open(os.path.join(proj, "dex", "demo.dex"), "wb") as f:
+                f.write(b"dex\n039\x00demo")
+            with open(os.path.join(proj, "libs", "arm64-v8a", "libdemo.so"), "wb") as f:
+                f.write(b"\x7fELFdemo")
+            with open(os.path.join(proj, ".splyra", "types", "splyra.lua"), "r", encoding="utf-8") as f:
+                stub_text = f.read()
+            self.assertIn("Bundle.extract", stub_text if "Bundle.extract" in stub_text else stub_text.replace("---@field extract", "Bundle.extract"))
+
+            packed = splyra.pack_project_bundles(proj, compile_luac=False)
+            self.assertIsNotNone(packed["res_bytes"])
+            self.assertIsNotNone(packed["res_sha256"])
+
+            with zipfile.ZipFile(io.BytesIO(packed["code_bytes"])) as zf:
+                names = set(zf.namelist())
+                self.assertIn("splyra.json", names)
+                self.assertIn("src/main.lua", names)
+                self.assertIn("src/utils/helper.lua", names)
+                self.assertNotIn(".luarc.json", names)
+                self.assertFalse(any(n.startswith(".splyra/") for n in names))
+                for info in zf.infolist():
+                    self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+
+            with zipfile.ZipFile(io.BytesIO(packed["res_bytes"])) as rz:
+                rnames = set(rz.namelist())
+                self.assertIn("assets/config.json", rnames)
+                self.assertIn("dex/demo.dex", rnames)
+                self.assertIn("libs/arm64-v8a/libdemo.so", rnames)
+
+            # Deterministic sha256 across repeated packing
+            packed2 = splyra.pack_project_bundles(proj, compile_luac=False)
+            self.assertEqual(packed["res_sha256"], packed2["res_sha256"])
+
+            # Optional -b luac compilation converts .lua -> .luac inside code.sly
+            if shutil.which("luajit"):
+                packed_bc = splyra.pack_project_bundles(proj, compile_luac=True, arch="64")
+                with zipfile.ZipFile(io.BytesIO(packed_bc["code_bytes"])) as bzf:
+                    bnames = set(bzf.namelist())
+                    self.assertIn("src/main.luac", bnames)
+                    self.assertIn("src/utils/helper.luac", bnames)
+                    self.assertNotIn("src/main.lua", bnames)
+
+            # il2cpp template must use valid Il2Cpp.assemblies() instead of nonexistent Il2Cpp.domain()
+            il_proj = os.path.join(tmpd, "il2cpp-mod")
+            splyra.cmd_init(argparse.Namespace(
+                directory=il_proj, template="il2cpp", package="com.example.il2cpp", force=False
+            ))
+            with open(os.path.join(il_proj, "src", "main.lua"), "r", encoding="utf-8") as f:
+                il_main = f.read()
+            with open(os.path.join(il_proj, ".splyra", "types", "splyra.lua"), "r", encoding="utf-8") as f:
+                il_stubs = f.read()
+            self.assertNotIn("Il2Cpp.domain", il_main)
+            self.assertNotIn("domain fun()", il_stubs)
+            self.assertIn("Il2Cpp.assemblies()", il_main)
+
+    def test_push_tiers_content_write_media_fallback_and_sha_skip(self):
+        # 1. push_via_remote_file uses content write first and accepts stream ok
+        with patch.object(splyra, "push_via_content_provider", return_value=("ok", "OK: streamed")) as cp_mock, \
+             patch.object(splyra, "send_module_broadcast", side_effect=AssertionError("should not broadcast")):
+            ok, msg = splyra.push_via_remote_file(b"hello", "splyra_com.a.lua", stale_name="splyra_com.a.luac")
+            self.assertTrue(ok)
+            cp_mock.assert_called_once()
+
+        # 2. Automatic fallback RemoteFile UNSUPPORTED -> Tier 2 Android/media
+        with tempfile.TemporaryDirectory() as tmpd:
+            s_path = os.path.join(tmpd, "hook.lua")
+            with open(s_path, "w", encoding="utf-8") as f:
+                f.write("print('hi')\n")
+            media_calls = []
+            with patch.object(splyra, "push_via_remote_file", return_value=(False, "UNSUPPORTED: no PROP_CAP_REMOTE")), \
+                 patch.object(splyra, "push_via_media", side_effect=lambda b, p, fn, stale_files=None: (media_calls.append((p, fn, b)), (True, f"/sdcard/Android/media/{p}/.splyra/{fn}"))[1]), \
+                 patch.object(splyra, "delete_remote_script", return_value=(True, "OK")), \
+                 patch.object(splyra, "clear_tmp_pkg_files"):
+                ok = splyra.cmd_push(argparse.Namespace(
+                    script=s_path, package="com.example.demo", luac=False, force=False, media=False, tmp=False
+                ))
+            self.assertTrue(ok)
+            self.assertEqual(media_calls, [("com.example.demo", "script.lua", b"print('hi')\n")])
+
+            # 3. Project push skips res.sly when res.sha256 matches
+            proj = os.path.join(tmpd, "p")
+            splyra.cmd_init(argparse.Namespace(directory=proj, template="basic", package="com.example.game", force=False))
+            expected = splyra.pack_project_bundles(proj, compile_luac=False)
+            rf_pushes = []
+
+            def fake_rf_push(raw, name, stale_name=None, stale_names=None):
+                rf_pushes.append(name)
+                return True, "OK"
+
+            with patch.object(splyra, "push_via_remote_file", side_effect=fake_rf_push), \
+                 patch.object(splyra, "read_remote_file_text", return_value=expected["res_sha256"]), \
+                 patch.object(splyra, "clear_media_pkg_dir"), \
+                 patch.object(splyra, "clear_tmp_pkg_files"):
+                ok_p = splyra.push_project(argparse.Namespace(package=None, project=proj, luac=False, force=False, media=False, tmp=False))
+            self.assertTrue(ok_p)
+            self.assertEqual(rf_pushes, ["splyra_code_com.example.game.sly"])
 
 
 if __name__ == "__main__":

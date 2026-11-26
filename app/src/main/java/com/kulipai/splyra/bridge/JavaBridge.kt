@@ -10,6 +10,7 @@ import android.os.Process
 import android.util.Log
 import androidx.annotation.Keep
 import dalvik.system.DexClassLoader
+import dalvik.system.InMemoryDexClassLoader
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
@@ -23,6 +24,7 @@ import java.lang.reflect.Field
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -430,8 +432,34 @@ object JavaBridge {
 
     @JvmStatic
     fun loadDex(dexPath: String, optDir: String?): ClassLoader {
-        val optimized = optDir ?: getApplication()?.codeCacheDir?.absolutePath ?: "/data/local/tmp"
-        return DexClassLoader(dexPath, optimized, null, getAppClassLoader())
+        return loadDexWithParent(dexPath, optDir, null, null)
+    }
+
+    @JvmStatic
+    fun loadDexWithParent(
+        dexPath: String,
+        optDir: String?,
+        nativeLibDir: String?,
+        parent: ClassLoader?,
+    ): ClassLoader {
+        // Android 14+ (API 34–36) DCL 强制要求外部 dex 文件只读
+        try {
+            val f = File(dexPath)
+            if (f.exists() && f.canWrite()) {
+                f.setWritable(false, false)
+                f.setReadable(true, false)
+            }
+        } catch (_: Throwable) {
+        }
+        val optimized = optDir
+            ?: getApplication()?.codeCacheDir?.absolutePath
+            ?: getApplicationInfo()?.dataDir?.let { "$it/code_cache" }
+        return DexClassLoader(dexPath, optimized, nativeLibDir, parent ?: getAppClassLoader())
+    }
+
+    @JvmStatic
+    fun loadDexBytes(dexBytes: ByteArray, parent: ClassLoader?): ClassLoader {
+        return InMemoryDexClassLoader(ByteBuffer.wrap(dexBytes), parent ?: getAppClassLoader())
     }
 
     // ==================== 类、方法、字段反射 ====================

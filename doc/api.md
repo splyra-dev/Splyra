@@ -97,7 +97,9 @@ end
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `./splyra -p 0x8 -l debug.lua` | 推送脚本到按包隔离的 `/data/local/tmp/splyra_<pkg>.lua`（未指定按包脚本时回退 `/data/local/tmp/a.lua`），强停并拉起目标，持续监听 `Splyra` 日志 |
+| `./splyra init <dir> [--template basic\|ui\|dex\|il2cpp] [-p <pkg>]` | 创建标准化 Splyra 项目目录（含 `splyra.json`、`.luarc.json` 与 LuaLS 类型提示） |
+| `./splyra -P <dir>` | 将项目目录打包为 `.sly`（ZIP STORE 动静分离）推送运行，支持 `require` 多文件与 `Bundle` 资源，加 `-b` 批量编译 `.luac` |
+| `./splyra -p 0x8 -l debug.lua` | 推送脚本（首选 `RemoteFile` 流式直写 -> 自动回退 `Android/media/<pkg>/.splyra/` -> `/data/local/tmp`；可显式 `--media` 或 `--tmp`），强停并拉起目标 |
 | `./splyra -p 0x8 -l debug.lua -b` | 推送前先用宿主机 LuaJIT 编译为 `.luac`（启动更快）。**未指定 `--arch` 时自动按目标 ABI 选择 32/64 位**；显式 `--arch` 或预编译 `.luac` 的 FR2 头与目标 ABI 冲突时直接拒绝执行，`--force` 可跳过 |
 | `./splyra -p 0x8 -l debug.lua -r` | 触发 LSPosed API 102 **模块热重载**（不杀 App）。注意：这仅适用于**更新 Splyra 模块 APK 后**让新代码生效，不会重新执行 Lua 脚本；失败或框架返回 `UNSUPPORTED` 时退出码为 1。若要在不重启 App 的前提下执行新脚本，请用 `splyra eval -p <pkg> -f <script.lua>`，或去掉 `-r` 冷重启 |
 | `./splyra repl -p 0x8` | 通过按进程隔离的抽象域 Unix 套接字 `@splyra_ipc_<processName>` 连接交互式 LuaJIT REPL（无 `-p` 时回退主进程全局 `@splyra_repl`；彻底不监听 TCP `27042` 以避开反 Frida 端口检测） |
@@ -933,3 +935,28 @@ end)
 
 ./splyra eval --json -p com.app "return 1 + 1" | jq -r '.output'
 ```
+
+### 11.7 `Bundle` 模块 (`require("Bundle")`) 与多文件 `.sly` 项目
+
+通过 `./splyra init` 与 `./splyra -P <dir>` 运行项目包时，Zig 引擎会通过 `mmap` 零拷贝挂载 `.sly`（纯 ZIP STORE）压缩包并注册 LuaJIT `package.loaders`：
+
+- `require("utils.helper")`：自动按序检索 `src/utils/helper.luac` ➔ `src/utils/helper.lua` ➔ `src/utils/helper/init.luac` ➔ `src/utils/helper/init.lua`（以及包根路径）。
+- **三档分发与加载优先级**：**Tier 1 `RemoteFile`**（经 `ContentProvider` 管道流直写） ➔ **Tier 2 `/sdcard/Android/media/<pkg>/.splyra/`**（免 Root / SAF 一次授权 / `--media`） ➔ **Tier 3 `/data/local/tmp/`**（`--tmp`）。
+- 资源包（`assets/` + `dex/` + `libs/`）与代码包分离存储，按 SHA256 校验未改动时自动跳过推送。
+
+| 接口 | 说明 |
+| :--- | :--- |
+| `Bundle.read(path)` | 读取 `.sly` 包内任意文件内容（原始字节串），不存在返回 `nil` |
+| `Bundle.exists(path)` | 判断包内路径是否存在（boolean） |
+| `Bundle.list([prefix])` | 列出 `code.sly` 与 `res.sly` 中去重后的全部路径（可选按前缀过滤） |
+| `Bundle.info()` | 返回 `{ active, codeCount, resCount, entry, manifest }` |
+| `Bundle.extract(path, [opts])` | 按内容 SHA256 去重释放到目标应用私有 `code_cache/splyra_bundle/<hash>/`（重复启动秒级复用）；默认按后缀自动设权（`.so` `0755`、`.dex/.jar/.apk` `0444` 只读合规 Android 14+）；支持 `{ dest?, baseDir?, readonly?, executable?, mode?, force? }` |
+| `Bundle.loadDex(path, [opts])` | 解析 `path` / `dex/<name>` / `dex/<name>.dex`：默认只读 `0444` 原子释放并调用 `DexClassLoader`，返回 `(ClassLoader, extractedPath)`；支持 `{ inMemory=true }` 走 `InMemoryDexClassLoader` 免落盘，及 `parent`/`nativeLibDir`/`asAppLoader`/`force` |
+| `Bundle.loadSo(nameOrPath, [opts])` | 按当前进程 `Sys.abi()` 自动匹配 `libs/<abi>/<name>`、`libs/<abi>/lib<name>.so` 或 `jni/<abi>/...`，`0755` 释放并 `dlopen` 返回完整 Splyra `Module` 对象（可直接 `:call` / `:hook` / `:attach` / `:gotHook`） |
+
+> **错误契约（Error Contract）**：
+> - `Bundle.read(path)`：找不到返回 `nil`（不抛异常）。
+> - `Bundle.extract(path, [opts])`：找不到或提取失败返回 `nil, err`（软失败，不抛异常）。
+> - `Bundle.loadDex(path, [opts])` / `Bundle.loadSo(nameOrPath, [opts])`：找不到、提取失败或加载（`DexClassLoader` / `dlopen`）失败时直接抛出 Lua 错误（`luaL_error`）；如需容错回退，请使用 `pcall` 包裹。
+>
+> **补充**：`Java.loadDex(dexPath, optDirOrOpts)` 现也支持传入 `{ optDir?, nativeLibDir?, parent? }` 表，以及 `Java.loadDexBytes(bytes, [parent])` 直接内存加载。

@@ -1,5 +1,6 @@
 package com.kulipai.splyra.loader
 
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.kulipai.splyra.bridge.JavaBridge
 import io.github.libxposed.api.XposedModule
@@ -71,12 +72,53 @@ class SplyraModule : XposedModule() {
     @Volatile
     private var engineStarted = false
 
+    @Volatile
+    private var remoteUnsupported = false
+
     private external fun nativeStartEngine(scriptBytes: ByteArray, processName: String)
 
+    private external fun nativeStartEngineBundle(codeFd: Int, resFd: Int, processName: String)
+
+    private fun openRemoteFd(name: String): Int {
+        if (remoteUnsupported) return -1
+        return try {
+            val pfd: ParcelFileDescriptor? = openRemoteFile(name)
+            if (pfd == null) return -1
+            if (pfd.statSize == 0L) {
+                pfd.close()
+                return -1
+            }
+            pfd.detachFd()
+        } catch (_: java.io.FileNotFoundException) {
+            -1
+        } catch (e: UnsupportedOperationException) {
+            if (!remoteUnsupported) {
+                remoteUnsupported = true
+                Log.w(TAG, "RemoteFile unsupported by framework: ${e.message}")
+            }
+            -1
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to open RemoteFile '$name': $e")
+            -1
+        }
+    }
+
+    private fun openLocalFd(path: String): Int {
+        val f = File(path)
+        if (!f.isFile || !f.canRead() || f.length() <= 0L) return -1
+        return try {
+            ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).detachFd()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to open bundle '$path': $e")
+            -1
+        }
+    }
+
     private fun readRemoteScript(vararg names: String): Pair<String, ByteArray>? {
+        if (remoteUnsupported) return null
         for (name in names) {
             try {
-                val pfd: android.os.ParcelFileDescriptor? = openRemoteFile(name)
+                val pfd: ParcelFileDescriptor? = openRemoteFile(name)
                 if (pfd == null) continue
                 pfd.use {
                     val bytes = java.io.FileInputStream(it.fileDescriptor).readBytes()
@@ -85,13 +127,34 @@ class SplyraModule : XposedModule() {
             } catch (_: java.io.FileNotFoundException) {
                 // 未配置该包名的 RemoteFile，继续尝试下一候选
             } catch (e: UnsupportedOperationException) {
-                Log.w(TAG, "RemoteFile unsupported by framework: ${e.message}")
+                if (!remoteUnsupported) {
+                    remoteUnsupported = true
+                    Log.w(TAG, "RemoteFile unsupported by framework: ${e.message}")
+                }
                 return null
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to read RemoteFile '$name': $e")
             }
         }
         return null
+    }
+
+    private fun tryStartRemoteBundle(codeName: String, resName: String, processName: String): Boolean {
+        val codeFd = openRemoteFd(codeName)
+        if (codeFd < 0) return false
+        val resFd = openRemoteFd(resName)
+        Log.i(TAG, "Loaded bundle (RemoteFile:$codeName)")
+        nativeStartEngineBundle(codeFd, resFd, processName)
+        return true
+    }
+
+    private fun tryStartLocalBundle(label: String, codePath: String, resPath: String, processName: String): Boolean {
+        val codeFd = openLocalFd(codePath)
+        if (codeFd < 0) return false
+        val resFd = openLocalFd(resPath)
+        Log.i(TAG, "Loaded bundle ($label:$codePath)")
+        nativeStartEngineBundle(codeFd, resFd, processName)
+        return true
     }
 
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
@@ -105,17 +168,67 @@ class SplyraModule : XposedModule() {
 
 
             val mainPkg = param.processName.substringBefore(":")
-            val resolved = readRemoteScript("splyra_$mainPkg.luac", "splyra_$mainPkg.lua")?.let { (n, b) ->
+            val mediaDir = "/storage/emulated/0/Android/media/$mainPkg/.splyra"
+
+            // 1. Tier 1: LSPosed RemoteFile (per-package bundle / script)
+            if (tryStartRemoteBundle("splyra_code_$mainPkg.sly", "splyra_res_$mainPkg.sly", param.processName)) {
+                engineStarted = true
+                return
+            }
+            var resolved = readRemoteScript("splyra_$mainPkg.luac", "splyra_$mainPkg.lua")?.let { (n, b) ->
                 "RemoteFile:$n" to b
-            } ?: readFirstExistingWithPath(
-                "/data/local/tmp/splyra_$mainPkg.luac",
-                "/data/local/tmp/splyra_$mainPkg.lua",
-            ) ?: readRemoteScript("splyra_default.luac", "splyra_default.lua")?.let { (n, b) ->
-                "RemoteFile:$n" to b
-            } ?: readFirstExistingWithPath(
-                DEBUG_LUAC_PATH,
-                DEBUG_LUA_PATH,
-            )
+            }
+
+            // 2. Tier 2: Android/media/<pkg>/.splyra/ (per-package bundle / script)
+            if (resolved == null) {
+                if (tryStartLocalBundle("Media", "$mediaDir/code.sly", "$mediaDir/res.sly", param.processName)) {
+                    engineStarted = true
+                    return
+                }
+                resolved = readFirstExistingWithPath(
+                    "$mediaDir/script.luac",
+                    "$mediaDir/script.lua",
+                )
+            }
+
+            // 3. Tier 3: /data/local/tmp/ (per-package bundle / script)
+            if (resolved == null) {
+                if (tryStartLocalBundle(
+                        "Tmp",
+                        "/data/local/tmp/splyra_code_$mainPkg.sly",
+                        "/data/local/tmp/splyra_res_$mainPkg.sly",
+                        param.processName,
+                    )
+                ) {
+                    engineStarted = true
+                    return
+                }
+                resolved = readFirstExistingWithPath(
+                    "/data/local/tmp/splyra_$mainPkg.luac",
+                    "/data/local/tmp/splyra_$mainPkg.lua",
+                )
+            }
+
+            // 4. 全局默认兜底 (仅当无任何按包部署脚本/项目时触发)
+            if (resolved == null) {
+                if (tryStartRemoteBundle("splyra_default.sly", "splyra_default_res.sly", param.processName)) {
+                    engineStarted = true
+                    return
+                }
+                resolved = readRemoteScript("splyra_default.luac", "splyra_default.lua")?.let { (n, b) ->
+                    "RemoteFile:$n" to b
+                }
+            }
+            if (resolved == null) {
+                if (tryStartLocalBundle("Tmp", "/data/local/tmp/a.sly", "/data/local/tmp/a_res.sly", param.processName)) {
+                    engineStarted = true
+                    return
+                }
+                resolved = readFirstExistingWithPath(
+                    DEBUG_LUAC_PATH,
+                    DEBUG_LUA_PATH,
+                )
+            }
 
             val scriptBytes = if (resolved != null) {
                 Log.i(TAG, "Loaded script (${resolved.first}): ${resolved.second.size}B")

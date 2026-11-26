@@ -1,0 +1,499 @@
+---@meta
+---@diagnostic disable: unused-local
+
+-- ============================================================================
+-- Splyra Native 模块类型存根（EmmyLua 注解）
+-- 对应 doc/api.md 第 4 章
+--
+-- 注意：Ptr / Module / HookHandle 等是 userdata，这里用 class 描述其可用方法，
+-- 以便链式调用（addr:readU32()）能获得补全。
+-- ============================================================================
+
+--- Native 模块：符号解析、Hook、内存读写
+---@class SplyraNative
+local Native = {}
+-- ==================== 模块与地址解析 ====================
+
+--- 按后缀或文件名查找已加载模块
+---@param name string 如 "libc.so" / "libtarget.so"
+---@return NativeModule|nil
+function Native.module(name) end
+
+--- 枚举进程内已加载 ELF 模块
+---@param filter? string 路径子串过滤
+---@return NativeModule[]
+function Native.modules(filter) end
+
+--- 获取模块基址并可选加上偏移
+---@param name string
+---@param offset? integer
+---@return NativePtr|nil
+function Native.base(name, offset) end
+
+--- 解析 /proc/self/maps
+---@param filter? string
+---@return {start: NativePtr, endAddr: NativePtr, size: integer, perms: string, path: string}[]
+function Native.maps(filter) end
+
+--- 统一符号解析（缓存句柄 -> dlopen(RTLD_NOLOAD) -> 纯内存 ELF 符号表）
+---@param mod_or_handle NativeModule|any
+---@param sym string
+---@return NativePtr|nil
+function Native.symbol(mod_or_handle, sym) end
+
+--- Native.symbol 的兼容别名
+---@param mod_or_handle NativeModule|any
+---@param sym string
+---@return NativePtr|nil
+function Native.dlsym(mod_or_handle, sym) end
+
+--- 获取缓存或 Bionic soinfo 不透明句柄（仅用于传给 dlsym，非内存地址）
+---@param name string
+---@param noload? boolean 默认 true
+---@return any
+function Native.dlopen(name, noload) end
+
+--- 通过 dladdr + maps 反查代码地址所属模块、偏移和符号
+---@param addr any
+---@return ResolvedAddr|nil
+function Native.resolve(addr) end
+
+--- 将整数、十六进制字符串 "0x..."、cdata 等包装为 Ptr
+---@param addr any
+---@return NativePtr
+function Native.ptr(addr) end
+
+--- 监听动态库加载，回调签名 cb(mod)
+---@param pattern string 库名模式
+---@param cb fun(mod: NativeModule)
+---@param immediate? boolean 默认 true；目标库已在内存时立即触发一次
+function Native.onLoad(pattern, cb, immediate) end
+
+-- ==================== Hook / Attach / Call ====================
+
+--- 签名式替换 Hook。fake(orig, ...args) 中不调 orig 即完全替换原函数
+---@param target any 地址或 Ptr
+---@param sig string C 函数签名，如 "int (*)(const char*, const char*)"
+---@param fake fun(orig: function, ...): any
+---@param guard_libc? boolean 省略时自动识别；true 启用线程级防递归守卫
+---@return NativeHookHandle
+function Native.hook(target, sig, fake, guard_libc) end
+
+--- 无签名 Frida 风格 Hook（支持 arm64 / x86_64）
+---@param target any
+---@param opts_or_fn NativeAttachOpts|fun(args: NativeAttachArgs, ctx: NativeAttachCtx)
+---@param guard_libc? boolean
+---@return NativeHookHandle
+function Native.attach(target, opts_or_fn, guard_libc) end
+
+--- 单模块 PLT/GOT Hook：仅改写目标模块自身的 .got/.got.plt 槽位
+---@param mod_name string
+---@param sym string
+---@param sig string
+---@param fake fun(orig: function, ...): any
+---@param guard_libc? boolean
+---@return NativeHookHandle
+function Native.gotHook(mod_name, sym, sig, fake, guard_libc) end
+
+--- 枚举当前所有活跃的 hook / attach / got 槽位
+---@return {type: string, slot: integer, target: string, enabled: boolean, [string]: any}[]
+function Native.hooks() end
+
+--- 单次主动调用原生函数；参数中的 Ptr 会自动转为 C 指针
+---@param target any
+---@param sig string
+---@vararg any
+---@return any
+function Native.call(target, sig, ...) end
+
+--- 缓存 ffi.cast 签名并返回可高频复用的 Lua 函数
+---@param target any
+---@param sig string
+---@return fun(...: any): any
+function Native.fn(target, sig) end
+
+--- 监听 JNI RegisterNatives 动态注册
+---@param cb? fun(className: string, entries: NativeRegisterEntry[], rc: integer)
+---@param opts? {filter?: string}
+---@return NativeHookHandle
+function Native.hookRegisterNatives(cb, opts) end
+
+---@class NativeRegisterEntry
+---@field name string
+---@field sig string
+---@field signature string
+---@field fnPtr NativePtr
+---@field resolved ResolvedAddr|nil
+
+---@class NativeAttachOpts
+---@field onEnter? fun(args: NativeAttachArgs, ctx: NativeAttachCtx)
+---@field onLeave? fun(retval: NativeAttachRetval, ctx: NativeAttachCtx)
+
+---@class NativeAttachCtx
+---@field [string] any 供 onEnter / onLeave 之间传递状态的自由表
+NativeAttachCtx = {}
+
+---@class NativeAttachArgs
+NativeAttachArgs = {}
+--- 读取第 i 个整型参数（0 起始）
+---@param i integer
+---@return integer
+function NativeAttachArgs:int(i) end
+---@param i integer
+---@return integer
+function NativeAttachArgs:uint(i) end
+---@param i integer
+---@return number
+function NativeAttachArgs:float(i) end
+---@param i integer
+---@return number
+function NativeAttachArgs:double(i) end
+---@param i integer
+---@return string|nil
+function NativeAttachArgs:cstr(i) end
+---@param i integer
+---@return NativePtr
+function NativeAttachArgs:ptr(i) end
+--- 修改第 i 个整型参数
+---@param i integer
+---@param v integer
+function NativeAttachArgs:setInt(i, v) end
+
+---@class NativeAttachRetval
+NativeAttachRetval = {}
+---@return integer
+function NativeAttachRetval:int() end
+---@return number
+function NativeAttachRetval:float() end
+---@return number
+function NativeAttachRetval:double() end
+---@return NativePtr
+function NativeAttachRetval:ptr() end
+--- 替换返回值（整型 / 浮点 / 双精度）
+---@param v any
+function NativeAttachRetval:replace(v) end
+---@param v number
+function NativeAttachRetval:replaceFloat(v) end
+---@param v number
+function NativeAttachRetval:replaceDouble(v) end
+---@return integer
+function NativeAttachRetval:toInt() end
+---@return integer
+function NativeAttachRetval:toInt32() end
+---@return number
+function NativeAttachRetval:toFloat() end
+---@return number
+function NativeAttachRetval:toDouble() end
+---@return NativePtr
+function NativeAttachRetval:toPtr() end
+---@return boolean
+function NativeAttachRetval:isNull() end
+---@return string 地址字符串
+function NativeAttachRetval:addr() end
+---@param max_len? integer
+---@return string|nil
+function NativeAttachRetval:readCString(max_len) end
+---@param len? integer
+---@return string
+function NativeAttachRetval:hex(len) end
+
+-- ==================== 内存读写（也可在 Ptr 上链式调用） ====================
+
+---@param addr any
+---@return integer
+function Native.readU8(addr) end
+---@param addr any
+---@return integer
+function Native.readU16(addr) end
+---@param addr any
+---@return integer
+function Native.readU32(addr) end
+---@param addr any
+---@return integer
+function Native.readU64(addr) end
+---@param addr any
+---@return integer
+function Native.readS32(addr) end
+---@param addr any
+---@return integer
+function Native.readS64(addr) end
+---@param addr any
+---@return number
+function Native.readFloat(addr) end
+---@param addr any
+---@return number
+function Native.readDouble(addr) end
+---@param addr any
+---@return NativePtr|nil
+function Native.readPtr(addr) end
+---@param addr any
+---@param len integer
+---@return string|nil
+function Native.readBytes(addr, len) end
+---@param addr any
+---@param max_len? integer 默认 512
+---@return string|nil
+function Native.readCString(addr, max_len) end
+
+---@param addr any
+---@param val integer
+---@return boolean
+function Native.writeU8(addr, val) end
+---@param addr any
+---@param val integer
+---@return boolean
+function Native.writeU16(addr, val) end
+---@param addr any
+---@param val integer
+---@return boolean
+function Native.writeU32(addr, val) end
+---@param addr any
+---@param val integer
+---@return boolean
+function Native.writeU64(addr, val) end
+---@param addr any
+---@param val number
+---@return boolean
+function Native.writeFloat(addr, val) end
+---@param addr any
+---@param val number
+---@return boolean
+function Native.writeDouble(addr, val) end
+---@param addr any
+---@param bytes_str string
+---@return boolean
+function Native.writeBytes(addr, bytes_str) end
+
+--- 修改内存页保护。prot 支持 "rwx"/"rx" 字符串或整数掩码
+---@param addr any
+---@param len integer
+---@param prot string|integer
+---@return boolean
+function Native.protect(addr, len, prot) end
+
+-- ==================== Ptr（userdata） ====================
+
+--- Native.ptr / Native.base / Native.symbol 返回的指针对象，支持方法来链式调用
+---@class NativePtr
+NativePtr = {}
+
+---@param offset integer
+---@return NativePtr
+function NativePtr:add(offset) end
+---@param offset integer
+---@return NativePtr
+function NativePtr:sub(offset) end
+---@return integer
+function NativePtr:toInt() end
+---@return boolean
+function NativePtr:isNull() end
+---@param off? integer
+---@param n? integer
+---@return string
+function NativePtr:hex(off, n) end
+---@param off? integer
+---@param n? integer
+function NativePtr:hexdump(off, n) end
+---@return string
+function NativePtr:toString() end
+
+---@param off? integer
+---@return integer
+function NativePtr:readU8(off) end
+---@param off? integer
+---@return integer
+function NativePtr:readU16(off) end
+---@param off? integer
+---@return integer
+function NativePtr:readU32(off) end
+---@param off? integer
+---@return integer
+function NativePtr:readU64(off) end
+---@param off? integer
+---@return integer
+function NativePtr:readS32(off) end
+---@param off? integer
+---@return integer
+function NativePtr:readS64(off) end
+---@param off? integer
+---@return number
+function NativePtr:readFloat(off) end
+---@param off? integer
+---@return number
+function NativePtr:readDouble(off) end
+---@param off? integer
+---@return NativePtr|nil
+function NativePtr:readPtr(off) end
+---@param off? integer
+---@param len integer
+---@return string|nil
+function NativePtr:readBytes(off, len) end
+---@param off? integer
+---@param max_len? integer
+---@return string|nil
+function NativePtr:readCString(off, max_len) end
+---@param off? integer
+---@param max_len? integer
+---@return string|nil
+function NativePtr:readString(off, max_len) end
+
+---@param off integer
+---@param val integer
+---@return boolean
+function NativePtr:writeU8(off, val) end
+---@param off integer
+---@param val integer
+---@return boolean
+function NativePtr:writeU16(off, val) end
+---@param off integer
+---@param val integer
+---@return boolean
+function NativePtr:writeU32(off, val) end
+---@param off integer
+---@param val integer
+---@return boolean
+function NativePtr:writeU64(off, val) end
+---@param off integer
+---@param val number
+---@return boolean
+function NativePtr:writeFloat(off, val) end
+---@param off integer
+---@param val number
+---@return boolean
+function NativePtr:writeDouble(off, val) end
+---@param off integer
+---@param bytes_str string
+---@return boolean
+function NativePtr:writeBytes(off, bytes_str) end
+
+--- 以本指针为目标安装签名 Hook
+---@param sig string
+---@param fake fun(orig: function, ...): any
+---@return NativeHookHandle
+function NativePtr:hook(sig, fake) end
+
+--- 以本指针为目标安装 attach Hook
+---@param opts_or_fn NativeAttachOpts|fun(args: NativeAttachArgs, ctx: NativeAttachCtx)
+---@return NativeHookHandle
+function NativePtr:attach(opts_or_fn) end
+
+--- 以本指针为目标主动调用
+---@param sig string
+---@vararg any
+---@return any
+function NativePtr:call(sig, ...) end
+
+--- 扫描内存（支持十六进制模式串与掩码）
+---@param size integer
+---@param pattern string
+---@param mask? string
+---@return NativePtr|nil
+function NativePtr:scan(size, pattern, mask) end
+
+--- 以十六进制串形式打补丁，返回 MemoryPatch
+---@param hex string
+---@return NativeMemoryPatch
+function NativePtr:patchHex(hex) end
+
+--- 以字节串形式打补丁，返回 MemoryPatch
+---@param bytes string
+---@return NativeMemoryPatch
+function NativePtr:patchBytes(bytes) end
+
+--- 扫描内存（十六进制模式串 + 掩码）
+---@param size integer
+---@param bytes string
+---@param mask? string
+---@return NativePtr|nil
+function NativePtr:scanMask(size, bytes, mask) end
+
+--- 扫描全部匹配项
+---@param size integer
+---@param pattern string
+---@param mask? string
+---@return NativePtr[]
+function NativePtr:scanAll(size, pattern, mask) end
+
+--- 立即返回 true（用于 Hook 中短路）
+---@return boolean
+function NativePtr:retBool() end
+
+--- 立即返回整型值（用于 Hook 中短路）
+---@param v? integer
+---@return integer
+function NativePtr:retInt(v) end
+
+--- 填充 NOP
+---@param count integer
+---@return boolean
+function NativePtr:nop(count) end
+
+---@param len integer
+---@param prot string|integer
+---@return boolean
+function NativePtr:protect(len, prot) end
+
+---@class NativeMemoryPatch
+NativeMemoryPatch = {}
+---@return boolean
+function NativeMemoryPatch:modify() end
+---@return boolean
+function NativeMemoryPatch:restore() end
+---@return boolean
+function NativeMemoryPatch:isApplied() end
+
+-- ==================== Module（userdata） ====================
+
+---@class NativeModule
+---@field name string
+---@field path string
+---@field base NativePtr
+---@field size integer
+NativeModule = {}
+
+--- 模块基址 + 偏移
+---@param offset? integer
+---@return NativePtr
+function NativeModule:offset(offset) end
+
+--- 导出符号地址
+---@param sym string
+---@return NativePtr|nil
+function NativeModule:symbol(sym) end
+
+--- 枚举导出表
+---@param filter? string
+---@return {name: string, addr: NativePtr, offset: integer}[]
+function NativeModule:exports(filter) end
+
+--- 在模块范围内扫描
+---@param pattern string
+---@param mask? string
+---@return NativePtr|nil
+function NativeModule:scan(pattern, mask) end
+
+--- 枚举导入表
+---@param filter? string
+---@return {name: string, addr: NativePtr, [string]: any}[]
+function NativeModule:imports(filter) end
+
+--- 枚举该模块在 /proc/self/maps 中的映射段
+---@return {start: NativePtr, endAddr: NativePtr, size: integer, perms: string}[]
+function NativeModule:maps() end
+
+-- ==================== HookHandle（userdata） ====================
+
+---@class NativeHookHandle
+NativeHookHandle = {}
+
+--- 启用 / 禁用 hook
+---@param enable? boolean
+function NativeHookHandle:enable(enable) end
+---@return boolean
+function NativeHookHandle:isEnabled() end
+--- 卸载 hook
+function NativeHookHandle:unhook() end
+---@return boolean
+function NativeHookHandle:isUnhooked() end
+
+return Native

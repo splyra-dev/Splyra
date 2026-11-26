@@ -279,7 +279,11 @@ class CliReceiver : BroadcastReceiver() {
             }
 
             "rm" -> {
-                val targets = listOfNotNull(intent.getStringExtra("name"), intent.getStringExtra("stale"))
+                val extraList = intent.getStringExtra("names")
+                    ?.split(",")
+                    ?.map { it.trim() }
+                    ?: emptyList()
+                val targets = (listOfNotNull(intent.getStringExtra("name"), intent.getStringExtra("stale")) + extraList)
                     .filter { it.isNotEmpty() }
                 if (targets.isEmpty() || targets.any { !isValidRemoteName(it) }) {
                     setResultCode(1)
