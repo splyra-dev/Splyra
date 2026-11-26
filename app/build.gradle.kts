@@ -28,7 +28,18 @@ val splyraVersionName: String =
 //   keyPassword=<key 口令>
 // 仓库内只有 keystore.properties.example 模板，不含任何真实路径或口令。
 // 文件缺失时 release 任务会明确报错而不是悄悄产出未签名 APK。
-val keystorePropertiesFile = rootProject.file("keystore.properties")
+//
+// 可用 -Psplyra.keystoreFile=/path/to/other.properties 指向别处，
+// 便于自动化测试在不触碰真实签名配置的前提下验证签名流程。
+val keystorePropertiesFile: File = run {
+    val override = (project.findProperty("splyra.keystoreFile") as String?)?.trim()
+    if (!override.isNullOrEmpty()) {
+        // 相对路径按仓库根解析，绝对路径原样使用
+        rootProject.file(override)
+    } else {
+        rootProject.file("keystore.properties")
+    }
+}
 val keystoreProperties: Properties = Properties()
 if (keystorePropertiesFile.exists()) {
     keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }

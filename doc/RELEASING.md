@@ -45,6 +45,12 @@ cp keystore.properties.example keystore.properties
 
 没有 `keystore.properties` 时，`assembleRelease` 会直接失败并给出补全步骤，不会悄悄产出装不上的未签名包；`assembleDebug` 不受影响。
 
+需要临时换一份签名配置（例如换机器、或跑自动化测试）时，用参数覆盖路径，不要改动默认文件：
+
+```bash
+./gradlew collectReleaseApk -Psplyra.keystoreFile=/tmp/other-signing.properties
+```
+
 ## 打发布包
 
 一键产出两个发布物：
