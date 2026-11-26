@@ -28,3 +28,8 @@ debug.lua
 
 # Lua 字节码为本地编译产物
 *.luac
+
+# 签名密钥与口令绝不可入库
+*.jks
+*.keystore
+keystore.properties

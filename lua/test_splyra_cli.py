@@ -571,6 +571,46 @@ class SplyraCliTests(unittest.TestCase):
             self.assertTrue(ok_p)
             self.assertEqual(rf_pushes, ["splyra_code_com.example.game.sly"])
 
+    def test_release_signing_secrets_are_gitignored(self):
+        """签名口令与密钥绝不能入库；模板文件可以入库。"""
+        root = os.path.dirname(os.path.abspath(SPLYRA_PATH))
+        gitignore = pathlib.Path(os.path.join(root, ".gitignore")).read_text(encoding="utf-8")
+        for pattern in ("*.jks", "*.keystore", "keystore.properties"):
+            self.assertIn(pattern, gitignore, f".gitignore 缺少 {pattern}")
+
+        # 模板必须在仓库里，真正的口令文件不能
+        self.assertTrue(os.path.isfile(os.path.join(root, "keystore.properties.example")))
+        example = pathlib.Path(
+            os.path.join(root, "keystore.properties.example")
+        ).read_text(encoding="utf-8")
+        for key in ("storeFile", "storePassword", "keyAlias", "keyPassword"):
+            self.assertIn(key, example)
+
+    def test_gradle_versioning_derives_from_git(self):
+        """versionCode 用提交数、versionName 带短 hash——防止有人改回手写常量。"""
+        root = os.path.dirname(os.path.abspath(SPLYRA_PATH))
+        versioning = pathlib.Path(os.path.join(root, "gradle/versioning.gradle.kts"))
+        if not versioning.is_file():
+            self.skipTest("gradle/versioning.gradle.kts not present")
+        text = versioning.read_text(encoding="utf-8")
+        self.assertIn("rev-list", text, "versionCode 应来自 git 提交数")
+        self.assertIn("--short", text, "versionName 应包含短 hash")
+        self.assertIn("--porcelain", text, "工作区脏时应标记 dirty")
+
+        app_gradle = pathlib.Path(os.path.join(root, "app/build.gradle.kts")).read_text(encoding="utf-8")
+        self.assertIn("versionCode = splyraCommitCount", app_gradle)
+        self.assertIn("versionName = splyraVersionName", app_gradle)
+        self.assertNotRegex(app_gradle, r"versionCode\s*=\s*\d+\s*$", "不应再硬编码 versionCode")
+
+    def test_release_doc_exists_and_covers_signing(self):
+        root = os.path.dirname(os.path.abspath(SPLYRA_PATH))
+        path = os.path.join(root, "doc", "RELEASING.md")
+        if not os.path.isfile(path):
+            self.skipTest("doc/RELEASING.md not present")
+        text = pathlib.Path(path).read_text(encoding="utf-8")
+        for topic in ("versionCode", "versionName", "keystore.properties", "assembleRelease", "printVersion"):
+            self.assertIn(topic, text, f"发布文档缺少 {topic} 说明")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

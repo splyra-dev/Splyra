@@ -3,3 +3,7 @@ plugins {
     alias(libs.plugins.android.application) apply false
     alias(libs.plugins.kotlin.compose) apply false
 }
+
+// 版本号自动推导（git 提交数 -> versionCode，短 hash -> versionName 后缀）
+// 必须在 app 模块应用前执行，app/build.gradle.kts 通过 rootProject.extra 读取结果。
+apply(from = rootProject.file("gradle/versioning.gradle.kts"))
