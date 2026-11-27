@@ -41,6 +41,7 @@
   - [9.1 悬浮窗容器与定制 (`Ui.Overlay` / `Ui.Window`)](#91-悬浮窗容器与定制-uioverlay--uiwindow)
   - [9.2 响应式状态、布局控件与修饰器](#92-响应式状态布局控件与修饰器)
   - [9.3 逆向专用组件、表声明逃生舱与快捷键急救](#93-逆向专用组件表声明逃生舱与快捷键急救)
+  - [9.4 独立模块设置页 (`Ui.Page`)](#94-独立模块设置页-uipage)
 - [10. Dex 模块 (`require("Dex")` / `Java.dex`)](#10-dex-模块-requiredex--javadex)
   - [10.1 惰性加载、会话管理、内存 DEX 与版本感知缓存](#101-惰性加载会话管理内存-dex-与版本感知缓存)
   - [10.2 查询条件 DSL (`findClass` / `findMethod` / `findField` / `batchFind*`)](#102-查询条件-dsl-findclass--findmethod--findfield--batchfind)
@@ -69,6 +70,8 @@ Splyra 对应 LibXposed API 102 将 Native 与 Java 入口按实际加载阶段�
 | `onApplicationCreate(app)` | `Application.onCreate()` 执行后 | `app`（`JavaInstance`） | 读取 `Context`/资源、初始化 UI 悬浮窗 |
 | `onSystemServerStarting(param)` | `onSystemServerStarting`（仅系统进程） | `{ packageName = "android", classLoader }` | `system_server` 服务层 Hook |
 | `onSubPackageReady(param)` | 副包/插件包（如 MIUI `contentcatcher`）加载完成；主包走 `onPackageReady` | 与 `onPackageReady` 相同 | 副进程/插件包内的 Java Hook |
+| `onPageCreate(activity)` | 独立模块打开设置页且存在 `page` 脚本时 | `activity`（`JavaInstance`） | 初始化设置页自定义状态或额外窗口配置 |
+| `onPageResume()` / `onPageDestroy()` | 独立模块设置页前后台切换 / 销毁 | `activity`（`JavaInstance`） | 刷新设置页状态或释放页面资源 |
 
 ```lua
 local Native = require("Native")
@@ -727,6 +730,35 @@ end
 | `Ui.setAntiFocus(bool)` | 开关扩展“抗焦点检测 Hook 盾”（默认 `false` 不注入 `Activity` 焦点 Hook 以防反 Hook 检测；若目标在弹输入法或 `"window"` 模式下检测失焦，可设为 `true` 拦截 `onWindowFocusChanged(false)` 与 `hasWindowFocus`） |
 | `Ui.close(id)` / `Ui.closeAll()` | 关闭指定或全部悬浮窗 |
 
+### 9.4 独立模块设置页 (`Ui.Page`)
+
+独立打包模块（`./splyra build`）采用**「约定优先、按需启动」**的混合设置页架构：
+
+- **默认零开销信息页**：项目未声明 `page` 脚本时，LSPosed「模块设置」或桌面入口打开后由原生 Framework 渲染模块详情页（**完全不启动 LuaJIT**），实时展示 LSPosed 激活状态（框架名 / API 版本 / RemotePreferences 支持情况）、模块元数据及作用域目标快捷启动按钮。
+- **自定义 Lua 设置页**：当项目中存在 `src/page.lua`（或 `splyra.json` 中 `"page"` / CLI `--page` 指定脚本）时，独立模块自身进程会以**纯 UI + 反射模式**按需启动 LuaJIT（不注入 Xposed Hook、不开启 REPL），并支持使用全部 `Ui` 控件构建全屏滚动设置页：
+
+```lua
+-- src/page.lua
+local Ui = require("Ui")
+
+Ui.Page(function()
+    local god = Ui.state(false, "god_mode")
+    local spd = Ui.state(1.0, "speed")
+
+    Ui.Text("模块设置"):textSize(20):bold(true)
+    Ui.Card(function()
+        Ui.Switch("无敌模式", god)
+        Ui.Slider("倍速", spd, 0.5, 5.0, 0.5)
+    end)
+end):theme("dark"):accent("#58A6FF")
+```
+
+| 特性 / 方法 | 说明 |
+| :--- | :--- |
+| `Ui.Page(contentFn)` | 将控件树渲染为全屏安全区自适应 `ScrollView`（自动处理 API 35+ 状态栏/导航栏 `WindowInsets`）；支持 `:theme(name)`、`:accent(hex)`、`:bg(hex)`、`:rebuild()` 链式调用 |
+| 页面生命周期回调 | 可选全局函数 `onPageCreate(activity)`、`onPageResume()`、`onPageDestroy()`；即使仅写顶层 `Ui.Page(...)` 也可直接挂载 |
+| 跨进程配置同步 (`Ui.state`) | 模块进程写入 `XposedService.getRemotePreferences("splyra_ui_state")`；目标进程内的 `main.lua` 通过相同 `persistKey` 自动经 `XposedInterface.getRemotePreferences` 读取最新设置（无服务或只读异常时安全回退到本地 `SharedPreferences`） |
+
 ---
 
 ## 10. Dex 模块 (`require("Dex")` / `Java.dex`)
@@ -991,6 +1023,10 @@ end)
 - **Stub 壳放置与查找顺序**：纯脚本用户拿到发布页分发的 `Splyra-stub-*.apk` 后，只需将其放到全局 **`~/.splyra/stub/`**（或单项目的 `<project>/.splyra/stub/`）即可直接运行 `./splyra build`（无需源码仓库、JDK 或 Gradle）；CLI 按 `--stub` ➔ `SPLYRA_STUB_APK` ➔ `<project>/.splyra/stub/` ➔ `~/.splyra/stub/` ➔ 仓库 `app/release/` 依次查找。
 - **自动按需瘦身 (`dexkit`)**：默认 `"auto"` 扫描 `src/**/*.lua`；仅当脚本显式调用 `require("Dex")` 或 `Java.dex` 时才保留 `libdexkit.so`，否则自动裁剪以减小包体积（若仅使用离线描述符或需强制开关，可用 `--dexkit` / `--no-dexkit` 或在 `splyra.json` 配置 `build.dexkit`）。
 - **Standalone 安全隔离**：打包后的独立模块内嵌只读 `assets/splyra_code.sly` / `assets/splyra_res.sly`（通过 `mmap` 零拷贝挂载），默认锁定内置加载源（不回退外部 `RemoteFile` / `/sdcard/Android/media` / `/data/local/tmp`）、默认关闭 `@splyra_repl` 调试套接字与持久化落盘日志（可按需加 `--debug-repl` / `--session-log` 开启）。
+- **混合设置页与桌面图标开关**：
+  - 支持 `--page <path>`（或在 `splyra.json` 配置 `"page"`，或按约定放置 `src/page.lua`）启用自定义 `Ui.Page` 设置页；传 `--no-page` 或 `--page ""` 可强制剥离自定义设置页并回退纯原生信息页。未配置时默认以纯原生详情页零延迟展示激活状态与作用域。
+  - 默认隐藏桌面图标（仅从 LSPosed 模块设置打开），可通过 `--launcher-icon` / `splyra.json` 中 `launcherIcon: true` 启用 `<activity-alias>` 桌面入口，或 `--no-launcher-icon` 显式关闭。
+  - CLI 会自动将 Manifest 中 `<provider>` 的 authority 从 `com.kulipai.splyra.stub.placeholder.XposedService` 改写为 `<id>.XposedService`，确保多个独立模块同时安装零冲突且均可使用 `RemotePreferences`。
 - **4 级签名密钥优先级**（格式兼容 `keystore.properties`）：
   1. CLI 显式指定：`--keystore-props <file>` 或 `--keystore <jks> --ks-alias <alias> --ks-pass <pass|env:VAR|file:PATH>`
   2. 项目目录 `<project>/keystore.properties`（或 `splyra.json` 中 `signing.keystoreProperties`）

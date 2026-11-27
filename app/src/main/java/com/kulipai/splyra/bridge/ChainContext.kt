@@ -79,7 +79,22 @@ internal object JavaHooker {
 
     private fun requireXposed(): XposedInterface {
         return xposed ?: throw IllegalStateException(
-            "LibXposed API 102 runtime is not attached (XposedModule not initialized)"
+            "LibXposed API 102 runtime is not attached (hooks are only available in hooked target processes, not in the module settings page)"
+        )
+    }
+
+    fun getRemotePreferences(name: String): android.content.SharedPreferences? {
+        return xposed?.getRemotePreferences(name)
+    }
+
+    fun xposedInfo(): Array<Any?>? {
+        val xp = xposed ?: return null
+        return arrayOf(
+            xp.apiVersion,
+            xp.frameworkName,
+            xp.frameworkVersion,
+            xp.frameworkVersionCode,
+            xp.frameworkProperties,
         )
     }
 
@@ -89,7 +104,7 @@ internal object JavaHooker {
         priority: Int,
         exceptionModeName: String?,
         hookTagId: String?,
-    ): XposedInterface.HookHandle {
+    ): Any {
         try {
             val xp = requireXposed()
             val builder = xp.hook(exec)
@@ -142,6 +157,14 @@ internal object JavaHooker {
                 ctx.invalidate()
             }
         }
+    }
+
+    fun unhook(handle: Any) {
+        (handle as XposedInterface.HookHandle).unhook()
+    }
+
+    fun replaceHookAny(handle: Any, newHookId: Long): Any {
+        return replaceHook(handle as XposedInterface.HookHandle, newHookId)
     }
 
     fun deoptimize(exec: Executable): Boolean {

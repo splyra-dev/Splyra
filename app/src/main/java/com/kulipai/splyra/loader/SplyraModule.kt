@@ -3,6 +3,7 @@ package com.kulipai.splyra.loader
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.kulipai.splyra.bridge.JavaBridge
+import com.kulipai.splyra.bridge.XposedLifecycleBridge
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
 import java.io.File
@@ -227,7 +228,7 @@ class SplyraModule : XposedModule() {
         try {
 
             System.loadLibrary("splyra")
-            JavaBridge.attachModule(this)
+            XposedLifecycleBridge.attachModule(this)
 
             // 0. Standalone 内嵌模式：锁死内置 .sly 资源与安全收口策略，不回退外部脚本
             if (tryStartEmbeddedStandalone(param.processName)) {
@@ -337,18 +338,18 @@ class SplyraModule : XposedModule() {
     override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
         super.onPackageLoaded(param)
         if (!engineStarted) return
-        JavaBridge.onPackageLoaded(param)
+        XposedLifecycleBridge.onPackageLoaded(param)
     }
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         super.onPackageReady(param)
         if (!engineStarted) return
-        JavaBridge.onPackageReady(param)
+        XposedLifecycleBridge.onPackageReady(param)
     }
 
     override fun onSystemServerStarting(param: XposedModuleInterface.SystemServerStartingParam) {
         super.onSystemServerStarting(param)
         if (!engineStarted) return
-        JavaBridge.onSystemServerStarting(param)
+        XposedLifecycleBridge.onSystemServerStarting(param)
     }
 }

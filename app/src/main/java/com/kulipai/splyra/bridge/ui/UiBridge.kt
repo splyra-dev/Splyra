@@ -11,18 +11,18 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.Keep
 import com.kulipai.splyra.bridge.JavaBridge
-import com.kulipai.splyra.bridge.JavaHooker
 import com.kulipai.splyra.bridge.LuaFunctionRef
-import io.github.libxposed.api.XposedInterface
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Splyra 悬浮窗管理器（通过 Java.use("com.kulipai.splyra.bridge.ui.UiBridge") 供 require("Ui") 调用）。
@@ -41,10 +41,6 @@ object UiBridge {
     private val overlays = ConcurrentHashMap<String, FloatingOverlay>()
     private val pendingReadyCallbacks = CopyOnWriteArrayList<LuaFunctionRef>()
 
-    private val volumeHookInstalled = AtomicBoolean(false)
-    private val baseFocusHooksInstalled = AtomicBoolean(false)
-    private val hookedFocusChangedClasses = ConcurrentHashMap<Class<*>, Boolean>()
-
     @Volatile
     private var volumeRescueEnabled = true
 
@@ -57,13 +53,15 @@ object UiBridge {
     @Volatile
     private var inputFocusActive = false
 
-    @Volatile
-    private var lastVolKeyCode = 0
+    internal fun isAntiFocusEnabled(): Boolean = antiFocusEnabled
 
-    @Volatile
-    private var lastVolKeyTimeMs = 0L
+    internal fun isVolumeRescueEnabled(): Boolean = volumeRescueEnabled
 
-    private const val DOUBLE_PRESS_WINDOW_MS = 450L
+    internal fun hasOverlays(): Boolean = overlays.isNotEmpty()
+
+    internal fun postRescueAllOnMain(act: Activity) {
+        mainHandler.post { rescueAllOnMain(act) }
+    }
 
     internal fun invokeLuaSafe(fn: LuaFunctionRef, methodName: String, args: Array<Any?>) {
         try {
@@ -99,69 +97,6 @@ object UiBridge {
 
     internal fun isWithinFocusShield(): Boolean {
         return inputFocusActive || SystemClock.uptimeMillis() <= focusShieldUntilMs
-    }
-
-    private fun ensureBaseFocusHooks() {
-        if (!baseFocusHooksInstalled.compareAndSet(false, true)) return
-        val xp = JavaHooker.xposed ?: return
-        try {
-            val mHasFocus = Activity::class.java.getDeclaredMethod("hasWindowFocus")
-            xp.hook(mHasFocus)
-                .setPriority(XposedInterface.PRIORITY_HIGHEST)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept { chain ->
-                    val orig = chain.proceed()
-                    if (orig == false && antiFocusEnabled && overlays.isNotEmpty() && isWithinFocusShield()) {
-                        val act = chain.thisObject as? Activity
-                        if (act != null && !act.isFinishing && !act.isDestroyed) {
-                            return@intercept true
-                        }
-                    }
-                    orig
-                }
-        } catch (t: Throwable) {
-            Log.w(TAG, "Hook Activity.hasWindowFocus failed: $t")
-        }
-    }
-
-    private fun ensureActivityFocusChangedHook(activity: Activity) {
-        if (!antiFocusEnabled) return
-        ensureBaseFocusHooks()
-        val xp = JavaHooker.xposed ?: return
-
-        // 找到具体声明 onWindowFocusChanged(boolean) 的最派生类，保证重写且未调 super 的宿主同样被保护
-        var cls: Class<*>? = activity.javaClass
-        while (cls != null) {
-            val targetMethod = try {
-                cls.getDeclaredMethod("onWindowFocusChanged", java.lang.Boolean.TYPE)
-            } catch (_: NoSuchMethodException) {
-                null
-            }
-            if (targetMethod != null) {
-                if (hookedFocusChangedClasses.putIfAbsent(cls, true) == null) {
-                    try {
-                        xp.hook(targetMethod)
-                            .setPriority(XposedInterface.PRIORITY_HIGHEST)
-                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                            .intercept { chain ->
-                                val hasFocus = chain.getArg(0) as? Boolean ?: true
-                                if (antiFocusEnabled && !hasFocus && overlays.isNotEmpty() && isWithinFocusShield()) {
-                                    val act = chain.thisObject as? Activity
-                                    if (act != null && !act.isFinishing && !act.isDestroyed) {
-                                        return@intercept null
-                                    }
-                                }
-                                chain.proceed()
-                            }
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "Hook ${cls.name}.onWindowFocusChanged failed: $t")
-                    }
-                }
-                break
-            }
-            if (cls == Activity::class.java) break
-            cls = cls.superclass
-        }
     }
 
     private fun findOverlayForView(view: View?): FloatingOverlay? {
@@ -203,43 +138,6 @@ object UiBridge {
         ov?.setInputEditing(anyView as? EditText, false)
     }
 
-    // ==================== 双击音量键急救重载 ====================
-
-    private fun ensureVolumeRescueHook() {
-        if (!volumeHookInstalled.compareAndSet(false, true)) return
-        val xp = JavaHooker.xposed ?: return
-        try {
-            val m = Activity::class.java.getDeclaredMethod("dispatchKeyEvent", KeyEvent::class.java)
-            xp.hook(m)
-                .setPriority(XposedInterface.PRIORITY_HIGHEST)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept { chain ->
-                    val act = chain.thisObject as? Activity
-                    val ev = chain.getArg(0) as? KeyEvent
-                    if (volumeRescueEnabled && act != null && ev != null &&
-                        ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0
-                    ) {
-                        val code = ev.keyCode
-                        if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
-                            val now = SystemClock.uptimeMillis()
-                            if (code == lastVolKeyCode && (now - lastVolKeyTimeMs) <= DOUBLE_PRESS_WINDOW_MS) {
-                                lastVolKeyTimeMs = 0L
-                                if (overlays.isNotEmpty()) {
-                                    mainHandler.post { rescueAllOnMain(act) }
-                                }
-                            } else {
-                                lastVolKeyCode = code
-                                lastVolKeyTimeMs = now
-                            }
-                        }
-                    }
-                    chain.proceed()
-                }
-        } catch (t: Throwable) {
-            Log.w(TAG, "Install volume-key rescue hook failed: $t")
-        }
-    }
-
     private fun rescueAllOnMain(act: Activity) {
         if (overlays.isEmpty()) return
         markFocusShield(1800L)
@@ -269,7 +167,10 @@ object UiBridge {
             }
             if (overlays.isEmpty()) return@post
             if (antiFocusEnabled) {
-                ensureActivityFocusChangedHook(activity)
+                try {
+                    UiXposedHooks.ensureActivityFocusChangedHook(activity)
+                } catch (_: Throwable) {
+                }
             }
             for (ov in overlays.values) {
                 if (ov !in existingBeforeCallbacks) continue
@@ -324,7 +225,12 @@ object UiBridge {
         antiFocusEnabled = enabled
         if (enabled) {
             JavaBridge.getTopActivity()?.let { act ->
-                mainHandler.post { ensureActivityFocusChangedHook(act) }
+                mainHandler.post {
+                    try {
+                        UiXposedHooks.ensureActivityFocusChangedHook(act)
+                    } catch (_: Throwable) {
+                    }
+                }
             }
         }
     }
@@ -358,11 +264,17 @@ object UiBridge {
         mountModeStr: String?,
     ): Any {
         if (volumeRescueEnabled) {
-            ensureVolumeRescueHook()
+            try {
+                UiXposedHooks.ensureVolumeRescueHook()
+            } catch (_: Throwable) {
+            }
         }
         val act = resolveActiveActivity()
         if (antiFocusEnabled) {
-            ensureActivityFocusChangedHook(act)
+            try {
+                UiXposedHooks.ensureActivityFocusChangedHook(act)
+            } catch (_: Throwable) {
+            }
         }
         val baseTheme = UiTheme.preset(themeName)
         val finalTheme = baseTheme.withOverrides(
@@ -451,14 +363,108 @@ object UiBridge {
         }
     }
 
+    private class PageHost(
+        val activity: Activity,
+        val theme: UiTheme,
+        val scrollView: ScrollView,
+        val content: LinearLayout,
+    )
+
+    @JvmStatic
+    fun createPage(
+        themeName: String?,
+        accentHex: String?,
+        bgHex: String?,
+    ): Any? {
+        val act = JavaBridge.getTopActivity()
+        if (act == null) {
+            Log.w(TAG, "Ui.Page: no attached Activity")
+            return null
+        }
+        val finalTheme = UiTheme.preset(themeName).withOverrides(
+            accentHex = accentHex,
+            bgHex = bgHex,
+            radiusDp = null,
+        )
+        val scroll = ScrollView(act).apply {
+            isFillViewport = true
+            setBackgroundColor(finalTheme.panelBg)
+            clipToPadding = false
+        }
+        val padH = dp(act, 16f)
+        val padTop = dp(act, 16f)
+        val padBottom = dp(act, 28f)
+        val content = LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padH, padTop, padH, padBottom)
+        }
+        scroll.addView(
+            content,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            scroll.setOnApplyWindowInsetsListener { v, insets ->
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            scroll.setOnApplyWindowInsetsListener { v, insets ->
+                @Suppress("DEPRECATION")
+                v.setPadding(
+                    insets.systemWindowInsetLeft,
+                    insets.systemWindowInsetTop,
+                    insets.systemWindowInsetRight,
+                    insets.systemWindowInsetBottom,
+                )
+                insets
+            }
+        }
+        return PageHost(act, finalTheme, scroll, content)
+    }
+
+    @JvmStatic
+    fun getPageBody(pageObj: Any): ViewGroup {
+        return (pageObj as PageHost).content
+    }
+
+    @JvmStatic
+    fun mountPage(pageObj: Any) {
+        val page = pageObj as PageHost
+        val attach = Runnable {
+            if (page.activity.isFinishing || page.activity.isDestroyed) return@Runnable
+            page.activity.window?.apply {
+                statusBarColor = page.theme.panelBg
+                navigationBarColor = page.theme.panelBg
+            }
+            page.activity.setContentView(page.scrollView)
+            page.scrollView.requestApplyInsets()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            attach.run()
+        } else {
+            page.activity.runOnUiThread(attach)
+        }
+    }
+
     // ==================== 控件工厂与异步安全更新 ====================
 
     private fun ctxOf(ovObj: Any?): Context {
-        return (ovObj as? FloatingOverlay)?.uiContext ?: resolveWidgetContext()
+        return (ovObj as? FloatingOverlay)?.uiContext
+            ?: (ovObj as? PageHost)?.activity
+            ?: resolveWidgetContext()
     }
 
     private fun themeOf(ovObj: Any?): UiTheme {
-        return (ovObj as? FloatingOverlay)?.theme ?: UiTheme.preset("dark")
+        return (ovObj as? FloatingOverlay)?.theme
+            ?: (ovObj as? PageHost)?.theme
+            ?: UiTheme.preset("dark")
     }
 
     @JvmStatic
@@ -669,14 +675,56 @@ object UiBridge {
 
     @JvmStatic
     fun loadPref(key: String): String? {
-        val ctx = JavaBridge.getApplication() ?: JavaBridge.getTopActivity() ?: return null
-        return ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(key, null)
+        val ctx = JavaBridge.getApplication() ?: JavaBridge.getTopActivity()
+        if (JavaBridge.isModuleUiMode()) {
+            // 模块自身设置页进程：优先读取本地持久化 SharedPreferences（同步绑定前/未激活同样可读），缺失时回退远端
+            val localVal = try {
+                ctx?.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)?.getString(key, null)
+            } catch (_: Throwable) {
+                null
+            }
+            if (localVal != null) return localVal
+            return try {
+                JavaBridge.getRemoteSharedPrefs(PREF_NAME)?.getString(key, null)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        // 目标宿主进程：优先读取框架同步下来的 RemotePreferences，缺失时回退本地私有存储
+        val remoteVal = try {
+            JavaBridge.getRemoteSharedPrefs(PREF_NAME)?.getString(key, null)
+        } catch (_: Throwable) {
+            null
+        }
+        if (remoteVal != null) return remoteVal
+        return try {
+            ctx?.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)?.getString(key, null)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     @JvmStatic
     fun savePref(key: String, encoded: String) {
-        val ctx = JavaBridge.getApplication() ?: JavaBridge.getTopActivity() ?: return
-        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putString(key, encoded).apply()
+        val ctx = JavaBridge.getApplication() ?: JavaBridge.getTopActivity()
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(key, encoded)
+                    .apply()
+            } catch (_: Throwable) {
+            }
+        }
+        if (JavaBridge.isModuleUiMode()) {
+            try {
+                JavaBridge.getRemoteSharedPrefs(PREF_NAME)
+                    ?.edit()
+                    ?.putString(key, encoded)
+                    ?.apply()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     @JvmStatic

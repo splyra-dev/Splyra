@@ -1156,6 +1156,79 @@ const LUA_UI_SCRIPT =
     \\
     \\Ui.Window = Ui.Overlay
     \\
+    \\-- ==================== Ui.Page 全屏页面宿主 ====================
+    \\local PageMT = {}
+    \\PageMT.__index = PageMT
+    \\
+    \\function PageMT:theme(name)
+    \\    self._opts.theme = name
+    \\    return self
+    \\end
+    \\
+    \\function PageMT:accent(hex)
+    \\    self._opts.accent = hex
+    \\    return self
+    \\end
+    \\
+    \\function PageMT:bg(hex)
+    \\    self._opts.bg = hex
+    \\    return self
+    \\end
+    \\
+    \\function PageMT:_mountNow()
+    \\    if self._destroyed then return end
+    \\    local bridge = getBridge()
+    \\    local page = bridge.createPage(self._opts.theme, self._opts.accent, self._opts.bg)
+    \\    if not page then return end
+    \\    self._page = page
+    \\    local body = bridge.getPageBody(page)
+    \\    local prevOv = currentOverlay
+    \\    currentOverlay = page
+    \\    local ok, err = xpcall(function()
+    \\        withParent(body, self._builder)
+    \\    end, debug.traceback)
+    \\    currentOverlay = prevOv
+    \\    if not ok then
+    \\        Log.e("Ui.Page build error:", err)
+    \\    end
+    \\    bridge.mountPage(page)
+    \\end
+    \\
+    \\function PageMT:rebuild()
+    \\    if self._destroyed then return self end
+    \\    if Ui._bridgeOverride then
+    \\        self:_mountNow()
+    \\    else
+    \\        Sys.onMain(function() self:_mountNow() end)
+    \\    end
+    \\    return self
+    \\end
+    \\
+    \\function Ui.Page(contentFn)
+    \\    assert(type(contentFn) == "function", "Ui.Page(contentFn) expects a function")
+    \\    local handle = setmetatable({
+    \\        _builder = contentFn,
+    \\        _opts = {
+    \\            theme = "dark",
+    \\            accent = nil,
+    \\            bg = nil,
+    \\        },
+    \\    }, PageMT)
+    \\    if Ui._bridgeOverride then
+    \\        handle:_mountNow()
+    \\    else
+    \\        local ok = Sys.onMain(function()
+    \\            handle:_mountNow()
+    \\        end)
+    \\        if not ok then
+    \\            Sys.setTimeout(150, function()
+    \\                Sys.onMain(function() handle:_mountNow() end)
+    \\            end)
+    \\        end
+    \\    end
+    \\    return handle
+    \\end
+    \\
     \\-- ==================== 顶层快捷工具 ====================
     \\
     \\function Ui.toast(msg)

@@ -637,7 +637,17 @@ fn luaTableToObjectArray(L: ?*lua.lua_State, env: [*c]jni.JNIEnv, tbl_idx: c_int
     const abs_idx = if (tbl_idx < 0) lua.lua_gettop(L) + tbl_idx + 1 else tbl_idx;
     if (!lua.lua_istable(L, abs_idx)) return null;
 
-    const len: jni.jsize = @intCast(lua.lua_objlen(L, abs_idx));
+    var len_i: usize = lua.lua_objlen(L, abs_idx);
+    lua.lua_getfield(L, abs_idx, "n");
+    if (lua.lua_isnumber(L, -1) != 0) {
+        const n_num = lua.lua_tointeger(L, -1);
+        if (n_num >= 0) {
+            len_i = @intCast(n_num);
+        }
+    }
+    lua.lua_pop(L, 1);
+
+    const len: jni.jsize = @intCast(len_i);
     const arr = env.*.*.NewObjectArray.?(env, len, g_cls_object, null) orelse return null;
     var i: jni.jsize = 0;
     while (i < len) : (i += 1) {
@@ -928,6 +938,25 @@ pub fn onNativeApplicationCreate(env: [*c]jni.JNIEnv, app: jni.jobject) void {
 
     _ = pushJavaGlobalRef(L, env, app);
     dispatchLifecycle(L, "onApplicationCreate", -1);
+}
+
+pub fn onNativePageEvent(env: [*c]jni.JNIEnv, event_name: [*:0]const u8, activity: jni.jobject) void {
+    lua_engine.lock();
+    defer lua_engine.unlock();
+
+    const L = lua_engine.getState() orelse return;
+    const top = lua.lua_gettop(L);
+    defer lua.lua_settop(L, top);
+
+    if (!hasGlobalFn(L, event_name)) return;
+    if (!ensureJavaModuleLoaded(L)) return;
+
+    if (activity != null) {
+        _ = pushJavaGlobalRef(L, env, activity);
+    } else {
+        lua.lua_pushnil(L);
+    }
+    dispatchLifecycle(L, event_name, -1);
 }
 
 // ==================== Lua C 绑定原语 ====================
@@ -2322,8 +2351,8 @@ const LUA_JAVA_OO_SCRIPT =
     \\
     \\function __SPLYRA_JAVA_ON_LIFECYCLE(eventName, rawParam)
     \\    local param = rawParam
-    \\    if eventName == "onApplicationCreate" then
-    \\        param = wrapResult(rawParam)
+    \\    if eventName == "onApplicationCreate" or eventName == "onPageCreate" or eventName == "onPageResume" or eventName == "onPageDestroy" then
+    \\        param = rawParam ~= nil and wrapResult(rawParam) or nil
     \\    elseif type(rawParam) == "table" then
     \\        param = {}
     \\        for k, v in pairs(rawParam) do
@@ -2552,12 +2581,12 @@ const LUA_JAVA_OO_SCRIPT =
     \\    if #execs == 1 then
     \\        local d = describeExecCached(execs[1])
     \\        if not d.isStatic and not d.isConstructor then
-    \\            local args = {}
+    \\            local args = { n = n > 0 and (n - 1) or 0 }
     \\            for i = 2, n do args[i - 1] = select(i, ...) end
     \\            assert(firstArg ~= nil, "调用 Java 实例方法需要传入目标实例作为首参或直接用 instance." .. self._name .. "(...)")
     \\            return wrapResult(Java._invokeExact(execs[1], firstArg, args))
     \\        end
-    \\        local args = {}
+    \\        local args = { n = n }
     \\        for i = 1, n do args[i] = select(i, ...) end
     \\        return wrapResult(Java._invokeExact(execs[1], nil, args))
     \\    end
@@ -2565,16 +2594,16 @@ const LUA_JAVA_OO_SCRIPT =
     \\    if owner and #execs > 0 then
     \\        local d = describeExecCached(execs[1])
     \\        if d.isConstructor then
-    \\            local args = {}
+    \\            local args = { n = n }
     \\            for i = 1, n do args[i] = select(i, ...) end
     \\            return wrapInstance(Java._newInstance(owner._ref, args))
     \\        elseif not d.isStatic then
-    \\            local args = {}
+    \\            local args = { n = n > 0 and (n - 1) or 0 }
     \\            for i = 2, n do args[i - 1] = select(i, ...) end
     \\            assert(firstArg ~= nil, "调用 Java 实例方法需要传入目标实例作为首参或直接用 instance." .. self._name .. "(...)")
     \\            return wrapResult(Java._invokeMethod(firstArg, owner._ref, self._name, args, false))
     \\        end
-    \\        local args = {}
+    \\        local args = { n = n }
     \\        for i = 1, n do args[i] = select(i, ...) end
     \\        return wrapResult(Java._invokeMethod(nil, owner._ref, self._name, args, true))
     \\    end
@@ -2810,7 +2839,9 @@ const LUA_JAVA_OO_SCRIPT =
     \\end
     \\
     \\function ClassMT:__call(...)
-    \\    local args = { ... }
+    \\    local n = select("#", ...)
+    \\    local args = { n = n }
+    \\    for i = 1, n do args[i] = select(i, ...) end
     \\    -- Luaj++ 简写：若唯一参数是个不含 _ref 的表且匹配接口，或正常构造
     \\    return wrapInstance(Java._newInstance(self._ref, args))
     \\end
@@ -2955,7 +2986,7 @@ const LUA_JAVA_OO_SCRIPT =
     \\        return function(...)
     \\            local n = select("#", ...)
     \\            local a1 = select(1, ...)
-    \\            local args = {}
+    \\            local args = { n = n }
     \\            for i = 1, n do args[i] = select(i, ...) end
     \\            local ok, res = pcall(Java._invokeMethod, selfRef, clsRef, k, args, false)
     \\            if ok then
@@ -3019,7 +3050,7 @@ const LUA_JAVA_OO_SCRIPT =
     \\    -- 3. Luaj++ Setter 糖（btn.text = "hi" -> setText("hi")）
     \\    local setter = "set" .. capitalize(k)
     \\    if Java._hasMethod(clsRef, setter) then
-    \\        Java._invokeMethod(selfRef, clsRef, setter, { v }, false)
+    \\        Java._invokeMethod(selfRef, clsRef, setter, { v, n = 1 }, false)
     \\        return
     \\    end
     \\
@@ -3192,7 +3223,7 @@ const LUA_JAVA_OO_SCRIPT =
     \\    local ref = getRef(obj)
     \\    local clsRef = isCls and ref or Java._objectClass(ref)
     \\    local n = select("#", ...)
-    \\    local args = {}
+    \\    local args = { n = n }
     \\    for i = 1, n do args[i] = select(i, ...) end
     \\    return wrapResult(Java._invokeMethod(isCls and nil or ref, clsRef, name, args, isCls))
     \\end

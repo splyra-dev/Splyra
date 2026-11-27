@@ -11,9 +11,6 @@ import android.util.Log
 import androidx.annotation.Keep
 import dalvik.system.DexClassLoader
 import dalvik.system.InMemoryDexClassLoader
-import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface
 import java.io.File
 import java.lang.ref.WeakReference
 import java.lang.reflect.AnnotatedElement
@@ -55,7 +52,6 @@ object JavaBridge {
     @Volatile
     private var topActivityRef: WeakReference<Activity>? = null
 
-    private val lifecycleHooked = AtomicBoolean(false)
     private val logFileInitialized = AtomicBoolean(false)
     private const val MAX_LOG_FILES = 30
 
@@ -64,6 +60,9 @@ object JavaBridge {
 
     @Volatile
     var enableSessionLogFile = true
+
+    @Volatile
+    var remotePrefsResolver: ((String) -> android.content.SharedPreferences?)? = null
 
     private val regexCache = object : LinkedHashMap<String, Pattern>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pattern>?): Boolean = size > 128
@@ -106,63 +105,116 @@ object JavaBridge {
     @JvmStatic
     external fun nativeOnApplicationCreate(app: Application)
 
-    // ==================== 生命周期接入 ====================
+    @JvmStatic
+    private external fun nativeInvokeMainCallback(callbackId: Int)
 
     @JvmStatic
-    fun attachModule(module: XposedModule) {
-        JavaHooker.xposed = module
-        appClassLoader = Thread.currentThread().contextClassLoader ?: module.javaClass.classLoader
-        hookApplicationLifecycleViaXposed(module)
+    fun postMainCallback(callbackId: Int) {
+        val looper = android.os.Looper.getMainLooper()
+        if (looper != null) {
+            android.os.Handler(looper).post {
+                nativeInvokeMainCallback(callbackId)
+            }
+        }
     }
 
     @JvmStatic
-    fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
-        val defaultCl = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            param.defaultClassLoader
-        } else {
-            null
+    fun attachPageActivity(activity: Activity) {
+        topActivityRef = WeakReference(activity)
+        appClassLoader = activity.classLoader
+        cachedApplication = activity.application
+        cachedPackageName = activity.packageName
+        cachedAppInfo = activity.applicationInfo
+        packageReady = true
+    }
+
+    @JvmStatic
+    fun updateTopActivity(activity: Activity?) {
+        topActivityRef = if (activity != null) WeakReference(activity) else null
+    }
+
+    @JvmStatic
+    fun isModuleUiMode(): Boolean = remotePrefsResolver != null
+
+    @JvmStatic
+    fun getRemoteSharedPrefs(name: String): android.content.SharedPreferences? {
+        try {
+            remotePrefsResolver?.invoke(name)?.let { return it }
+        } catch (_: Throwable) {
         }
-        if (param.isFirstPackage) {
-            cachedPackageName = param.packageName
-            cachedAppInfo = param.applicationInfo
+        try {
+            JavaHooker.getRemotePreferences(name)?.let { return it }
+        } catch (_: Throwable) {
+        }
+        return null
+    }
+
+    @JvmStatic
+    fun getSharedPrefs(name: String): android.content.SharedPreferences? {
+        getRemoteSharedPrefs(name)?.let { return it }
+        val ctx = getApplication() ?: getTopActivity() ?: return null
+        return ctx.getSharedPreferences(name, android.content.Context.MODE_PRIVATE)
+    }
+
+    external fun nativeStartPageEngine(apkFd: Int, processName: String, activity: Activity): Boolean
+
+    external fun nativeStartPageEngineBytes(
+        codeBytes: ByteArray,
+        resBytes: ByteArray?,
+        processName: String,
+        activity: Activity,
+    ): Boolean
+
+    external fun nativeDispatchPageLifecycle(eventName: String, activity: Activity?)
+
+    // ==================== 生命周期接入 ====================
+
+    internal fun onModuleAttached(defaultLoader: ClassLoader?) {
+        appClassLoader = defaultLoader ?: Thread.currentThread().contextClassLoader
+    }
+
+    internal fun dispatchPackageLoaded(
+        packageName: String,
+        isFirstPackage: Boolean,
+        defaultCl: ClassLoader?,
+        appInfo: ApplicationInfo,
+    ) {
+        if (isFirstPackage) {
+            cachedPackageName = packageName
+            cachedAppInfo = appInfo
             if (defaultCl != null) {
                 appClassLoader = defaultCl
             }
         }
         try {
-            nativeOnPackageLoaded(param.packageName, param.isFirstPackage, defaultCl, param.applicationInfo)
+            nativeOnPackageLoaded(packageName, isFirstPackage, defaultCl, appInfo)
         } catch (e: UnsatisfiedLinkError) {
             Log.e(TAG, "onPackageLoaded failed: native JNI not bound (libsplyra.so failed to load?)", e)
         }
     }
 
-    @JvmStatic
-    fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
-        val loader = param.classLoader
-        val defaultCl = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            param.defaultClassLoader
-        } else {
-            null
-        }
-        val factory: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            param.appComponentFactory
-        } else {
-            null
-        }
-        if (param.isFirstPackage) {
+    internal fun dispatchPackageReady(
+        packageName: String,
+        isFirstPackage: Boolean,
+        loader: ClassLoader,
+        defaultCl: ClassLoader?,
+        appInfo: ApplicationInfo,
+        factory: Any?,
+    ) {
+        if (isFirstPackage) {
             appClassLoader = loader
-            cachedPackageName = param.packageName
-            cachedAppInfo = param.applicationInfo
+            cachedPackageName = packageName
+            cachedAppInfo = appInfo
             packageReady = true
         }
         tryResolveApplicationFallback()?.let { ensureActivityLifecycleTracker(it) }
         try {
             nativeOnPackageReady(
-                param.packageName,
-                param.isFirstPackage,
+                packageName,
+                isFirstPackage,
                 loader,
                 defaultCl,
-                param.applicationInfo,
+                appInfo,
                 factory,
             )
         } catch (e: UnsatisfiedLinkError) {
@@ -170,47 +222,27 @@ object JavaBridge {
         }
     }
 
-    @JvmStatic
-    fun onSystemServerStarting(param: XposedModuleInterface.SystemServerStartingParam) {
-        appClassLoader = param.classLoader
+    internal fun dispatchSystemServerStarting(loader: ClassLoader) {
+        appClassLoader = loader
         packageReady = true
         try {
-            nativeOnSystemServerStarting(param.classLoader)
+            nativeOnSystemServerStarting(loader)
         } catch (e: UnsatisfiedLinkError) {
             Log.e(TAG, "onSystemServerStarting failed: native JNI not bound (libsplyra.so failed to load?)", e)
+        }
+    }
+
+    internal fun dispatchApplicationCreate(app: Application) {
+        try {
+            nativeOnApplicationCreate(app)
+        } catch (e: UnsatisfiedLinkError) {
+            Log.e(TAG, "onApplicationCreate failed: native JNI not bound (libsplyra.so failed to load?)", e)
         }
     }
 
     @JvmStatic
     fun isPackageReady(): Boolean {
         return packageReady || cachedApplication != null
-    }
-
-    private fun hookApplicationLifecycleViaXposed(xp: XposedInterface) {
-        if (!lifecycleHooked.compareAndSet(false, true)) return
-        try {
-            val callAppCreate = Application::class.java.getDeclaredMethod("onCreate")
-            xp.hook(callAppCreate)
-                .setPriority(XposedInterface.PRIORITY_HIGHEST)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept { chain ->
-                    val app = chain.thisObject as? Application
-                    if (app != null) {
-                        ensureActivityLifecycleTracker(app)
-                    }
-                    val res = chain.proceed()
-                    if (app != null) {
-                        try {
-                            nativeOnApplicationCreate(app)
-                        } catch (e: UnsatisfiedLinkError) {
-                            Log.e(TAG, "onApplicationCreate failed: native JNI not bound (libsplyra.so failed to load?)", e)
-                        }
-                    }
-                    res
-                }
-        } catch (t: Throwable) {
-            Log.w(TAG, "Hook Application.onCreate fallback failed: $t")
-        }
     }
 
     internal fun ensureActivityLifecycleTracker(app: Application) {
@@ -468,6 +500,33 @@ object JavaBridge {
 
     // ==================== 类、方法、字段反射 ====================
 
+    private fun safeDeclaredMethods(cls: Class<*>): Array<Method> {
+        return try {
+            cls.declaredMethods
+        } catch (e: LinkageError) {
+            Log.w(TAG, "declaredMethods skipped for ${cls.name}: ${e.javaClass.simpleName}: ${e.message}")
+            emptyArray()
+        }
+    }
+
+    private fun safeDeclaredFields(cls: Class<*>): Array<Field> {
+        return try {
+            cls.declaredFields
+        } catch (e: LinkageError) {
+            Log.w(TAG, "declaredFields skipped for ${cls.name}: ${e.javaClass.simpleName}: ${e.message}")
+            emptyArray()
+        }
+    }
+
+    private fun safeDeclaredConstructors(cls: Class<*>): Array<Constructor<*>> {
+        return try {
+            cls.declaredConstructors
+        } catch (e: LinkageError) {
+            Log.w(TAG, "declaredConstructors skipped for ${cls.name}: ${e.javaClass.simpleName}: ${e.message}")
+            emptyArray()
+        }
+    }
+
     @JvmStatic
     fun findClass(name: String, loader: ClassLoader?): Class<*> {
         return TypeCodec.resolveClass(name, loader)
@@ -482,7 +541,7 @@ object JavaBridge {
     fun hasMethodNamed(cls: Class<*>, name: String): Boolean {
         var cur: Class<*>? = cls
         while (cur != null) {
-            for (m in cur.declaredMethods) {
+            for (m in safeDeclaredMethods(cur)) {
                 if (m.name == name) return true
             }
             cur = cur.superclass
@@ -520,7 +579,7 @@ object JavaBridge {
         staticFilter: Int,
     ): Array<Method> {
         val list = ArrayList<Method>()
-        for (m in cls.declaredMethods) {
+        for (m in safeDeclaredMethods(cls)) {
             if (nameFilter != null && m.name != nameFilter) continue
             if (paramCountFilter >= 0 && m.parameterCount != paramCountFilter) continue
             if (staticFilter >= 0) {
@@ -540,7 +599,7 @@ object JavaBridge {
 
     @JvmStatic
     fun getClassConstructors(cls: Class<*>): Array<Constructor<*>> {
-        val arr = cls.declaredConstructors
+        val arr = safeDeclaredConstructors(cls)
         for (c in arr) c.isAccessible = true
         return arr
     }
@@ -553,7 +612,7 @@ object JavaBridge {
         staticFilter: Int,
     ): Array<Field> {
         val list = ArrayList<Field>()
-        for (f in cls.declaredFields) {
+        for (f in safeDeclaredFields(cls)) {
             if (nameFilter != null && f.name != nameFilter) continue
             if (staticFilter >= 0) {
                 val isStat = Modifier.isStatic(f.modifiers)
@@ -623,16 +682,7 @@ object JavaBridge {
     fun getClassMethodsInScope(cls: Class<*>, scope: Int): Array<Method> {
         val list = ArrayList<Method>()
         for (c in collectClassHierarchy(cls, scope)) {
-            val declared = if (c === cls) {
-                c.declaredMethods
-            } else {
-                try {
-                    c.declaredMethods
-                } catch (_: LinkageError) {
-                    continue
-                }
-            }
-            for (m in declared) {
+            for (m in safeDeclaredMethods(c)) {
                 runCatching { m.isAccessible = true }
                 list.add(m)
             }
@@ -644,16 +694,7 @@ object JavaBridge {
     fun getClassFieldsInScope(cls: Class<*>, scope: Int): Array<Field> {
         val list = ArrayList<Field>()
         for (c in collectClassHierarchy(cls, scope)) {
-            val declared = if (c === cls) {
-                c.declaredFields
-            } else {
-                try {
-                    c.declaredFields
-                } catch (_: LinkageError) {
-                    continue
-                }
-            }
-            for (f in declared) {
+            for (f in safeDeclaredFields(c)) {
                 runCatching { f.isAccessible = true }
                 list.add(f)
             }
@@ -762,13 +803,14 @@ object JavaBridge {
             TypeCodec.resolveClass(typeNames[i], loader ?: cls.classLoader)
         }
         if (name == "\$init") {
-            for (c in cls.declaredConstructors) {
+            val ctors = safeDeclaredConstructors(cls)
+            for (c in ctors) {
                 if (c.parameterTypes.contentEquals(expected)) {
                     c.isAccessible = true
                     return c
                 }
             }
-            val avail = cls.declaredConstructors.joinToString("; ") { c ->
+            val avail = ctors.joinToString("; ") { c ->
                 c.parameterTypes.joinToString(", ") { it.simpleName }
             }
             throw NoSuchMethodException("Constructor ${cls.name}(${typeNames.joinToString(", ")}) not found. Available: [$avail]")
@@ -776,7 +818,7 @@ object JavaBridge {
 
         var cur: Class<*>? = cls
         while (cur != null) {
-            for (m in cur.declaredMethods) {
+            for (m in safeDeclaredMethods(cur)) {
                 if (m.name == name && m.parameterTypes.contentEquals(expected)) {
                     m.isAccessible = true
                     return m
@@ -794,7 +836,7 @@ object JavaBridge {
         val out = ArrayList<Method>()
         var cur: Class<*>? = cls
         while (cur != null) {
-            for (m in cur.declaredMethods) {
+            for (m in safeDeclaredMethods(cur)) {
                 if (m.name == name) {
                     m.isAccessible = true
                     out.add(m)
@@ -809,7 +851,7 @@ object JavaBridge {
     @JvmStatic
     fun newInstance(cls: Class<*>, rawArgs: Array<Any?>?): Any {
         val args = rawArgs ?: emptyArray()
-        val ctors = cls.declaredConstructors
+        val ctors = safeDeclaredConstructors(cls)
         var best: Constructor<*>? = null
         var bestScore = -1
         for (c in ctors) {
@@ -904,7 +946,7 @@ object JavaBridge {
         val seen = HashSet<String>()
         var cur: Class<*>? = target.javaClass
         while (cur != null && cur != Any::class.java) {
-            for (f in cur.declaredFields) {
+            for (f in safeDeclaredFields(cur)) {
                 if (Modifier.isStatic(f.modifiers)) continue
                 if (!seen.add(f.name)) continue
                 f.isAccessible = true
@@ -1072,14 +1114,11 @@ object JavaBridge {
 
     @JvmStatic
     fun xposedInfo(): Array<Any?>? {
-        val xp = JavaHooker.xposed ?: return null
-        return arrayOf(
-            xp.apiVersion,
-            xp.frameworkName,
-            xp.frameworkVersion,
-            xp.frameworkVersionCode,
-            xp.frameworkProperties,
-        )
+        return try {
+            JavaHooker.xposedInfo()
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     // ==================== Hook / Deoptimize / Origin ====================
@@ -1097,12 +1136,12 @@ object JavaBridge {
 
     @JvmStatic
     fun unhookHandle(handle: Any) {
-        (handle as XposedInterface.HookHandle).unhook()
+        JavaHooker.unhook(handle)
     }
 
     @JvmStatic
     fun replaceHookHandle(handle: Any, newHookId: Long): Any {
-        return JavaHooker.replaceHook(handle as XposedInterface.HookHandle, newHookId)
+        return JavaHooker.replaceHookAny(handle, newHookId)
     }
 
     @JvmStatic

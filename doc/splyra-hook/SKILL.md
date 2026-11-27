@@ -123,7 +123,7 @@ find /tmp/t_out/sources/com/example -name "*.java"
 | Dex 会话 / 版本感知缓存 | `Dex.with(fn)` / `Dex.cached(...)` | §10 |
 | 逆向自省与 Smali 反汇编 | `:info()`/`:summary()`/`:xrefs()`/`:smali()`/`:snippet()` | §10 |
 | JSON / 加解密 / 安全文件读写 | `Json` / `Crypto` / `Fs` / `Native.hookRegisterNatives` | §11 |
-| 悬浮窗 UI | `Ui.Overlay(...)` | §9 |
+| 悬浮窗 / 独立设置页 UI | `Ui.Overlay(...)` / `Ui.Page(...)` | §9 |
 
 ### Java Hook 最小模式
 
@@ -251,7 +251,7 @@ adb logcat -d -s Splyra | grep "\[mytest\]"
 ```bash
 ./splyra init my-mod                 # 创建项目模板 + LuaLS 类型补全 (.luarc.json)
 ./splyra -P ./my-mod [-p <pkg>]       # 打包项目为 .sly（支持 require 多文件与 Bundle.read/extract/loadDex/loadSo）
-./splyra build ./my-mod [--debug-sign] # 打包为独立 Xposed 模块 APK（加 --sly 仅出单文件包）
+./splyra build ./my-mod [--debug-sign] # 打包为独立 Xposed 模块 APK（支持 --page / --launcher-icon / --sly）
 ./splyra logs                         # 列出设备上所有应用的持久日志摘要
 ./splyra logs show -p <pkg> -n 100    # 查看最新一次会话日志末尾 100 行（支持 -g 过滤）
 ./splyra logs pull -p <pkg> --all     # 拉取全部会话日志到本地

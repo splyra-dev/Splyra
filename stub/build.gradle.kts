@@ -84,6 +84,7 @@ android {
 dependencies {
     compileOnly(libs.libxposed.api)
     compileOnly(libs.androidx.annotation)
+    implementation(libs.libxposed.service)
     implementation(libs.dexkit)
 }
 
@@ -184,10 +185,29 @@ tasks.register("buildStub") {
             for (desc in listOf(
                 "Class descriptor  : 'Lcom/kulipai/splyra/loader/SplyraModule;'",
                 "Class descriptor  : 'Lcom/kulipai/splyra/bridge/JavaBridge;'",
+                "Class descriptor  : 'Lcom/kulipai/splyra/bridge/XposedLifecycleBridge;'",
+                "Class descriptor  : 'Lcom/kulipai/splyra/bridge/ui/UiBridge;'",
+                "Class descriptor  : 'Lcom/kulipai/splyra/bridge/ui/UiXposedHooks;'",
+                "Class descriptor  : 'Lcom/kulipai/splyra/stub/StubApp;'",
                 "Class descriptor  : 'Lcom/kulipai/splyra/stub/StubInfoActivity;'",
+                "Class descriptor  : 'Lio/github/libxposed/service/XposedProvider;'",
             )) {
                 if (desc !in dexOut) {
                     throw GradleException("dexdump 未在 Stub DEX 中找到已编译类定义: $desc")
+                }
+            }
+            for (isolatedCls in listOf(
+                "Lcom/kulipai/splyra/bridge/JavaBridge;",
+                "Lcom/kulipai/splyra/bridge/ui/UiBridge;",
+            )) {
+                val marker = "Class descriptor  : '$isolatedCls'"
+                val section = dexOut.substringAfter(marker, "")
+                    .substringBefore("Class descriptor  : '")
+                if ("Lio/github/libxposed/api/" in section) {
+                    throw GradleException(
+                        "Stub DEX 类 $isolatedCls 仍直接引用 Lio/github/libxposed/api/，" +
+                            "在模块独立 UI 进程反射时会触发 NoClassDefFoundError！\n$section"
+                    )
                 }
             }
         }
@@ -201,8 +221,15 @@ tasks.register("buildStub") {
             if (rc != 0) {
                 throw GradleException("aapt2 dump AndroidManifest.xml 失败 ($rc):\n$dump")
             }
-            if (Regex("""E:\s+provider\s*\(""").containsMatchIn(dump)) {
-                throw GradleException("Stub APK 的 AndroidManifest.xml 含有 <provider>，会导致多模块安装冲突！\n$dump")
+            if ("com.kulipai.splyra.stub.LauncherAlias" !in dump) {
+                throw GradleException("Stub APK 的 AndroidManifest.xml 缺少 com.kulipai.splyra.stub.LauncherAlias！\n$dump")
+            }
+            val expectedAuthority = "com.kulipai.splyra.stub.placeholder.XposedService"
+            val providerBlocks = dump.split(Regex("""(?=\n\s*E:\s+provider\s*\()""")).drop(1)
+            if (providerBlocks.size != 1 || expectedAuthority !in providerBlocks[0]) {
+                throw GradleException(
+                    "Stub APK 的 AndroidManifest.xml 必须仅包含 $expectedAuthority Provider，防止多模块冲突！\n$dump"
+                )
             }
         }
 

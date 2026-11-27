@@ -2,6 +2,7 @@
   "standalone": true,
   "debugRepl": false,
   "sessionLog": false,
+  "launcherIcon": false,
   "name": "Splyra Standalone Stub",
   "author": "",
   "description": "Built with Splyra"

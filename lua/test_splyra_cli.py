@@ -3,6 +3,7 @@ import argparse
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import re
@@ -969,7 +970,9 @@ class SplyraCliTests(unittest.TestCase):
                     b"Lcom/kulipai/splyra/bridge/JavaBridge;",
                     b"Lcom/kulipai/splyra/bridge/ui/UiBridge;",
                     b"Lcom/kulipai/splyra/bridge/dex/DexBridge;",
+                    b"Lcom/kulipai/splyra/stub/StubApp;",
                     b"Lcom/kulipai/splyra/stub/StubInfoActivity;",
+                    b"Lio/github/libxposed/service/XposedProvider;",
                 ):
                     self.assertIn(cls_desc, dex_blob, f"Missing compiled class {cls_desc!r} in output APK DEX")
 
@@ -977,6 +980,14 @@ class SplyraCliTests(unittest.TestCase):
             if dexdump:
                 dex_info = subprocess.run([dexdump, out_apk], capture_output=True, text=True, check=True).stdout
                 self.assertIn("Class descriptor  : 'Lcom/kulipai/splyra/loader/SplyraModule;'", dex_info)
+                for isolated_cls in (
+                    "Lcom/kulipai/splyra/bridge/JavaBridge;",
+                    "Lcom/kulipai/splyra/bridge/ui/UiBridge;",
+                ):
+                    marker = f"Class descriptor  : '{isolated_cls}'"
+                    self.assertIn(marker, dex_info)
+                    section = dex_info.split(marker, 1)[1].split("Class descriptor  : '", 1)[0]
+                    self.assertNotIn("Lio/github/libxposed/api/", section, f"{isolated_cls} must stay decoupled from libxposed.api")
 
             badging = subprocess.run([aapt2, "dump", "badging", out_apk], capture_output=True, text=True, check=True).stdout
             self.assertIn("package: name='com.example.splyramod'", badging)
@@ -990,6 +1001,11 @@ class SplyraCliTests(unittest.TestCase):
                 capture_output=True, text=True, check=True,
             ).stdout
             self.assertIn(emoji_label, xmltree)
+            self.assertIn("com.example.splyramod.XposedService", xmltree)
+            self.assertNotIn("com.kulipai.splyra.stub.placeholder.XposedService", xmltree)
+            self.assertIn("com.kulipai.splyra.stub.LauncherAlias", xmltree)
+            alias_block = xmltree.split("com.kulipai.splyra.stub.LauncherAlias", 1)[1].split("E:", 1)[0]
+            self.assertIn("enabled(0x0101000e)=false", alias_block)
             res_dump = subprocess.run(
                 [aapt2, "dump", "resources", out_apk],
                 capture_output=True, text=True, check=True,
@@ -999,21 +1015,63 @@ class SplyraCliTests(unittest.TestCase):
             subprocess.run([zipalign, "-c", "-P", "16", "4", out_apk], check=True, capture_output=True)
             subprocess.run([apksigner, "verify", "--print-certs", out_apk], check=True, capture_output=True)
 
-            # Adding require("Dex") should keep libdexkit.so under dexkit="auto"
+            # Adding require("Dex") + src/page.lua + launcher_icon=True
             with open(os.path.join(proj, "src", "main.lua"), "a", encoding="utf-8") as f:
                 f.write('\nlocal Dex = require("Dex")\n')
+            with open(os.path.join(proj, "src", "page.lua"), "w", encoding="utf-8") as f:
+                f.write('local Ui = require("Ui")\nUi.Page(function()\n  Ui.Text("Hi")\nend)\n')
             out_apk2 = os.path.join(tmpd, "WithDex.apk")
             info2 = splyra.build_standalone_apk(proj, argparse.Namespace(
                 sly=False, output=out_apk2, ext=".apk", name="DexMod", id="com.example.dexmod",
                 ver="1.0.0", ver_code=1, desc=None, author=None, scope=None, icon=None,
                 luac=False, strip_debug=False, dexkit=None, debug_repl=False, session_log=False,
-                static_scope=False, stub=stubs[-1], unsigned=True, keystore_props=None,
+                static_scope=False, page=None, launcher_icon=True,
+                stub=stubs[-1], unsigned=True, keystore_props=None,
                 keystore=None, ks_alias=None, ks_pass=None, key_pass=None,
                 debug_sign=False, install=False,
             ))
             self.assertTrue(info2["dexkit"])
+            self.assertTrue(info2["launcherIcon"])
             with zipfile.ZipFile(out_apk2, "r") as zf2:
                 self.assertIn("lib/arm64-v8a/libdexkit.so", zf2.namelist())
+                with zipfile.ZipFile(__import__("io").BytesIO(zf2.read("assets/splyra_code.sly")), "r") as czf2:
+                    self.assertIn("src/page.lua", czf2.namelist())
+            xmltree2 = subprocess.run(
+                [aapt2, "dump", "xmltree", "--file", "AndroidManifest.xml", out_apk2],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertIn("com.example.dexmod.XposedService", xmltree2)
+            alias_block2 = xmltree2.split("com.kulipai.splyra.stub.LauncherAlias", 1)[1].split("E:", 1)[0]
+            self.assertIn("enabled(0x0101000e)=true", alias_block2)
+
+            # Explicit --no-page and --page "" should strip src/page.lua and splyra.json "page"
+            mf_path = os.path.join(proj, "splyra.json")
+            with open(mf_path, "r", encoding="utf-8") as f:
+                mf_data = json.load(f)
+            mf_data["page"] = "src/page.lua"
+            with open(mf_path, "w", encoding="utf-8") as f:
+                json.dump(mf_data, f)
+
+            for label_tag, extra_kw in (
+                ("NoPageFlag", {"page": None, "no_page": True}),
+                ("EmptyPageArg", {"page": "", "no_page": False}),
+            ):
+                out_np = os.path.join(tmpd, f"{label_tag}.apk")
+                info_np = splyra.build_standalone_apk(proj, argparse.Namespace(
+                    sly=False, output=out_np, ext=".apk", name=label_tag, id=f"com.example.{label_tag.lower()}",
+                    ver="1.0.0", ver_code=1, desc=None, author=None, scope=None, icon=None,
+                    luac=False, strip_debug=False, dexkit=False, debug_repl=False, session_log=False,
+                    static_scope=False, launcher_icon=False,
+                    stub=stubs[-1], unsigned=True, keystore_props=None,
+                    keystore=None, ks_alias=None, ks_pass=None, key_pass=None,
+                    debug_sign=False, install=False, **extra_kw,
+                ))
+                self.assertTrue(info_np["pageDisabled"])
+                with zipfile.ZipFile(out_np, "r") as zf_np:
+                    with zipfile.ZipFile(__import__("io").BytesIO(zf_np.read("assets/splyra_code.sly")), "r") as czf_np:
+                        self.assertNotIn("src/page.lua", czf_np.namelist())
+                        inner_mf = json.loads(czf_np.read("splyra.json").decode("utf-8"))
+                        self.assertNotIn("page", inner_mf)
 
 
 if __name__ == "__main__":

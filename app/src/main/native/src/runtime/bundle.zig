@@ -663,20 +663,19 @@ pub fn entryName() []const u8 {
     return g_entry_buf[0..g_entry_len];
 }
 
-fn extractJsonEntryField(json_bytes: []const u8) ?[]const u8 {
-    const key = "\"entry\"";
+fn extractJsonStringField(json_bytes: []const u8, key_quoted: []const u8) ?[]const u8 {
     var search_from: usize = 0;
-    while (std.mem.indexOfPos(u8, json_bytes, search_from, key)) |idx| {
-        var i = idx + key.len;
+    while (std.mem.indexOfPos(u8, json_bytes, search_from, key_quoted)) |idx| {
+        var i = idx + key_quoted.len;
         while (i < json_bytes.len and (json_bytes[i] == ' ' or json_bytes[i] == '\t' or json_bytes[i] == '\r' or json_bytes[i] == '\n')) : (i += 1) {}
         if (i >= json_bytes.len or json_bytes[i] != ':') {
-            search_from = idx + key.len;
+            search_from = idx + key_quoted.len;
             continue;
         }
         i += 1;
         while (i < json_bytes.len and (json_bytes[i] == ' ' or json_bytes[i] == '\t' or json_bytes[i] == '\r' or json_bytes[i] == '\n')) : (i += 1) {}
         if (i >= json_bytes.len or json_bytes[i] != '"') {
-            search_from = idx + key.len;
+            search_from = idx + key_quoted.len;
             continue;
         }
         i += 1;
@@ -701,13 +700,13 @@ fn setResolvedEntryName(name: []const u8) void {
     g_entry_len = n;
 }
 
-pub fn resolveEntryScript() ?Entry {
-    g_lock.lock();
-    defer g_lock.unlock();
-    const code = if (g_code) |*c| c else return null;
-
+fn findDeclaredOrFallback(
+    code: *const ZipArchive,
+    json_key: []const u8,
+    fallbacks: []const []const u8,
+) ?Entry {
     if (code.find("splyra.json")) |mf| {
-        if (extractJsonEntryField(mf.data)) |declared| {
+        if (extractJsonStringField(mf.data, json_key)) |declared| {
             if (std.mem.endsWith(u8, declared, ".lua")) {
                 var luac_buf: [260]u8 = undefined;
                 if (declared.len + 1 <= luac_buf.len) {
@@ -726,12 +725,6 @@ pub fn resolveEntryScript() ?Entry {
         }
     }
 
-    const fallbacks = [_][]const u8{
-        "src/main.luac",
-        "src/main.lua",
-        "main.luac",
-        "main.lua",
-    };
     for (fallbacks) |cand| {
         if (code.find(cand)) |e| {
             setResolvedEntryName(e.name);
@@ -739,6 +732,32 @@ pub fn resolveEntryScript() ?Entry {
         }
     }
     return null;
+}
+
+pub fn resolveEntryScript() ?Entry {
+    g_lock.lock();
+    defer g_lock.unlock();
+    const code = if (g_code) |*c| c else return null;
+    const fallbacks = [_][]const u8{
+        "src/main.luac",
+        "src/main.lua",
+        "main.luac",
+        "main.lua",
+    };
+    return findDeclaredOrFallback(code, "\"entry\"", &fallbacks);
+}
+
+pub fn resolvePageScript() ?Entry {
+    g_lock.lock();
+    defer g_lock.unlock();
+    const code = if (g_code) |*c| c else return null;
+    const fallbacks = [_][]const u8{
+        "src/page.luac",
+        "src/page.lua",
+        "page.luac",
+        "page.lua",
+    };
+    return findDeclaredOrFallback(code, "\"page\"", &fallbacks);
 }
 
 pub fn resolveLuaModule(mod_name: []const u8) ?Entry {
@@ -883,4 +902,24 @@ test "bundle ZipArchive parse, entry resolution, and module lookup" {
     try std.testing.expectEqualSlices(u8, code_zip, emb_code);
     try std.testing.expectEqualSlices(u8, res_zip, emb_res);
     try std.testing.expect(findStoredEntryInZip(mock_apk, "assets/missing.sly") == null);
+    try std.testing.expect(resolvePageScript() == null);
+
+    // 测试 "page" 声明与 src/page.lua 回退解析
+    const page_zip_decl = try buildTestStoreZip(alloc, &.{
+        .{ .name = "splyra.json", .data = "{\"name\":\"demo\",\"page\":\"src/ui/home.lua\"}" },
+        .{ .name = "src/ui/home.lua", .data = "return 'custom_page'" },
+        .{ .name = "src/page.lua", .data = "return 'fallback_page'" },
+    });
+    defer alloc.free(page_zip_decl);
+    try std.testing.expect(mountBytes(page_zip_decl, null));
+    const page_decl = resolvePageScript() orelse return error.MissingDeclaredPage;
+    try std.testing.expectEqualStrings("src/ui/home.lua", page_decl.name);
+
+    const page_zip_fb = try buildTestStoreZip(alloc, &.{
+        .{ .name = "src/page.lua", .data = "return 'fallback_page'" },
+    });
+    defer alloc.free(page_zip_fb);
+    try std.testing.expect(mountBytes(page_zip_fb, null));
+    const page_fb = resolvePageScript() orelse return error.MissingFallbackPage;
+    try std.testing.expectEqualStrings("src/page.lua", page_fb.name);
 }

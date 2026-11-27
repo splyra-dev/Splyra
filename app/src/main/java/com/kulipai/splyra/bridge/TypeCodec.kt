@@ -145,14 +145,22 @@ internal object TypeCodec {
      */
     fun matchScore(paramTypes: Array<Class<*>>, isVarArgs: Boolean, args: Array<Any?>): Int {
         if (!isVarArgs) {
-            if (paramTypes.size != args.size) return -1
+            if (args.size > paramTypes.size) return -1
             var total = 0
-            for (i in paramTypes.indices) {
+            for (i in args.indices) {
                 val s = singleMatchScore(paramTypes[i], args[i])
                 if (s < 0) return -1
                 total += s
             }
-            return total
+            if (args.size == paramTypes.size) {
+                return 1_000_000 + total
+            }
+            var missing = 0
+            for (i in args.size until paramTypes.size) {
+                if (paramTypes[i].isPrimitive) return -1
+                missing++
+            }
+            return (total - missing * 50).coerceAtLeast(0)
         }
 
         val fixedCount = paramTypes.size - 1
@@ -166,7 +174,7 @@ internal object TypeCodec {
 
         // 最后一个可变参数既可以直接传匹配数组，也可以传 0..N 个离散元素
         if (args.size == paramTypes.size && args[fixedCount] != null && paramTypes[fixedCount].isInstance(args[fixedCount])) {
-            return total + 50
+            return 500_000 + total + 50
         }
         val varComp = paramTypes[fixedCount].componentType ?: return -1
         for (i in fixedCount until args.size) {
@@ -174,7 +182,7 @@ internal object TypeCodec {
             if (s < 0) return -1
             total += s
         }
-        return total - 1 // 略低于非 varargs 精确签名
+        return 500_000 + total - 1 // 略低于非 varargs 精确签名
     }
 
     private fun singleMatchScore(target: Class<*>, arg: Any?): Int {
@@ -325,9 +333,20 @@ internal object TypeCodec {
 
     fun coerceArgs(paramTypes: Array<Class<*>>, isVarArgs: Boolean, rawArgs: Array<Any?>): Array<Any?> {
         if (!isVarArgs) {
+            if (rawArgs.size > paramTypes.size) {
+                throw IllegalArgumentException("Too many arguments: expected ${paramTypes.size}, got ${rawArgs.size}")
+            }
             val out = arrayOfNulls<Any?>(paramTypes.size)
             for (i in paramTypes.indices) {
-                out[i] = coerceValue(rawArgs[i], paramTypes[i])
+                if (i < rawArgs.size) {
+                    out[i] = coerceValue(rawArgs[i], paramTypes[i])
+                } else if (!paramTypes[i].isPrimitive) {
+                    out[i] = null
+                } else {
+                    throw IllegalArgumentException(
+                        "Missing required primitive argument #$i (${paramTypes[i].simpleName}); expected ${paramTypes.size}, got ${rawArgs.size}"
+                    )
+                }
             }
             return out
         }
@@ -335,7 +354,15 @@ internal object TypeCodec {
         val fixedCount = paramTypes.size - 1
         val out = arrayOfNulls<Any?>(paramTypes.size)
         for (i in 0 until fixedCount) {
-            out[i] = coerceValue(rawArgs[i], paramTypes[i])
+            if (i < rawArgs.size) {
+                out[i] = coerceValue(rawArgs[i], paramTypes[i])
+            } else if (!paramTypes[i].isPrimitive) {
+                out[i] = null
+            } else {
+                throw IllegalArgumentException(
+                    "Missing required primitive argument #$i (${paramTypes[i].simpleName}); expected at least $fixedCount, got ${rawArgs.size}"
+                )
+            }
         }
 
         if (rawArgs.size == paramTypes.size && rawArgs[fixedCount] != null && paramTypes[fixedCount].isInstance(rawArgs[fixedCount])) {
@@ -344,7 +371,7 @@ internal object TypeCodec {
         }
 
         val comp = paramTypes[fixedCount].componentType ?: Any::class.java
-        val varLen = rawArgs.size - fixedCount
+        val varLen = (rawArgs.size - fixedCount).coerceAtLeast(0)
         val varArr = JArray.newInstance(comp, varLen)
         for (i in 0 until varLen) {
             JArray.set(varArr, i, coerceValue(rawArgs[fixedCount + i], comp))

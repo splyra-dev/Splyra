@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <application
+        android:name="com.kulipai.splyra.stub.StubApp"
         android:allowBackup="false"
         android:description="@string/stub_desc"
         android:icon="@mipmap/ic_launcher"
@@ -10,12 +11,24 @@
         <activity
             android:name="com.kulipai.splyra.stub.StubInfoActivity"
             android:exported="true"
-            android:theme="@android:style/Theme.DeviceDefault.DayNight">
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS" />
             </intent-filter>
         </activity>
+
+        <activity-alias
+            android:name="com.kulipai.splyra.stub.LauncherAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:label="__SPLYRA_APP_LABEL__"
+            android:targetActivity="com.kulipai.splyra.stub.StubInfoActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
 
     </application>
 

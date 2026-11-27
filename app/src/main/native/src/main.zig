@@ -67,12 +67,7 @@ fn initEngineLocked(
     return L;
 }
 
-fn runMountedBundleLocked(L: ?*lua.lua_State) void {
-    const entry = bundle.resolveEntryScript() orelse {
-        log.e(TAG, "No entry script found inside .sly bundle (expected src/main.lua or manifest entry)", .{});
-        return;
-    };
-
+fn runBundleEntryLocked(L: ?*lua.lua_State, entry: bundle.Entry) void {
     var chunk_buf: [280:0]u8 = @splat(0);
     const copy_n = @min(entry.name.len, chunk_buf.len - 2);
     chunk_buf[0] = '@';
@@ -80,6 +75,14 @@ fn runMountedBundleLocked(L: ?*lua.lua_State) void {
     chunk_buf[1 + copy_n] = 0;
 
     lua_engine.runStartupScriptNamed(L, entry.data, @ptrCast(&chunk_buf));
+}
+
+fn runMountedBundleLocked(L: ?*lua.lua_State) void {
+    const entry = bundle.resolveEntryScript() orelse {
+        log.e(TAG, "No entry script found inside .sly bundle (expected src/main.lua or manifest entry)", .{});
+        return;
+    };
+    runBundleEntryLocked(L, entry);
 }
 
 fn nativeStartEngine(
@@ -143,6 +146,91 @@ fn nativeStartEngineEmbeddedApk(
     const L = initEngineLocked(env, thiz, process_name, enable_repl) orelse return 0;
     runMountedBundleLocked(L);
     return 1;
+}
+
+fn startPageAfterMountLocked(
+    env: [*c]jni.JNIEnv,
+    thiz: jni.jobject,
+    process_name: jni.jstring,
+    activity: jni.jobject,
+) jni.jboolean {
+    const entry = bundle.resolvePageScript() orelse {
+        bundle.unmountAll();
+        return 0;
+    };
+
+    {
+        lua_engine.lock();
+        defer lua_engine.unlock();
+
+        const L = initEngineLocked(env, thiz, process_name, false) orelse return 0;
+        runBundleEntryLocked(L, entry);
+    }
+    java_lib.onNativePageEvent(env, "onPageCreate", activity);
+    return 1;
+}
+
+fn nativeStartPageEngine(
+    env: [*c]jni.JNIEnv,
+    thiz: jni.jobject,
+    apk_fd: jni.jint,
+    process_name: jni.jstring,
+    activity: jni.jobject,
+) callconv(.c) jni.jboolean {
+    if (!bundle.mountEmbeddedFromApkFd(@intCast(apk_fd))) {
+        return 0;
+    }
+    return startPageAfterMountLocked(env, thiz, process_name, activity);
+}
+
+fn nativeStartPageEngineBytes(
+    env: [*c]jni.JNIEnv,
+    thiz: jni.jobject,
+    code_bytes: jni.jbyteArray,
+    res_bytes: jni.jbyteArray,
+    process_name: jni.jstring,
+    activity: jni.jobject,
+) callconv(.c) jni.jboolean {
+    if (code_bytes == null) return 0;
+    const code_len = env.*.*.GetArrayLength.?(env, code_bytes);
+    if (code_len <= 0) return 0;
+
+    const code_elems = env.*.*.GetByteArrayElements.?(env, code_bytes, null) orelse return 0;
+    defer env.*.*.ReleaseByteArrayElements.?(env, code_bytes, code_elems, 2);
+    const code_ptr: [*]const u8 = @ptrCast(code_elems);
+    const code_slice = code_ptr[0..@intCast(code_len)];
+
+    var res_elems: [*c]jni.jbyte = null;
+    var res_slice: ?[]const u8 = null;
+    if (res_bytes != null) {
+        const res_len = env.*.*.GetArrayLength.?(env, res_bytes);
+        if (res_len > 0) {
+            if (env.*.*.GetByteArrayElements.?(env, res_bytes, null)) |elems| {
+                res_elems = elems;
+                const res_ptr: [*]const u8 = @ptrCast(elems);
+                res_slice = res_ptr[0..@intCast(res_len)];
+            }
+        }
+    }
+    defer if (res_elems != null) env.*.*.ReleaseByteArrayElements.?(env, res_bytes, res_elems, 2);
+
+    if (!bundle.mountBytes(code_slice, res_slice)) {
+        return 0;
+    }
+    return startPageAfterMountLocked(env, thiz, process_name, activity);
+}
+
+fn nativeDispatchPageLifecycle(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    j_event: jni.jstring,
+    activity: jni.jobject,
+) callconv(.c) void {
+    _ = cls;
+    if (j_event == null) return;
+    const c_event = env.*.*.GetStringUTFChars.?(env, j_event, null) orelse return;
+    defer env.*.*.ReleaseStringUTFChars.?(env, j_event, c_event);
+    java_lib.onNativePageEvent(env, @ptrCast(c_event), activity);
 }
 
 fn nativeStartEngineBundleBytes(
@@ -379,6 +467,11 @@ const java_bridge_methods = [_]jni.JNINativeMethod{
         .fnPtr = @ptrCast(@constCast(&nativeInitLogFile)),
     },
     .{
+        .name = "nativeInvokeMainCallback",
+        .signature = "(I)V",
+        .fnPtr = @ptrCast(@constCast(&nativeInvokeMainCallback)),
+    },
+    .{
         .name = "nativeInvokeHook",
         .signature = "(JLcom/kulipai/splyra/bridge/ChainContext;)Ljava/lang/Object;",
         .fnPtr = @ptrCast(@constCast(&nativeInvokeHook)),
@@ -412,6 +505,21 @@ const java_bridge_methods = [_]jni.JNINativeMethod{
         .name = "nativeOnApplicationCreate",
         .signature = "(Landroid/app/Application;)V",
         .fnPtr = @ptrCast(@constCast(&nativeOnApplicationCreate)),
+    },
+    .{
+        .name = "nativeStartPageEngine",
+        .signature = "(ILjava/lang/String;Landroid/app/Activity;)Z",
+        .fnPtr = @ptrCast(@constCast(&nativeStartPageEngine)),
+    },
+    .{
+        .name = "nativeStartPageEngineBytes",
+        .signature = "([B[BLjava/lang/String;Landroid/app/Activity;)Z",
+        .fnPtr = @ptrCast(@constCast(&nativeStartPageEngineBytes)),
+    },
+    .{
+        .name = "nativeDispatchPageLifecycle",
+        .signature = "(Ljava/lang/String;Landroid/app/Activity;)V",
+        .fnPtr = @ptrCast(@constCast(&nativeDispatchPageLifecycle)),
     },
 };
 
@@ -480,16 +588,16 @@ export fn JNI_OnLoad(vm: [*c]jni.JavaVM, reserved: ?*anyopaque) callconv(.c) jni
     const splyra_res = registerClass(env, "com/kulipai/splyra/loader/SplyraModule", &splyra_module_methods);
     if (splyra_res == .failed) return jni.JNI_ERR;
 
-    if (splyra_res == .registered) {
-        if (registerClass(env, "com/kulipai/splyra/bridge/JavaBridge", &java_bridge_methods) != .registered) {
-            log.e(TAG, "JavaBridge registration failed", .{});
-            return jni.JNI_ERR;
-        }
+    const bridge_res = registerClass(env, "com/kulipai/splyra/bridge/JavaBridge", &java_bridge_methods);
+    if (bridge_res == .failed) return jni.JNI_ERR;
+    if (splyra_res == .registered and bridge_res != .registered) {
+        log.e(TAG, "JavaBridge registration failed", .{});
+        return jni.JNI_ERR;
     }
 
     if (splyra_res == .not_found or isSelfAppProcess()) {
         const main_res = registerClass(env, "com/kulipai/splyra/MainActivity", &main_activity_methods);
-        if (splyra_res == .not_found and main_res != .registered) {
+        if (splyra_res == .not_found and bridge_res != .registered and main_res != .registered) {
             log.e(TAG, "MainActivity registration failed", .{});
             return jni.JNI_ERR;
         }
