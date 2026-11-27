@@ -216,6 +216,54 @@ mod:call("add", "int (*)(int,int)", 1, 2)           -- 返回的是完整 Module
 
 > **改了脚本用 `-P` 重推后再 `eval`？** `-P` 同样会 `force-stop` 冷启动。只想热改一个文件时，直接对现成包里的模块 `require` 是拿不到新内容的——包在进程启动时已 `mmap` 固定，改完必须重推重启。
 
+### 独立模块设置页：`src/page.lua` + `Ui.Page`
+
+`./splyra build` 打的独立模块 APK，可以在 LSPosed「模块设置」里提供一个自定义界面：
+
+```bash
+./splyra build ./my-mod --name "我的模块" --id com.author.mymod --debug-sign
+```
+
+- 项目里有 `src/page.lua`（或 `splyra.json` 写 `"page"`）→ 打开设置页时启动 Lua 渲染 `Ui.Page`
+- 没有 → 零开销原生信息页（显示激活状态、模块信息、作用域目标「启动」按钮）
+- 想强制用原生页：`--no-page`，或 `--page ""`
+
+```lua
+-- src/page.lua
+local Ui = require("Ui")
+local Log = require("Log")
+
+local god
+
+function onPageCreate(activity)
+    god = Ui.state(false, "god_mode")     -- 带 persistKey 才会持久化
+    Ui.Page(function()
+        Ui.Text("模块设置"):textSize(20):bold(true)
+        Ui.Switch("无敌模式", god, function(on)
+            Log.i("settings", "god ->", on)
+        end)
+    end)                                   -- :theme/:accent/:bg 全部可省略
+end
+```
+
+| 回调 | 时机 |
+|---|---|
+| `onPageCreate(activity)` | 页面挂载前，拿 `activity`、初始化 `Ui.state` |
+| `onPageResume()` / `onPageDestroy()` | 前后台切换 / 销毁 |
+
+**页面进程能做什么**（已实测）：
+
+- `require("utils.helper")` —— 引用 `code.sly` 里其他 Lua 模块
+- `Bundle.loadDex("dex/x.dex")` + `Java.use(name, loader)` —— 加载资源包里的 DEX
+- `Bundle.loadSo("libx.so")` + `mod:call(...)` —— 加载资源包里的 SO
+- `Log` / `Sys` / `Json` / `Crypto` / `Fs` 与普通脚本一致
+
+**页面进程不能做什么**：它**不注入 Xposed Hook、不开 REPL**，所以 `Java.use(...):hook(...)`、`Native.hook`、`Il2Cpp` 都不可用。要在设置页改行为，用 `Ui.state` 写配置，由目标进程的 `main.lua` 读出来再 Hook。
+
+> `Ui.state` 在设置页写本地 `SharedPreferences`（即时落盘）并镜像到 RemotePreferences；目标进程用同一个 `persistKey` 读取。所以「设置页改开关 → 目标进程读到」是通的，但需要目标进程重新读一次（重启或由你的 `main.lua` 轮询）。
+
+细节见 `references/api.md` §9.4。
+
 ### 日志只认 Tag `Splyra`
 
 `print()` 和 `Log.i/w/e/d()` 全部输出到 Tag **`Splyra`**，不是你的自定义 tag：

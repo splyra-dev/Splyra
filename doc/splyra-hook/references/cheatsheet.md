@@ -73,9 +73,34 @@ function onPackageLoaded(param)    end   -- 默认 CL，脱壳
 function onPackageReady(param)     end   -- 最终 CL，Java Hook 主入口
 function onApplicationCreate(app)  end   -- 拿 Context / Ui
 function onPageCreate(activity)    end   -- 独立模块设置页（src/page.lua + Ui.Page）
+function onPageResume()            end   -- 设置页回到前台
+function onPageDestroy()           end   -- 设置页销毁
 ```
 
 `onPackageReady` 里不需要 `Java.perform`。
+
+## 独立模块设置页（src/page.lua）
+
+```lua
+local Ui = require("Ui")
+local sw
+function onPageCreate(activity)
+    sw = Ui.state(false, "my_sw")        -- 带 key 才持久化
+    Ui.Page(function()
+        Ui.Text("设置"):bold()
+        Ui.Switch("开关", sw, function(v) Log.i("ui", v) end)
+    end)                                  -- :theme/:accent/:bg 可全省略
+end
+```
+
+```bash
+./splyra build ./my-mod --debug-sign    # 打包独立模块
+./splyra build ./my-mod --no-page       # 强制原生信息页
+```
+
+页面进程**能**：`require` 包内模块、`Bundle.loadDex/loadSo`、`Log/Sys/Json/Crypto/Fs`。
+页面进程**不能**：`Java.use(...):hook()`、`Native.hook`、`Il2Cpp`（无注入环境）。
+设置页改行为 → `Ui.state` 写配置 → 目标进程 `main.lua` 读出来再 Hook。
 
 ## Java
 

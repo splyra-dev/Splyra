@@ -739,25 +739,64 @@ end
 
 ```lua
 -- src/page.lua
-local Ui = require("Ui")
+local Ui  = require("Ui")
+local Log = require("Log")
 
-Ui.Page(function()
-    local god = Ui.state(false, "god_mode")
-    local spd = Ui.state(1.0, "speed")
+local god, spd
 
-    Ui.Text("模块设置"):textSize(20):bold(true)
-    Ui.Card(function()
-        Ui.Switch("无敌模式", god)
-        Ui.Slider("倍速", spd, 0.5, 5.0, 0.5)
-    end)
-end):theme("dark"):accent("#58A6FF")
+function onPageCreate(activity)
+    -- persistKey 让状态跨进程/跨重启保留（详见下方「跨进程配置同步」）
+    god = Ui.state(false, "god_mode")
+    spd = Ui.state(1.0, "speed")
+
+    Ui.Page(function()
+        Ui.Text("模块设置"):textSize(20):bold(true)
+        Ui.Card(function()
+            -- 第三个参数是切换回调；省略也能渲染，但拿不到用户操作通知
+            Ui.Switch("无敌模式", god, function(on)
+                Log.i("settings", "god_mode ->", on)
+            end)
+            Ui.Slider("倍速", spd, 0.5, 5.0, 0.5, function(v)
+                Log.i("settings", "speed ->", v)
+            end)
+        end)
+    end):theme("dark"):accent("#58A6FF")
+end
 ```
+
+> `:theme()` / `:accent()` / `:bg()` 全部可省略，默认即 `theme="dark"`。页面顶层直接写 `Ui.Page(...)`（不定义 `onPageCreate`）同样可以挂载；定义 `onPageCreate(activity)` 是为了在挂载前初始化状态或拿到 `activity`。
 
 | 特性 / 方法 | 说明 |
 | :--- | :--- |
-| `Ui.Page(contentFn)` | 将控件树渲染为全屏安全区自适应 `ScrollView`（自动处理 API 35+ 状态栏/导航栏 `WindowInsets`）；支持 `:theme(name)`、`:accent(hex)`、`:bg(hex)`、`:rebuild()` 链式调用 |
+| `Ui.Page(contentFn)` | 将控件树渲染为全屏安全区自适应 `ScrollView`（自动处理 API 35+ 状态栏/导航栏 `WindowInsets`）；支持 `:theme(name)`、`:accent(hex)`、`:bg(hex)`、`:rebuild()` 链式调用。三个样式方法均可省略 |
 | 页面生命周期回调 | 可选全局函数 `onPageCreate(activity)`、`onPageResume()`、`onPageDestroy()`；即使仅写顶层 `Ui.Page(...)` 也可直接挂载 |
-| 跨进程配置同步 (`Ui.state`) | 模块进程写入 `XposedService.getRemotePreferences("splyra_ui_state")`；目标进程内的 `main.lua` 通过相同 `persistKey` 自动经 `XposedInterface.getRemotePreferences` 读取最新设置（无服务或只读异常时安全回退到本地 `SharedPreferences`） |
+| 跨进程配置同步 (`Ui.state`) | 模块设置页进程**先写本地** `SharedPreferences`（`splyra_ui_state.xml`，即时落盘），随后镜像写入 `XposedService.getRemotePreferences("splyra_ui_state")`；目标进程内的 `main.lua` 用相同 `persistKey` 读取时优先走框架同步的 RemotePreferences，缺失则回退本地。读取优先级按进程区分，避免 RemotePreferences 只读或未绑定服务时丢配置 |
+
+#### 页面进程内可用的能力
+
+页面脚本运行在**模块自身进程**，与注入目标进程的 `main.lua` 是两个不同的 LuaJIT 实例，但引擎模块注册完全一致。已实测可用：
+
+| 能力 | 说明 |
+| :--- | :--- |
+| `require("utils.helper")` | 从内嵌 `assets/splyra_code.sly` 按 `package.loaders` 解析包内其余 `.lua` / `.luac` 模块 |
+| `Bundle.loadDex("dex/xxx.dex")` | 从 `assets/splyra_res.sly` 释放到模块私有 `code_cache/splyra_bundle/<hash>/` 并用 `DexClassLoader` 加载，返回 `(ClassLoader, path)`；配合 `Java.use(name, loader)` 调用其中类 |
+| `Bundle.loadSo("libxxx.so")` | 按 `Sys.abi()` 匹配 `libs/<abi>/` 下的 `.so`，`0755` 释放后 `dlopen`，返回可 `:call` / `:hook` 的 `Module` 对象 |
+| `Log` / `Sys` / `Json` / `Crypto` / `Fs` | 与普通脚本一致，可直接使用 |
+
+```lua
+-- src/page.lua 中加载资源包内的 DEX / SO
+local Bundle = require("Bundle")
+local Java   = require("Java")
+
+local cl = Bundle.loadDex("dex/plugin.dex")   -- 找不到/加载失败会抛错，需容错请 pcall
+local Calc = Java.use("com.example.Calc", cl) -- 必须传入 loadDex 返回的 ClassLoader
+local mod  = Bundle.loadSo("libplugin.so")
+local r    = mod:call("add", "int32_t (*)(int32_t,int32_t)", 1, 2)
+```
+
+> **限制**：页面进程不注入 Xposed Hook，因此 `Java.use(...):hook(...)`、`Native.hook`、`Il2Cpp` 等需要注入环境的能力在设置页里不可用（调用会报错）。需要在设置页改行为时，通过 `Ui.state` 写配置，由目标进程的 `main.lua` 读取后执行 Hook。
+>
+> **不依赖 libxposed-api**：模块 UI 进程没有 LSPosed 注入的 ClassLoader，`UiBridge` / `JavaBridge` 已做类型隔离，不要在页面脚本里直接引用 `io.github.libxposed.api.*` 的类型。
 
 ---
 
