@@ -24,7 +24,7 @@ import zipfile
 from datetime import datetime
 from collections import deque
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 
 MODULE_PKG = "com.kulipai.splyra"
 RECEIVER = f"{MODULE_PKG}/.cli.CliReceiver"

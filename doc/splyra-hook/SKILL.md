@@ -3,7 +3,7 @@ name: splyra-hook
 description: Use this skill when writing or debugging Lua scripts for Splyra, an LSPosed-based Android dynamic hook framework driven by `./splyra` CLI over adb. Covers script lifecycle, Java/Native/Il2Cpp/Dex hook APIs, real-device test workflow, and log reading. Trigger when the user asks to hook an Android app method, dump dex members, patch native code, or run/test a `.lua` script on a connected device.
 metadata:
   author: splyra
-  version: 1.0.1
+  version: 1.1.0
   keywords:
   - Android
   - LSPosed
