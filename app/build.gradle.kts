@@ -141,13 +141,68 @@ dependencies {
 
 
 // ==================== Zig Native 自动 / 手动构建任务 ====================
+val splyraResolvedNdkDir: File? = run {
+    val lpFile = rootProject.file("local.properties")
+    val lpProps = Properties()
+    if (lpFile.isFile) {
+        lpFile.inputStream().use { lpProps.load(it) }
+    }
+    val directNdk = sequenceOf(
+        System.getenv("ANDROID_NDK_HOME"),
+        System.getenv("ANDROID_NDK_ROOT"),
+        lpProps.getProperty("ndk.dir"),
+    )
+        .filterNotNull()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .map { File(it) }
+        .firstOrNull { it.isDirectory }
+    if (directNdk != null) {
+        directNdk
+    } else {
+        sequenceOf(
+            lpProps.getProperty("sdk.dir"),
+            System.getenv("ANDROID_HOME"),
+            System.getenv("ANDROID_SDK_ROOT"),
+            System.getProperty("user.home")?.let { "$it/Android/Sdk" },
+        )
+            .filterNotNull()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { File(it, "ndk") }
+            .filter { it.isDirectory }
+            .flatMap { dir ->
+                dir.listFiles()?.filter { it.isDirectory }?.sortedByDescending { it.name }?.asSequence()
+                    ?: emptySequence()
+            }
+            .firstOrNull()
+    }
+}
+
 val buildZigNative = tasks.register<Exec>("buildZigNative") {
     group = "native"
     description = "Compile Zig native code into jniLibs"
 
     workingDir = file("src/main/native")
 
-    commandLine("zig", "build", "-Doptimize=ReleaseFast")
+    val zigCmd = buildList {
+        add("zig")
+        add("build")
+        add("-Doptimize=ReleaseFast")
+        if (splyraResolvedNdkDir != null) {
+            add("-Dndk=${splyraResolvedNdkDir.absolutePath}")
+            val clangParent = File(splyraResolvedNdkDir, "toolchains/llvm/prebuilt/linux-x86_64/lib/clang")
+            val clangVer = clangParent.listFiles()
+                ?.filter { it.isDirectory }
+                ?.sortedByDescending { it.name.toIntOrNull() ?: 0 }
+                ?.firstOrNull()
+                ?.name
+            if (!clangVer.isNullOrEmpty()) {
+                add("-Dndk_clang_ver=$clangVer")
+            }
+        }
+    }
+    commandLine(zigCmd)
 
     // 【核心：增量检测输入】只要 build.zig、splyra.map、libluajit.a 或 src 下任意 .zig/.h 文件变动，Gradle 就会触发重编
     inputs.file("src/main/native/build.zig")
@@ -226,7 +281,7 @@ val releaseApkDirs: List<File> = listOf(
 
 tasks.register("collectReleaseApk") {
     group = "release"
-    description = "把 release APK 复制为 app/release/Splyra-<版本>.apK 并校验签名"
+    description = "把 release APK 复制为 app/release/Splyra-<版本>.apk 并校验签名"
     dependsOn("assembleRelease")
 
     val versionNameText = splyraVersionName.removeSuffix("-dirty")
@@ -260,8 +315,7 @@ tasks.register("collectReleaseApk") {
             return@doLast
         }
         releaseOutDir.mkdirs()
-        // 后缀故意写成 .apK（大写 K）：QQ 传文件时不会把它识别为 apk 而自动改名/拦截
-        val finalApk = File(releaseOutDir, "Splyra-$versionNameText.apK")
+        val finalApk = File(releaseOutDir, "Splyra-$versionNameText.apk")
         apk.copyTo(finalApk, overwrite = true)
         println("🔐 签名成功：${finalApk.absolutePath}")
         println("📦 版本：$versionNameText  (versionCode=$versionCodeText)")
@@ -370,11 +424,29 @@ tasks.register<Zip>("packageSkill") {
     }
 }
 
+tasks.register<Zip>("packageLuaStubs") {
+    group = "release"
+    description = "单独打包 lua-stubs 为 splyra-lua-stubs-<版本>.zip"
+
+    val apkVersion = splyraVersionName.removeSuffix("-dirty")
+    archiveFileName.set("splyra-lua-stubs-$apkVersion.zip")
+    destinationDirectory.set(File(projectDir, "release"))
+    from(rootProject.file("lua-stubs")) {
+        exclude("**/.DS_Store", "**/*.swp")
+    }
+    into("lua-stubs")
+
+    doLast {
+        val zf = archiveFile.get().asFile
+        println("🧩 LuaLS Stubs 包：${zf.absolutePath} (${zf.length() / 1024} KB)")
+    }
+}
+
 // ==================== 一键发布 ====================
-// ./gradlew release  ->  只出签名 APK：app/release/Splyra-<版本>.apK
+// ./gradlew release  ->  只出签名 APK：app/release/Splyra-<版本>.apk
 // skill 与 APK 解耦，需要时单独跑：./gradlew packageSkill
 tasks.register("release") {
     group = "release"
-    description = "产出签名 APK 到 app/release/Splyra-<版本>.apK（skill 请单独跑 packageSkill）"
+    description = "产出签名 APK 到 app/release/Splyra-<版本>.apk（skill 请单独跑 packageSkill）"
     dependsOn("collectReleaseApk")
 }

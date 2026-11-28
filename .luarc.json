@@ -7,6 +7,7 @@
   "workspace.ignoreDir": [
     ".git",
     "app",
+    "stub",
     "build"
   ],
   "diagnostics.globals": [
@@ -16,7 +17,10 @@
     "onPackageReady",
     "onApplicationCreate",
     "onSystemServerStarting",
-    "onSubPackageReady"
+    "onSubPackageReady",
+    "onPageCreate",
+    "onPageResume",
+    "onPageDestroy"
   ],
   "diagnostics.disable": [
     "unused-local",

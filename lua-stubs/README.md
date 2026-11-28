@@ -9,7 +9,7 @@
 1. VS Code 安装扩展 **Lua**（作者 sumneko，即 LuaLS）
 2. 打开本仓库根目录（`.luarc.json` 自动生效）
 3. 打开 `lua-stubs/_example/example.lua`，把光标放到 `Java.` 后面按 `Ctrl+Space`
-4. 确认无误后，在任意 `lua/*.lua` 里写 `Java.` 都会有补全
+4. 确认无误后，在任意 `examples/*.lua` 里写 `Java.` 都会有补全
 
 > 改过 `.luarc.json` 或新增存根后，需要 **Reload Window**（LuaLS 只在启动时扫描一次库）。
 
@@ -137,7 +137,15 @@ print("缺失:", sorted(apis - cov) or "无")
 PY
 ```
 
-当前覆盖：Native 58/58、Sys 20/20、Log 13/13（均 100%）。
+当前覆盖：Native / Sys / Log 顶层成员全覆盖。
+
+> 该脚本只比对「导出名」，**无法发现 stub 声明了引擎里不存在的 API**。2026-11-27 就曾出现
+> `NativeAttachArgs:int/uint/float/double/ptr/setInt`、`NativePtr:add/sub/hexdump/toString`、
+> `NativePtr:scanAll`、`NativeAttachRetval:int/float/double/ptr` 等一批编造的成员。
+>
+> 这类错误已改用**真机探针**核对：在目标进程里对每个声明的方法做 `type(obj.method)` 与
+> `pcall(obj.method(...))`，与 stub 名单双向比对。修改 stub 后务必跑一次真机校验，不要只信
+> 上面的静态脚本。
 
 > 正则必须是 `Native\w*` 而不是 `Native|NativePtr|NativeModule`：`NativeAttachArgs` / `NativeAttachRetval` / `NativeHookHandle` 等方法簇的前缀各不相同，写成枚举会漏掉它们，从而误报「缺失」。
 

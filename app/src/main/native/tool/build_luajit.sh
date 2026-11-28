@@ -8,7 +8,17 @@ LUAJIT_SRC="$LUAJIT_DIR/src"
 LUAJIT_LIBS="$LUAJIT_DIR/libs"
 
 # 1. 寻找 NDK 路径
-NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-/home/kulipai/Android/Sdk/ndk/28.2.13676358}}"
+NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+if [ -z "$NDK" ]; then
+    SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+    if [ -d "$SDK_DIR/ndk" ]; then
+        NDK="$(find "$SDK_DIR/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1)"
+    fi
+fi
+if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+    echo "❌ 错误: 未找到 Android NDK！请设置 ANDROID_NDK_HOME 或 ANDROID_HOME。"
+    exit 1
+fi
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
 if [ ! -d "$TOOLCHAIN" ]; then

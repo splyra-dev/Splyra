@@ -1,0 +1,21 @@
+Splyra Third-Party Notices & Attributions
+=============================================
+
+This project incorporates or dynamically links the following open-source components:
+
+1. LibXposed API & Service (io.github.libxposed:api, io.github.libxposed:service)
+   License: Apache License, Version 2.0
+   Source:  https://github.com/libxposed
+
+2. LuaJIT (app/src/main/native/deps/LuaJIT)
+   License: MIT License (see app/src/main/native/deps/LuaJIT/COPYRIGHT)
+   Source:  https://luajit.org/
+
+3. DexKit (org.luckypray:dexkit)
+   License: GNU Lesser General Public License v3.0 (LGPL-3.0)
+   Usage:   Dynamically linked unmodified native library (libdexkit.so) & AAR
+   Source:  https://github.com/LuckyPray/DexKit
+
+4. AndroidX & Jetpack Compose Libraries
+   License: Apache License, Version 2.0
+   Source:  https://developer.android.com/jetpack/androidx

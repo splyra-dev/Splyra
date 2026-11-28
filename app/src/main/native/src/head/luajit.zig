@@ -1409,7 +1409,7 @@ pub const __BIONIC__ = @as(c_int, 1);
 pub const __BEGIN_DECLS = "";
 pub const __END_DECLS = "";
 pub const __strong_alias = @compileError("unable to translate C expr: unexpected token '__asm__'");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:53:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:53:9
 pub inline fn __BIONIC_CAST(_k: anytype, _t: anytype, _v: anytype) @TypeOf(_t(_v)) {
     _ = &_k;
     _ = &_t;
@@ -1422,13 +1422,13 @@ pub inline fn __BIONIC_ALIGN(__value: anytype, __alignment: anytype) @TypeOf(((_
     return ((__value + __alignment) - @as(c_int, 1)) & ~(__alignment - @as(c_int, 1));
 }
 pub const __BIONIC_COMPLICATED_NULLNESS = @compileError("unable to translate C expr: unexpected token '_Null_unspecified'");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:71:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:71:9
 pub inline fn __P(protos: anytype) @TypeOf(protos) {
     _ = &protos;
     return protos;
 }
 pub const __CONCAT1 = @compileError("unable to translate C expr: unexpected token '##'");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:83:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:83:9
 pub inline fn __CONCAT(x: anytype, y: anytype) @TypeOf(__CONCAT1(x, y)) {
     _ = &x;
     _ = &y;
@@ -1440,39 +1440,39 @@ pub inline fn ___CONCAT(x: anytype, y: anytype) @TypeOf(__CONCAT(x, y)) {
     return __CONCAT(x, y);
 }
 pub const __STRING = @compileError("unable to translate C expr: unexpected token ''");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:87:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:87:9
 pub inline fn ___STRING(x: anytype) @TypeOf(__STRING(x)) {
     _ = &x;
     return __STRING(x);
 }
 pub const __inline = @compileError("unable to translate C expr: unexpected token '__inline__'");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:95:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:95:9
 pub const __always_inline = @compileError("unable to translate macro: undefined identifier `__always_inline__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:97:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:97:9
 pub const __attribute_const__ = @compileError("unable to translate C expr: unexpected token '__attribute__'");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:98:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:98:9
 pub const __attribute_pure__ = @compileError("unable to translate macro: undefined identifier `__pure__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:99:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:99:9
 pub const __dead = @compileError("unable to translate macro: undefined identifier `__noreturn__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:100:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:100:9
 pub const __noreturn = @compileError("unable to translate macro: undefined identifier `__noreturn__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:101:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:101:9
 pub const __mallocfunc = @compileError("unable to translate macro: undefined identifier `__malloc__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:102:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:102:9
 pub const __packed = @compileError("unable to translate macro: undefined identifier `__packed__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:103:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:103:9
 pub const __returns_twice = @compileError("unable to translate macro: undefined identifier `__returns_twice__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:104:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:104:9
 pub const __unused = @compileError("unable to translate macro: undefined identifier `__unused__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:105:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:105:9
 pub const __used = @compileError("unable to translate macro: undefined identifier `__used__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:106:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:106:9
 pub const __printflike = @compileError("unable to translate macro: undefined identifier `__format__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:108:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:108:9
 pub const __scanflike = @compileError("unable to translate macro: undefined identifier `__format__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:109:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:109:9
 pub const __strftimelike = @compileError("unable to translate macro: undefined identifier `__format__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:110:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:110:9
 pub inline fn __predict_true(exp: anytype) @TypeOf(__builtin.expect(exp != @as(c_int, 0), @as(c_int, 1))) {
     _ = &exp;
     return __builtin.expect(exp != @as(c_int, 0), @as(c_int, 1));
@@ -1482,20 +1482,20 @@ pub inline fn __predict_false(exp: anytype) @TypeOf(__builtin.expect(exp != @as(
     return __builtin.expect(exp != @as(c_int, 0), @as(c_int, 0));
 }
 pub const __nodiscard = @compileError("unable to translate macro: undefined identifier `__warn_unused_result__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:143:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:143:9
 pub const __wur = __nodiscard;
 pub const __errorattr = @compileError("unable to translate macro: undefined identifier `__unavailable__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:146:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:146:9
 pub const __warnattr = @compileError("unable to translate macro: undefined identifier `__deprecated__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:147:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:147:9
 pub const __warnattr_real = @compileError("unable to translate macro: undefined identifier `__deprecated__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:148:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:148:9
 pub const __enable_if = @compileError("unable to translate macro: undefined identifier `__enable_if__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:149:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:149:9
 pub const __clang_error_if = @compileError("unable to translate macro: undefined identifier `__diagnose_if__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:150:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:150:9
 pub const __clang_warning_if = @compileError("unable to translate macro: undefined identifier `__diagnose_if__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:151:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:151:9
 pub inline fn __warnattr_strict(msg: anytype) void {
     _ = &msg;
     return;
@@ -1567,40 +1567,40 @@ pub inline fn __bos_dynamic_check_impl(bos_val: anytype, op: anytype, index: any
     return __bos_dynamic_check_impl_and(bos_val, op, index, @as(c_int, 1));
 }
 pub const __bos_trivially_ge = @compileError("unable to translate C expr: unexpected token '>='");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:300:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:300:9
 pub const __bos_trivially_gt = @compileError("unable to translate C expr: unexpected token '>'");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:301:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:301:9
 pub const __overloadable = @compileError("unable to translate macro: undefined identifier `__overloadable__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:307:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:307:9
 pub const __diagnose_as_builtin = @compileError("unable to translate macro: undefined identifier `__diagnose_as_builtin__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:309:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:309:9
 pub const __LIBC_HIDDEN__ = @compileError("unable to translate macro: undefined identifier `__visibility__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:312:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:312:9
 pub const __LIBC32_LEGACY_PUBLIC__ = @compileError("unable to translate macro: undefined identifier `__visibility__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:319:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:319:9
 pub const __RENAME = @compileError("unable to translate C expr: unexpected token '__asm__'");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/sys/cdefs.h:325:9
+// <ndk-sysroot>/usr/include/sys/cdefs.h:325:9
 pub inline fn __unsafe_check_mul_overflow(x: anytype, y: anytype) @TypeOf((__SIZE_TYPE__ - __helpers.div(@as(c_int, 1), x)) < y) {
     _ = &x;
     _ = &y;
     return (__SIZE_TYPE__ - __helpers.div(@as(c_int, 1), x)) < y;
 }
 pub const __BIONIC_AVAILABILITY = @compileError("unable to translate macro: undefined identifier `__availability__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/android/versioning.h:47:9
+// <ndk-sysroot>/usr/include/android/versioning.h:47:9
 pub const __BIONIC_AVAILABILITY_GUARD = @compileError("unable to translate macro: undefined identifier `__ANDROID_MIN_SDK_VERSION__`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/android/versioning.h:58:9
+// <ndk-sysroot>/usr/include/android/versioning.h:58:9
 pub const __INTRODUCED_IN = @compileError("unable to translate macro: undefined identifier `introduced`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/android/versioning.h:64:9
+// <ndk-sysroot>/usr/include/android/versioning.h:64:9
 pub const __DEPRECATED_IN = @compileError("unable to translate macro: undefined identifier `deprecated`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/android/versioning.h:67:9
+// <ndk-sysroot>/usr/include/android/versioning.h:67:9
 pub const __REMOVED_IN = @compileError("unable to translate macro: undefined identifier `obsoleted`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/android/versioning.h:68:9
+// <ndk-sysroot>/usr/include/android/versioning.h:68:9
 pub inline fn __INTRODUCED_IN_32(api_level: anytype) void {
     _ = &api_level;
     return;
 }
 pub const __INTRODUCED_IN_64 = @compileError("unable to translate macro: undefined identifier `introduced`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/android/versioning.h:81:9
+// <ndk-sysroot>/usr/include/android/versioning.h:81:9
 pub const __ANDROID_API_FUTURE__ = @as(c_int, 10000);
 pub const __ANDROID_API__ = __ANDROID_API_FUTURE__;
 pub const __ANDROID_API_G__ = @as(c_int, 9);
@@ -1802,9 +1802,9 @@ pub const _UAPI_LINUX_STDDEF_H = "";
 pub const __force = "";
 pub const __user = "";
 pub const __struct_group = @compileError("unable to translate macro: untranslatable usage of arg `TAG`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/linux/stddef.h:13:9
+// <ndk-sysroot>/usr/include/linux/stddef.h:13:9
 pub const __DECLARE_FLEX_ARRAY = @compileError("unable to translate macro: undefined identifier `__empty_`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/linux/stddef.h:17:9
+// <ndk-sysroot>/usr/include/linux/stddef.h:17:9
 pub inline fn __counted_by(m: anytype) void {
     _ = &m;
     return;
@@ -1823,11 +1823,11 @@ pub const __ASM_GENERIC_POSIX_TYPES_H = "";
 pub const __bitwise = "";
 pub const __bitwise__ = "";
 pub const __aligned_u64 = @compileError("unable to translate macro: undefined identifier `aligned`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/linux/types.h:26:9
+// <ndk-sysroot>/usr/include/linux/types.h:26:9
 pub const __aligned_be64 = @compileError("unable to translate macro: undefined identifier `aligned`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/linux/types.h:27:9
+// <ndk-sysroot>/usr/include/linux/types.h:27:9
 pub const __aligned_le64 = @compileError("unable to translate macro: undefined identifier `aligned`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/linux/types.h:28:9
+// <ndk-sysroot>/usr/include/linux/types.h:28:9
 pub const _SSIZE_T_DEFINED_ = "";
 pub const SEEK_SET = @as(c_int, 0);
 pub const SEEK_CUR = @as(c_int, 1);
@@ -1844,9 +1844,9 @@ pub const TMP_MAX = __helpers.promoteIntLiteral(c_int, 308915776, .decimal);
 pub const P_tmpdir = "/tmp/";
 pub const L_ctermid = @as(c_int, 1024);
 pub const fropen = @compileError("unable to translate macro: undefined identifier `funopen`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/stdio.h:337:9
+// <ndk-sysroot>/usr/include/stdio.h:337:9
 pub const fwopen = @compileError("unable to translate macro: undefined identifier `funopen`");
-// /home/kulipai/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/stdio.h:338:9
+// <ndk-sysroot>/usr/include/stdio.h:338:9
 pub const LUA_ERRFILE = LUA_ERRERR + @as(c_int, 1);
 pub const LUA_NOREF = -@as(c_int, 2);
 pub const LUA_REFNIL = -@as(c_int, 1);

@@ -71,13 +71,13 @@ APK 与 skill **分开发布**——APK 迭代频繁，skill 不必跟着重发�
 ./gradlew release
 ```
 
-只产出签名 APK 到 `app/release/Splyra-<版本>.apK`（后缀大写 K，避免 QQ 传文件时被改名）。
+只产出签名 APK 到 `app/release/Splyra-<版本>.apk`。
 `collectReleaseApk` 会用 `apksigner` 校验并打印：
 
 ```
-🔐 签名成功：.../app/release/Splyra-0.2.0+68d82e7.apK
+🔐 签名成功：.../app/release/Splyra-0.2.0+68d82e7.apk
 📦 版本：0.2.0+68d82e7  (versionCode=38)
-✅ 证书： CN=KuLiPai
+✅ 证书： CN=<Your Certificate>
 🔑 SHA-256：09c02bfe...
 ```
 
@@ -109,6 +109,8 @@ zip 内的副本，不回写源文件，因此不会弄脏 git 工作区：
 ./gradlew printVersion       # 只看版本号
 ./gradlew assembleRelease    # 只出未重命名的 APK（build/outputs/apk/release/）
 ./gradlew collectReleaseApk  # 出 APK 并重命名到 app/release/
+./gradlew buildStub          # 构建供 splyra build 使用的 Stub 壳 APK
+./gradlew packageLuaStubs    # 打包 lua-stubs LuaLS 类型定义压缩包
 ./gradlew assembleDebug      # 调试包
 ```
 
@@ -123,15 +125,16 @@ Zig 原生库由 `preBuild` 自动联动 `buildZigNative` 编译进 `src/main/jn
 ## 发布 checklist
 
 1. 提交所有改动（否则版本号会带 `-dirty`）
-2. 需要正式版本号时打 tag：`git tag v0.3.0`（HEAD 上的 `vX.Y.Z` tag 会成为 versionName 的基础版本）
-3. `./gradlew release` 产出 APK；检查输出里的 `🔐 / ✅ / 🔑` 三行确认签名
-4. 需要更新 skill 时另跑 `./gradlew packageSkill`（与 APK 发布互不依赖）
-5. 把产物发出去；skill 解压后顶层是 `splyra-hook/` 目录
+2. 通过多前缀 Git Tag 触发 GitHub Actions 独立发版（各产物互不干扰）：
+   - `git tag v0.3.0 && git push origin v0.3.0`：构建并发布 `Splyra-*.apk` + `Splyra-stub-*.apk` + `splyra-lua-stubs-*.zip`（`versioning.gradle.kts` 仅匹配 `v[0-9]*`，不会受前缀 Tag 干扰）
+   - `git tag cli-v1.0.2 && git push origin cli-v1.0.2`：单独发布 `splyra` CLI
+   - `git tag skill-v1.0.2 && git push origin skill-v1.0.2`：单独发布 `splyra-skill-*.zip`
+3. 若本机手动发版：运行 `./gradlew release buildStub packageLuaStubs` 或 `./gradlew packageSkill`；检查输出里的 `🔐 / ✅ / 🔑` 三行确认签名
 
 ## skill 包
 
 `doc/splyra-hook/` 单独作为 zip 发布，由 `./gradlew packageSkill` 产出
 `app/release/splyra-skill-<skill版本>.zip`，解压后顶层是 `splyra-hook/` 目录。
 
-该目录必须自包含——不得引用仓库里的 `lua/`、`lua-stubs/`、`app/src/`。
+该目录必须自包含——不得引用仓库里的 `examples/`、`lua-stubs/`、`app/src/`。
 仓库单测 `test_skill_package_is_self_contained` 会守住这条。

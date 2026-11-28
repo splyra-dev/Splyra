@@ -46,10 +46,8 @@ abstract class GitAllValueSource : ValueSource<String, ProjectAwareParameters> {
         }
         val count = run("git", "rev-list", "--count", "HEAD").ifEmpty { "1" }
         val short = run("git", "rev-parse", "--short", "HEAD").ifEmpty { "nogit" }
-        // 完整的 git describe：HEAD 恰好在 tag 上时输出 "v0.2.0"，
-        // 超前若干提交时输出 "v0.2.0-2-g057239d"。
-        // 不能用 --exact-match：打 tag 后继续提交会让版本号跌回常量。
-        val describe = run("git", "describe", "--tags")
+        // 只匹配正式版本 Tag（vX.Y.Z），避免 cli-v* / skill-v* 等前缀 Tag 干扰 APK 版本推导
+        val describe = run("git", "describe", "--tags", "--match", "v[0-9]*")
         val dirty = if (run("git", "status", "--porcelain").isNotEmpty()) "dirty" else ""
         return "$count|$short|${describe.ifEmpty { "none" }}|$dirty"
     }

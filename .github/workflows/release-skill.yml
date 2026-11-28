@@ -1,0 +1,41 @@
+name: Release AI Skill
+
+on:
+  push:
+    tags:
+      - "skill-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-skill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Verify API docs sync
+        run: diff -u doc/api.md doc/splyra-hook/references/api.md
+
+      - name: Package Skill ZIP
+        run: ./gradlew :app:packageSkill --no-daemon
+
+      - name: Generate checksums
+        run: |
+          cd app/release
+          sha256sum splyra-skill-*.zip > SHA256SUMS.txt
+
+      - name: Publish Skill GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            app/release/splyra-skill-*.zip
+            app/release/SHA256SUMS.txt

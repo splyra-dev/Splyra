@@ -1,12 +1,7 @@
 *.iml
 .gradle
 /local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
+.idea/
 
 .DS_Store
 /build
@@ -14,11 +9,9 @@
 .externalNativeBuild
 .cxx
 local.properties
-.idea/misc.xml
 .kotlin
 __pycache__/
 *.pyc
-.idea/deploymentTargetSelector.xml
 
 debug.lua
 
@@ -33,6 +26,5 @@ debug.lua
 *.jks
 *.keystore
 keystore.properties
-
 
 .winc/

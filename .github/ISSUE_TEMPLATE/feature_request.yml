@@ -1,0 +1,18 @@
+name: Feature Request
+description: 提出新 API、CLI 命令或构建能力建议
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 需求描述与使用场景
+      description: 希望解决什么问题或新增哪部分 API / CLI 能力？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的 Lua API 或 CLI 用法示例
+      placeholder: |
+        例如：`splyra build --xxx` 或 `Native.xxx(...)`

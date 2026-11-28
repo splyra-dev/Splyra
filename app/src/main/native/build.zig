@@ -20,14 +20,16 @@ pub fn build(b: *std.Build) void {
     const strip = b.option(bool, "strip", "Strip debug info and symbol table (default: true for non-Debug)") orelse
         (optimize != .debug);
 
-    // 读取 NDK 路径：优先使用 -Dndk=... 参数，其次读环境变量，最后回退到系统默认安装路径
+    // 读取 NDK 路径：优先使用 -Dndk=... 参数，其次读环境变量 ANDROID_NDK_HOME / ANDROID_NDK_ROOT
     const ndk_path = b.option([]const u8, "ndk", "Android NDK path") orelse
         (b.graph.environ_map.get("ANDROID_NDK_HOME") orelse
             (b.graph.environ_map.get("ANDROID_NDK_ROOT") orelse
-                "/home/kulipai/Android/Sdk/ndk/28.2.13676358"));
+                @panic("Android NDK not found: pass -Dndk=<path> or set ANDROID_NDK_HOME / ANDROID_NDK_ROOT")));
 
-    // NDK r28 自带的 clang builtins 运行时目录（提供 __emutls_get_address）
-    const clang_rt_dir = b.fmt("{s}/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/19/lib/linux", .{ndk_path});
+    const clang_ver = b.option([]const u8, "ndk_clang_ver", "NDK Clang major version (default: 19)") orelse "19";
+
+    // NDK 自带的 clang builtins 运行时目录（提供 __emutls_get_address）
+    const clang_rt_dir = b.fmt("{s}/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/{s}/lib/linux", .{ ndk_path, clang_ver });
 
     // 1. Android 4 大架构库编译与安装
     for (targets) |t| {

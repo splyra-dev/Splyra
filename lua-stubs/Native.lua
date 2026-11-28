@@ -135,40 +135,33 @@ NativeAttachCtx = {}
 
 ---@class NativeAttachArgs
 NativeAttachArgs = {}
---- 读取第 i 个整型参数（0 起始）
+--- 按寄存器/栈下标读取参数（0 起始）。整型、指针均可用，浮点请用 getFloat / getDouble。
 ---@param i integer
----@return integer
-function NativeAttachArgs:int(i) end
+---@return any
+function NativeAttachArgs:get(i) end
+--- 按寄存器/栈下标写回参数（0 起始）
 ---@param i integer
----@return integer
-function NativeAttachArgs:uint(i) end
----@param i integer
----@return number
-function NativeAttachArgs:float(i) end
----@param i integer
----@return number
-function NativeAttachArgs:double(i) end
+---@param v any
+function NativeAttachArgs:set(i, v) end
+--- 读取 C 字符串参数
 ---@param i integer
 ---@return string|nil
 function NativeAttachArgs:cstr(i) end
 ---@param i integer
----@return NativePtr
-function NativeAttachArgs:ptr(i) end
---- 修改第 i 个整型参数
+---@return number
+function NativeAttachArgs:getFloat(i) end
 ---@param i integer
----@param v integer
-function NativeAttachArgs:setInt(i, v) end
+---@param v number
+function NativeAttachArgs:setFloat(i, v) end
+---@param i integer
+---@return number
+function NativeAttachArgs:getDouble(i) end
+---@param i integer
+---@param v number
+function NativeAttachArgs:setDouble(i, v) end
 
 ---@class NativeAttachRetval
 NativeAttachRetval = {}
----@return integer
-function NativeAttachRetval:int() end
----@return number
-function NativeAttachRetval:float() end
----@return number
-function NativeAttachRetval:double() end
----@return NativePtr
-function NativeAttachRetval:ptr() end
 --- 替换返回值（整型 / 浮点 / 双精度）
 ---@param v any
 function NativeAttachRetval:replace(v) end
@@ -271,18 +264,22 @@ function Native.writeBytes(addr, bytes_str) end
 ---@return boolean
 function Native.protect(addr, len, prot) end
 
+--- 在模块/地址范围内扫描全部匹配项，返回 Ptr 数组
+---@param target any 模块名、Module 或 NativePtr
+---@param pattern string 如 "FF 03 ?? D1"
+---@param mask? string
+---@return NativePtr[]
+function Native.scanAll(target, pattern, mask) end
+
 -- ==================== Ptr（userdata） ====================
 
 --- Native.ptr / Native.base / Native.symbol 返回的指针对象，支持方法来链式调用
 ---@class NativePtr
 NativePtr = {}
 
----@param offset integer
----@return NativePtr
-function NativePtr:add(offset) end
----@param offset integer
----@return NativePtr
-function NativePtr:sub(offset) end
+-- 地址算术请用运算符：`ptr + 16` / `ptr - 16`（Ptr 已重载 __add / __sub）。
+-- 地址转字符串请用全局 `tostring(ptr)` 或 `ptr:hex()`。
+
 ---@return integer
 function NativePtr:toInt() end
 ---@return boolean
@@ -291,11 +288,6 @@ function NativePtr:isNull() end
 ---@param n? integer
 ---@return string
 function NativePtr:hex(off, n) end
----@param off? integer
----@param n? integer
-function NativePtr:hexdump(off, n) end
----@return string
-function NativePtr:toString() end
 
 ---@param off? integer
 ---@return integer
@@ -332,10 +324,6 @@ function NativePtr:readBytes(off, len) end
 ---@param max_len? integer
 ---@return string|nil
 function NativePtr:readCString(off, max_len) end
----@param off? integer
----@param max_len? integer
----@return string|nil
-function NativePtr:readString(off, max_len) end
 
 ---@param off integer
 ---@param val integer
@@ -406,13 +394,6 @@ function NativePtr:patchBytes(bytes) end
 ---@param mask? string
 ---@return NativePtr|nil
 function NativePtr:scanMask(size, bytes, mask) end
-
---- 扫描全部匹配项
----@param size integer
----@param pattern string
----@param mask? string
----@return NativePtr[]
-function NativePtr:scanAll(size, pattern, mask) end
 
 --- 立即返回 true（用于 Hook 中短路）
 ---@return boolean

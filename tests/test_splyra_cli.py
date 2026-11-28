@@ -499,7 +499,7 @@ class SplyraCliTests(unittest.TestCase):
     def test_skill_package_is_self_contained(self):
         """doc/splyra-hook/ 会单独打成 zip 发布，包内不得出现指向仓库其它目录的悬空引用。
 
-        这条守卫用来防止再把仓库内的文件（lua/ 下的脚本、lua-stubs/、仓内单测等）
+        这条守卫用来防止再把仓库内的文件（examples/ 下的脚本、lua-stubs/、仓内单测等）
         写进 skill 的说明或 references 目录，用户解压后根本找不到。
         """
         root = os.path.dirname(os.path.abspath(SPLYRA_PATH))
@@ -516,7 +516,9 @@ class SplyraCliTests(unittest.TestCase):
         self.assertEqual(stray, [], f"skill references/ 混入了仓库内文件: {stray}")
 
         # 2) skill 内所有文本不得引用仓库内路径
-        forbidden = re.compile(r"(?<![\w/])(lua/test_|lua/0x|lua-stubs/|app/src/|doc/api\.md|references/test_splyra_cli)")
+        forbidden = re.compile(
+            r"(?<![\w/])(examples/test_|examples/0x|lua/test_|lua/0x|lua-stubs/|app/src/|doc/api\.md|references/test_splyra_cli)"
+        )
         offenders = []
         for dirpath, _, names in os.walk(skill_dir):
             for name in names:
@@ -707,7 +709,7 @@ class SplyraCliTests(unittest.TestCase):
         )
         offenders = []
         for rel in filter(None, listing.split("\0")):
-            if not rel.endswith((".kts", ".md", ".example", ".properties", ".yml", ".yaml")):
+            if not rel.endswith((".kts", ".md", ".example", ".properties", ".yml", ".yaml", ".zig", ".sh")):
                 continue
             path = os.path.join(root, rel)
             try:
@@ -729,6 +731,7 @@ class SplyraCliTests(unittest.TestCase):
         self.assertIn("rev-list", text, "versionCode 应来自 git 提交数")
         self.assertIn("--short", text, "versionName 应包含短 hash")
         self.assertIn("--porcelain", text, "工作区脏时应标记 dirty")
+        self.assertIn('--match", "v[0-9]*"', text, "describe 必须限制匹配 v[0-9]* 避免前缀 Tag 干扰")
 
         app_gradle = pathlib.Path(os.path.join(root, "app/build.gradle.kts")).read_text(encoding="utf-8")
         self.assertIn("versionCode = splyraCommitCount", app_gradle)
@@ -756,9 +759,9 @@ class SplyraCliTests(unittest.TestCase):
         self.assertIn('abiFilters', text)
         self.assertRegex(text, r'abiFilters\s*\+=\s*listOf\("arm64-v8a"\)')
 
-        # APK 后缀用大写 K，避免 QQ 传文件时被改名
-        self.assertIn('.apK', text, "APK 后缀应为 .apK")
-        self.assertIn('"Splyra-$versionNameText.apK"', text)
+        # 发布 APK 统一采用标准 .apk 后缀
+        self.assertIn('.apk', text, "APK 后缀应为 .apk")
+        self.assertIn('"Splyra-$versionNameText.apk"', text)
 
         # skill zip 命名按 skill 自己的 version，且 release 不再带 skill
         self.assertIn('splyra-skill-$skillVersion.zip', text)
@@ -766,7 +769,7 @@ class SplyraCliTests(unittest.TestCase):
                       "产物应落在 app/release，不能用 file(\"release\")（会跟随工作目录）")
 
         # 任务齐备，且 release 只依赖 APK 收集
-        for task in ("packageSkill", "collectReleaseApk", '"release"'):
+        for task in ("packageSkill", "packageLuaStubs", "collectReleaseApk", '"release"'):
             self.assertIn(task, text, f"缺少任务 {task}")
         self.assertNotIn("dependsOn(\"updateSkillMeta\")", text,
                          "release/packageSkill 不应回写源文件元数据")
@@ -930,11 +933,11 @@ class SplyraCliTests(unittest.TestCase):
             self.assertRegex(id_cn1, splyra.ANDROID_PKG_ID_RE)
             self.assertRegex(id_cn2, splyra.ANDROID_PKG_ID_RE)
 
-            out_apk = os.path.join(tmpd, "MyStandalone.apK")
+            out_apk = os.path.join(tmpd, "MyStandalone.apk")
             emoji_label = "Emoji🔧模块"
             emoji_desc = "中文🎯emoji描述🚀"
             info = splyra.build_standalone_apk(proj, argparse.Namespace(
-                sly=False, output=out_apk, ext=".apK", name=emoji_label, id="com.example.splyramod",
+                sly=False, output=out_apk, ext=".apk", name=emoji_label, id="com.example.splyramod",
                 ver="2.3.4", ver_code=42, desc=emoji_desc, author="kulipai",
                 scope=["com.ad2001.frida0x5", "com.example.extra"], icon="assets/icon.png",
                 luac=False, strip_debug=False, dexkit=None, debug_repl=False, session_log=False,

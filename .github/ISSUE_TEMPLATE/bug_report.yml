@@ -1,0 +1,28 @@
+name: Bug Report
+description: 提交 Splyra 运行时、CLI 或独立打包 Bug 反馈
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境自检信息
+      description: 请尽可能贴出 `./splyra doctor -p <目标包名> --json` 与 `./gradlew printVersion` 输出
+      placeholder: |
+        Android 版本 / 设备型号：
+        LSPosed / LibXposed 版本：
+        Splyra APK / CLI 版本：
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤与最小脚本
+      description: 请附上最小可复现脚本或 CLI 命令（如 splyra -P / splyra build）
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 错误日志
+      description: 优先附上 `./splyra logs show -p <pkg> -n 100` 或 logcat 关键报错栈
