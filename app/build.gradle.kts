@@ -424,12 +424,19 @@ tasks.register<Zip>("packageSkill") {
     }
 }
 
+fun readLuaStubsVersion(): String {
+    val override = (project.findProperty("splyra.stubsVersion") as String?)?.trim()
+    if (!override.isNullOrEmpty()) return override
+    val vf = rootProject.file("lua-stubs/VERSION")
+    return if (vf.isFile) vf.readText(Charsets.UTF_8).trim().ifEmpty { "1.0.0" } else "1.0.0"
+}
+
 tasks.register<Zip>("packageLuaStubs") {
     group = "release"
-    description = "单独打包 lua-stubs 为 splyra-lua-stubs-<版本>.zip"
+    description = "单独打包 lua-stubs 为 splyra-lua-stubs-<stubs版本>.zip（与 APK 版本解耦）"
 
-    val apkVersion = splyraVersionName.removeSuffix("-dirty")
-    archiveFileName.set("splyra-lua-stubs-$apkVersion.zip")
+    val stubsVersion = readLuaStubsVersion()
+    archiveFileName.set("splyra-lua-stubs-$stubsVersion.zip")
     destinationDirectory.set(File(projectDir, "release"))
     from(rootProject.file("lua-stubs")) {
         exclude("**/.DS_Store", "**/*.swp")
@@ -439,6 +446,7 @@ tasks.register<Zip>("packageLuaStubs") {
     doLast {
         val zf = archiveFile.get().asFile
         println("🧩 LuaLS Stubs 包：${zf.absolutePath} (${zf.length() / 1024} KB)")
+        println("   stubs=$stubsVersion")
     }
 }
 

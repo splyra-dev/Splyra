@@ -768,6 +768,11 @@ class SplyraCliTests(unittest.TestCase):
         self.assertIn('File(projectDir, "release")', text,
                       "产物应落在 app/release，不能用 file(\"release\")（会跟随工作目录）")
 
+        # LuaLS stubs 独立版本与打包校验
+        stubs_ver_file = pathlib.Path(os.path.join(root, "lua-stubs", "VERSION"))
+        self.assertTrue(stubs_ver_file.is_file(), "lua-stubs/VERSION 应存在以支撑独立发版")
+        self.assertIn("splyra-lua-stubs-$stubsVersion.zip", text)
+
         # 任务齐备，且 release 只依赖 APK 收集
         for task in ("packageSkill", "packageLuaStubs", "collectReleaseApk", '"release"'):
             self.assertIn(task, text, f"缺少任务 {task}")

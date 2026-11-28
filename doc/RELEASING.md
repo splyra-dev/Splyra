@@ -125,11 +125,12 @@ Zig 原生库由 `preBuild` 自动联动 `buildZigNative` 编译进 `src/main/jn
 ## 发布 checklist
 
 1. 提交所有改动（否则版本号会带 `-dirty`）
-2. 通过多前缀 Git Tag 触发 GitHub Actions 独立发版（各产物互不干扰）：
-   - `git tag v0.3.0 && git push origin v0.3.0`：构建并发布 `Splyra-*.apk` + `Splyra-stub-*.apk` + `splyra-lua-stubs-*.zip`（`versioning.gradle.kts` 仅匹配 `v[0-9]*`，不会受前缀 Tag 干扰）
+2. 通过多前缀 Git Tag 触发 GitHub Actions 独立发版（各产物互不干扰，且均会在配置 `TELEGRAM_BOT_TOKEN` 后自动推送通知与文件到频道 `@Splyra`）：
+   - `git tag v0.3.0 && git push origin v0.3.0`：构建并发布 `Splyra-*.apk` + `Splyra-stub-*.apk`（`versioning.gradle.kts` 仅匹配 `v[0-9]*`，不会受前缀 Tag 干扰）
+   - `git tag stubs-v1.0.0 && git push origin stubs-v1.0.0`：单独发布 `splyra-lua-stubs-*.zip`（版本默认来自 [`lua-stubs/VERSION`](../lua-stubs/VERSION)，打 `stubs-v*` Tag 时自动使用 Tag 中的版本号）
    - `git tag cli-v1.0.2 && git push origin cli-v1.0.2`：单独发布 `splyra` CLI
    - `git tag skill-v1.0.2 && git push origin skill-v1.0.2`：单独发布 `splyra-skill-*.zip`
-3. 若本机手动发版：运行 `./gradlew release buildStub packageLuaStubs` 或 `./gradlew packageSkill`；检查输出里的 `🔐 / ✅ / 🔑` 三行确认签名
+3. 若本机手动发版：按需运行 `./gradlew release buildStub`、`./gradlew packageLuaStubs` 或 `./gradlew packageSkill`；检查输出里的 `🔐 / ✅ / 🔑` 三行确认签名
 
 ## skill 包
 
