@@ -26,13 +26,19 @@ jobs:
         with:
           version: "0.17.1"
 
-      - uses: android-actions/setup-android@v3
-
       - name: Install Android NDK & Build-Tools
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "ndk;28.2.13676358" "build-tools;37.0.0" "platforms;android-37.2"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;28.2.13676358" "build-tools;37.0.0" "platforms;android-37.2"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/build-tools/37.0.0" >> "$GITHUB_PATH"
 
       - name: Build 4-ABI LuaJIT static libraries
         run: |
@@ -51,7 +57,7 @@ jobs:
             echo "Missing SIGNING_KEYSTORE_B64 secret for release signing" >&2
             exit 1
           fi
-          echo "$SIGNING_KEYSTORE_B64" | base64 -d > /tmp/splyra-release.jks
+          printf '%s' "$SIGNING_KEYSTORE_B64" | tr -d ' \t\r\n' | base64 -d > /tmp/splyra-release.jks
           cat > keystore.properties <<EOF
           storeFile=/tmp/splyra-release.jks
           storePassword=${SIGNING_STORE_PASSWORD}
