@@ -173,7 +173,7 @@ def main() -> int:
         batches = [files[i : i + 10] for i in range(0, len(files), 10)]
         for b_idx, batch in enumerate(batches):
             media = []
-            curl_args: list[str] = ["-F", f"chat_id={args.chat_id}"]
+            curl_args: list[str] = ["--form-string", f"chat_id={args.chat_id}"]
             for idx, fpath in enumerate(batch):
                 field = f"file{idx}"
                 item: dict[str, str] = {
@@ -185,7 +185,7 @@ def main() -> int:
                     item["parse_mode"] = "HTML"
                 media.append(item)
                 curl_args.extend(["-F", f"{field}=@{fpath}"])
-            curl_args.extend(["-F", f"media={json.dumps(media, ensure_ascii=False)}"])
+            curl_args.extend(["--form-string", f"media={json.dumps(media, ensure_ascii=False)}"])
             rc = telegram_post(token or "DRY_RUN", "sendMediaGroup", curl_args, args.dry_run)
             if rc != 0:
                 return rc
@@ -193,18 +193,18 @@ def main() -> int:
 
     if len(files) == 1:
         curl_args = [
-            "-F", f"chat_id={args.chat_id}",
+            "--form-string", f"chat_id={args.chat_id}",
             "-F", f"document=@{files[0]}",
-            "-F", f"caption={caption}",
-            "-F", "parse_mode=HTML",
+            "--form-string", f"caption={caption}",
+            "--form-string", "parse_mode=HTML",
         ]
         return telegram_post(token or "DRY_RUN", "sendDocument", curl_args, args.dry_run)
 
     curl_args = [
-        "-F", f"chat_id={args.chat_id}",
-        "-F", f"text={caption}",
-        "-F", "parse_mode=HTML",
-        "-F", "disable_web_page_preview=true",
+        "--form-string", f"chat_id={args.chat_id}",
+        "--form-string", f"text={caption}",
+        "--form-string", "parse_mode=HTML",
+        "--form-string", "disable_web_page_preview=true",
     ]
     return telegram_post(token or "DRY_RUN", "sendMessage", curl_args, args.dry_run)
 
