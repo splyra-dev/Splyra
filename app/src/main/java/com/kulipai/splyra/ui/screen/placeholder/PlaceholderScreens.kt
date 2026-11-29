@@ -30,21 +30,6 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 
 @Composable
-fun LogsPlaceholderScreen(bottomBarClearance: Dp) {
-    PlaceholderTabScreen(
-        title = "日志",
-        subtitle = "Android/media 会话日志查看与管理",
-        sectionTitle = "即将接入的能力",
-        items = listOf(
-            "会话日志读取" to "通过 SAF Android/media 免 Root 读取各目标包下 splyra_logs/ 会话日志",
-            "筛选与检索" to "支持按目标包名、日志级别与关键字快速定位 Hook 输出与 Lua 异常栈",
-            "导出与清理" to "一键分享日志文件、批量清理历史会话归档",
-        ),
-        bottomBarClearance = bottomBarClearance,
-    )
-}
-
-@Composable
 fun SettingsPlaceholderScreen(bottomBarClearance: Dp) {
     PlaceholderTabScreen(
         title = "设置",

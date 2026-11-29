@@ -54,6 +54,8 @@ import com.kulipai.splyra.ui.SplyraTopBarActionButton
 import com.kulipai.splyra.ui.components.GlassMenuItem
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
 import com.kulipai.splyra.ui.components.rememberGlassMenuState
+import com.kyant.backdrop.backdrops.layerBackdrop as kyantLayerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop as rememberKyantLayerBackdrop
 import com.kyant.shapes.Capsule
 import io.github.libxposed.service.XposedService
 import kotlinx.coroutines.Dispatchers
@@ -98,6 +100,7 @@ fun ProjectsScreen(
     lsposedService: XposedService?,
     bottomBarClearance: Dp,
     refreshTick: Int,
+    isPageActive: Boolean = true,
     onOpenProject: (SplyraProject) -> Unit,
 ) {
     val context = LocalContext.current
@@ -122,7 +125,7 @@ fun ProjectsScreen(
         reloadProjects()
     }
 
-    BackHandler(enabled = selectionMode || menuState.visible) {
+    BackHandler(enabled = isPageActive && (selectionMode || menuState.visible)) {
         if (menuState.visible) {
             menuState.dismiss()
         } else {
@@ -181,12 +184,16 @@ fun ProjectsScreen(
     val surfaceColor = MiuixTheme.colorScheme.surface
     val shaderSupported = isRuntimeShaderSupported()
     val topBarBackdrop = if (shaderSupported) rememberLayerBackdrop(backgroundColor = surfaceColor) else null
-    val menuBackdrop = if (shaderSupported) rememberLayerBackdrop(backgroundColor = surfaceColor) else null
-    val useGlassBar = shaderSupported && topBarBackdrop != null
+    val topBarKyantBackdrop = if (shaderSupported) rememberKyantLayerBackdrop() else null
+    val menuBackdrop = if (shaderSupported) rememberKyantLayerBackdrop() else null
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
-            modifier = if (menuBackdrop != null) Modifier.layerBackdrop(menuBackdrop) else Modifier,
+            modifier = if (menuBackdrop != null) {
+                Modifier.kyantLayerBackdrop(menuBackdrop).background(surfaceColor)
+            } else {
+                Modifier
+            },
             containerColor = surfaceColor,
             topBar = {
                 SplyraAdaptiveTopBar(
@@ -200,7 +207,7 @@ fun ProjectsScreen(
                             SplyraTopBarActionButton(
                                 icon = MiuixIcons.Basic.Close,
                                 contentDescription = "退出多选",
-                                useGlassBar = useGlassBar,
+                                backdrop = topBarKyantBackdrop,
                                 onClick = {
                                     selectionMode = false
                                     selectedIds = emptySet()
@@ -214,7 +221,7 @@ fun ProjectsScreen(
                             SplyraTopBarActionButton(
                                 icon = MiuixIcons.SelectAll,
                                 contentDescription = "全选/反选",
-                                useGlassBar = useGlassBar,
+                                backdrop = topBarKyantBackdrop,
                                 onClick = {
                                     selectedIds = if (selectedIds.size == projects.size) {
                                         emptySet()
@@ -227,7 +234,7 @@ fun ProjectsScreen(
                             SplyraTopBarActionButton(
                                 icon = MiuixIcons.Share,
                                 contentDescription = "批量分享",
-                                useGlassBar = useGlassBar,
+                                backdrop = topBarKyantBackdrop,
                                 onClick = {
                                     val targets = projects.filter { it.id in selectedIds }
                                     shareProjects(targets)
@@ -237,7 +244,7 @@ fun ProjectsScreen(
                             SplyraTopBarActionButton(
                                 icon = MiuixIcons.Delete,
                                 contentDescription = "批量删除",
-                                useGlassBar = useGlassBar,
+                                backdrop = topBarKyantBackdrop,
                                 onClick = {
                                     val targets = projects.filter { it.id in selectedIds }
                                     if (targets.isNotEmpty()) {
@@ -250,7 +257,7 @@ fun ProjectsScreen(
                             SplyraTopBarActionButton(
                                 icon = MiuixIcons.Import,
                                 contentDescription = "导入 .sly",
-                                useGlassBar = useGlassBar,
+                                backdrop = topBarKyantBackdrop,
                                 onClick = {
                                     importLauncher.launch(arrayOf("*/*"))
                                 },
@@ -259,7 +266,7 @@ fun ProjectsScreen(
                             SplyraTopBarActionButton(
                                 icon = MiuixIcons.Add,
                                 contentDescription = "新建项目",
-                                useGlassBar = useGlassBar,
+                                backdrop = topBarKyantBackdrop,
                                 onClick = { showCreateDialog = true },
                                 modifier = Modifier.padding(end = 12.dp),
                             )
@@ -271,7 +278,14 @@ fun ProjectsScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .let { base -> if (topBarBackdrop != null) base.layerBackdrop(topBarBackdrop) else base },
+                    .let { base -> if (topBarBackdrop != null) base.layerBackdrop(topBarBackdrop) else base }
+                    .let { base ->
+                        if (topBarKyantBackdrop != null) {
+                            base.kyantLayerBackdrop(topBarKyantBackdrop).background(surfaceColor)
+                        } else {
+                            base
+                        }
+                    },
             ) {
                 LazyColumn(
                     state = listState,

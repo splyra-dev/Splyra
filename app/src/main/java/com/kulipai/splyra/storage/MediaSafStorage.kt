@@ -162,4 +162,165 @@ object MediaSafStorage {
             Log.w(TAG, "Failed writing SAF media file $pkg/.splyra/$fileName", it)
         }.getOrDefault(false)
     }
+
+    data class SafLogFile(
+        val packageName: String,
+        val name: String,
+        val uri: Uri,
+        val sizeBytes: Long,
+        val lastModified: Long,
+    )
+
+    fun listAllSessionLogs(context: Context): List<SafLogFile> {
+        val treeUri = getAuthorizedTreeUri(context) ?: return emptyList()
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return emptyList()
+        val results = ArrayList<SafLogFile>()
+
+        fun collectFromLogsDir(pkgName: String, logsDirUri: Uri) {
+            val logsDocId = runCatching { DocumentsContract.getDocumentId(logsDirUri) }.getOrNull() ?: return
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, logsDocId)
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+            )
+            runCatching {
+                context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val mtimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    while (cursor.moveToNext()) {
+                        val docId = if (idIdx >= 0) cursor.getString(idIdx) else null
+                        val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                        val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
+                        if (docId.isNullOrBlank() || name.isNullOrBlank()) continue
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                        if (!name.endsWith(".log", ignoreCase = true)) continue
+                        val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+                        val mtime = if (mtimeIdx >= 0 && !cursor.isNull(mtimeIdx)) cursor.getLong(mtimeIdx) else 0L
+                        results.add(
+                            SafLogFile(
+                                packageName = pkgName,
+                                name = name,
+                                uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId),
+                                sizeBytes = size.coerceAtLeast(0L),
+                                lastModified = mtime.coerceAtLeast(0L),
+                            ),
+                        )
+                    }
+                }
+            }.onFailure {
+                Log.w(TAG, "Failed querying SAF splyra_logs for $pkgName", it)
+            }
+        }
+
+        // Case A: User authorized a specific package folder directly (contains splyra_logs)
+        findChildDocument(context, treeUri, rootDocId, "splyra_logs")?.let { directLogsUri ->
+            val pkgName = rootDocId.substringAfterLast('/').ifBlank { context.packageName }
+            collectFromLogsDir(pkgName, directLogsUri)
+        }
+
+        // Case B: Standard Android/media root (<pkg>/splyra_logs/)
+        val rootChildrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId)
+        val rootProjection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        runCatching {
+            context.contentResolver.query(rootChildrenUri, rootProjection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                while (cursor.moveToNext()) {
+                    val docId = if (idIdx >= 0) cursor.getString(idIdx) else null
+                    val dirName = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
+                    if (docId.isNullOrBlank() || dirName.isNullOrBlank()) continue
+                    if (mime != DocumentsContract.Document.MIME_TYPE_DIR || dirName == "splyra_logs") continue
+                    val logsDirUri = findChildDocument(context, treeUri, docId, "splyra_logs") ?: continue
+                    collectFromLogsDir(dirName, logsDirUri)
+                }
+            }
+        }.onFailure {
+            Log.w(TAG, "Failed enumerating SAF Android/media root", it)
+        }
+
+        return results.sortedWith(
+            compareByDescending<SafLogFile> { it.lastModified }.thenByDescending { it.name },
+        )
+    }
+
+    fun readDocumentTail(
+        context: Context,
+        uri: Uri,
+        maxBytes: Int = 512 * 1024,
+    ): Pair<String, Boolean> {
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                readStreamTail(input, maxBytes)
+            } ?: ("" to false)
+        }.onFailure {
+            Log.w(TAG, "Failed reading SAF document $uri", it)
+        }.getOrDefault("" to false)
+    }
+
+    fun deleteDocument(context: Context, uri: Uri): Boolean {
+        return runCatching {
+            DocumentsContract.deleteDocument(context.contentResolver, uri)
+        }.onFailure {
+            Log.w(TAG, "Failed deleting SAF document $uri", it)
+        }.getOrDefault(false)
+    }
+
+    internal fun readStreamTail(
+        input: java.io.InputStream,
+        maxBytes: Int,
+    ): Pair<String, Boolean> {
+        if (maxBytes <= 0) {
+            return input.readBytes().toString(Charsets.UTF_8) to false
+        }
+        val chunks = ArrayDeque<ByteArray>()
+        var totalBuffered = 0
+        var droppedAny = false
+        val buf = ByteArray(16 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            chunks.addLast(buf.copyOf(n))
+            totalBuffered += n
+            while (totalBuffered - (chunks.firstOrNull()?.size ?: 0) >= maxBytes) {
+                totalBuffered -= chunks.removeFirst().size
+                droppedAny = true
+            }
+        }
+        if (chunks.isEmpty()) return "" to false
+
+        val combined = ByteArray(totalBuffered)
+        var pos = 0
+        for (chunk in chunks) {
+            System.arraycopy(chunk, 0, combined, pos, chunk.size)
+            pos += chunk.size
+        }
+
+        val finalBytes = if (combined.size > maxBytes) {
+            droppedAny = true
+            combined.copyOfRange(combined.size - maxBytes, combined.size)
+        } else {
+            combined
+        }
+
+        var text = finalBytes.toString(Charsets.UTF_8)
+        if (droppedAny) {
+            val firstNl = text.indexOf('\n')
+            if (firstNl in 0 until text.length - 1) {
+                text = text.substring(firstNl + 1)
+            }
+        }
+        return text to droppedAny
+    }
 }

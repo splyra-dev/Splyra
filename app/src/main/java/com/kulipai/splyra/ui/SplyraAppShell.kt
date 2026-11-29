@@ -4,6 +4,7 @@ import android.app.Activity
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.RowScope
@@ -14,12 +15,16 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -29,42 +34,53 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.kulipai.splyra.app.App
 import com.kulipai.splyra.storage.MediaSafStorage
+import com.kulipai.splyra.ui.components.MiuixOverlaySlideContainer
 import com.kulipai.splyra.ui.components.SplyraLiquidBottomBar
+import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
 import com.kulipai.splyra.ui.navigation.SplyraTab
 import com.kulipai.splyra.ui.screen.editor.ProjectEditorScreen
 import com.kulipai.splyra.ui.screen.home.HomeScreen
-import com.kulipai.splyra.ui.screen.placeholder.LogsPlaceholderScreen
+import com.kulipai.splyra.ui.screen.logs.LogViewerScreen
+import com.kulipai.splyra.ui.screen.logs.LogViewerTarget
+import com.kulipai.splyra.ui.screen.logs.LogsScreen
 import com.kulipai.splyra.ui.screen.placeholder.SettingsPlaceholderScreen
 import com.kulipai.splyra.ui.screen.projects.ProjectsScreen
+import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop as kyantLayerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop as rememberKyantLayerBackdrop
 import io.github.libxposed.service.XposedService
+import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
-import top.yukonga.miuix.kmp.glass.GlassIconButton
 import top.yukonga.miuix.kmp.glass.GlassTopAppBar
 import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+
+private sealed interface SplyraOverlayRoute {
+    data class Editor(val projectId: String) : SplyraOverlayRoute
+    data class LogViewer(val target: LogViewerTarget) : SplyraOverlayRoute
+}
 
 @Composable
 fun SplyraAppShell(
     nativeBanner: String,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val tabs = SplyraTab.visibleTabs
-    var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
-    val clampedIndex = selectedTabIndex.coerceIn(0, tabs.lastIndex)
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { tabs.size })
 
     var lsposedService by remember { mutableStateOf(App.mService) }
     var mediaTreeUri by remember { mutableStateOf<Uri?>(MediaSafStorage.getAuthorizedTreeUri(context)) }
     var safMessage by remember { mutableStateOf<String?>(null) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var projectsRefreshTick by remember { mutableIntStateOf(0) }
+    var logsRefreshTick by remember { mutableIntStateOf(0) }
     var editingProjectId by rememberSaveable { mutableStateOf<String?>(null) }
+    var activeLogTarget by remember { mutableStateOf<LogViewerTarget?>(null) }
 
     DisposableEffect(Unit) {
         val listener = object : App.ServiceStateListener {
@@ -86,6 +102,7 @@ fun SplyraAppShell(
             if (uri != null && MediaSafStorage.saveGrantedTree(context, uri)) {
                 mediaTreeUri = MediaSafStorage.getAuthorizedTreeUri(context)
                 safMessage = "已保存 Android/media 持久化读写授权"
+                logsRefreshTick++
             } else {
                 safMessage = "保存 SAF 持久化授权失败，请重试"
             }
@@ -99,86 +116,145 @@ fun SplyraAppShell(
     val bottomBarClearance = navBarBottom + 96.dp
     val surfaceColor = MiuixTheme.colorScheme.surface
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(surfaceColor),
-    ) {
-        val activeEditingId = editingProjectId
-        if (activeEditingId != null) {
-            ProjectEditorScreen(
-                projectId = activeEditingId,
-                lsposedService = lsposedService,
-                onBack = {
-                    editingProjectId = null
-                    projectsRefreshTick++
-                },
-            )
-        } else {
-            // Sibling 1: Full-viewport opaque page surface recorded by bottomBarBackdrop
+    val activeOverlay: SplyraOverlayRoute? = when {
+        editingProjectId != null -> SplyraOverlayRoute.Editor(editingProjectId!!)
+        activeLogTarget != null -> SplyraOverlayRoute.LogViewer(activeLogTarget!!)
+        else -> null
+    }
+
+    MiuixOverlaySlideContainer(
+        activeOverlay = activeOverlay,
+        modifier = Modifier.background(surfaceColor),
+        backgroundContent = {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .kyantLayerBackdrop(bottomBarBackdrop)
                     .background(surfaceColor),
             ) {
-                when (tabs[clampedIndex]) {
-                    SplyraTab.HOME -> HomeScreen(
-                        lsposedService = lsposedService,
-                        mediaTreeUri = mediaTreeUri,
-                        safMessage = safMessage,
-                        nativeBanner = nativeBanner,
-                        refreshTick = refreshTick,
-                        bottomBarClearance = bottomBarClearance,
-                        onRefresh = {
-                            lsposedService = App.mService
-                            mediaTreeUri = MediaSafStorage.getAuthorizedTreeUri(context)
-                            refreshTick++
-                        },
-                        onAuthorizeMedia = {
-                            mediaLauncher.launch(MediaSafStorage.buildMediaTreeIntent())
-                        },
-                        onClearMediaAuth = {
-                            MediaSafStorage.clearAuthorization(context)
-                            mediaTreeUri = null
-                            safMessage = "已清除 SAF 授权"
-                        },
-                    )
+                // Sibling 1: Full-viewport opaque pager recorded by bottomBarBackdrop
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .kyantLayerBackdrop(bottomBarBackdrop)
+                        .background(surfaceColor),
+                ) {
+                    HorizontalPager(
+                        state = pagerState,
+                        beyondViewportPageCount = (tabs.size - 1).coerceAtLeast(1),
+                        overscrollEffect = null,
+                        flingBehavior = PagerDefaults.flingBehavior(
+                            state = pagerState,
+                            snapAnimationSpec = spring(dampingRatio = 1f, stiffness = 380f),
+                        ),
+                        modifier = Modifier.fillMaxSize(),
+                    ) { pageIndex ->
+                        val isPageActive = activeOverlay == null && pagerState.currentPage == pageIndex
+                        when (tabs[pageIndex]) {
+                            SplyraTab.HOME -> HomeScreen(
+                                lsposedService = lsposedService,
+                                mediaTreeUri = mediaTreeUri,
+                                safMessage = safMessage,
+                                nativeBanner = nativeBanner,
+                                refreshTick = refreshTick,
+                                bottomBarClearance = bottomBarClearance,
+                                isPageActive = isPageActive,
+                                onRefresh = {
+                                    lsposedService = App.mService
+                                    mediaTreeUri = MediaSafStorage.getAuthorizedTreeUri(context)
+                                    refreshTick++
+                                },
+                                onAuthorizeMedia = {
+                                    mediaLauncher.launch(MediaSafStorage.buildMediaTreeIntent())
+                                },
+                                onClearMediaAuth = {
+                                    MediaSafStorage.clearAuthorization(context)
+                                    mediaTreeUri = null
+                                    safMessage = "已清除 SAF 授权"
+                                    logsRefreshTick++
+                                },
+                            )
 
-                    SplyraTab.PROJECTS -> ProjectsScreen(
-                        lsposedService = lsposedService,
-                        bottomBarClearance = bottomBarClearance,
-                        refreshTick = projectsRefreshTick,
-                        onOpenProject = { project ->
-                            editingProjectId = project.id
-                        },
-                    )
+                            SplyraTab.PROJECTS -> ProjectsScreen(
+                                lsposedService = lsposedService,
+                                bottomBarClearance = bottomBarClearance,
+                                refreshTick = projectsRefreshTick,
+                                isPageActive = isPageActive,
+                                onOpenProject = { project ->
+                                    editingProjectId = project.id
+                                },
+                            )
 
-                    SplyraTab.REPO -> Unit
+                            SplyraTab.REPO -> Unit
 
-                    SplyraTab.LOGS -> LogsPlaceholderScreen(
-                        bottomBarClearance = bottomBarClearance,
-                    )
+                            SplyraTab.LOGS -> LogsScreen(
+                                mediaTreeUri = mediaTreeUri,
+                                refreshTick = logsRefreshTick,
+                                bottomBarClearance = bottomBarClearance,
+                                isPageActive = isPageActive,
+                                onAuthorizeMedia = {
+                                    mediaLauncher.launch(MediaSafStorage.buildMediaTreeIntent())
+                                },
+                                onOpenLog = { entry ->
+                                    activeLogTarget = LogViewerTarget.SessionFile(entry)
+                                },
+                                onOpenLogcat = {
+                                    activeLogTarget = LogViewerTarget.AppLogcat
+                                },
+                            )
 
-                    SplyraTab.SETTINGS -> SettingsPlaceholderScreen(
-                        bottomBarClearance = bottomBarClearance,
-                    )
+                            SplyraTab.SETTINGS -> SettingsPlaceholderScreen(
+                                bottomBarClearance = bottomBarClearance,
+                            )
+                        }
+                    }
                 }
-            }
 
-            // Sibling 2: Floating Liquid Glass navigation bar sampled strictly from Sibling 1
-            SplyraLiquidBottomBar(
-                tabs = tabs,
-                selectedIndex = clampedIndex,
-                onSelectIndex = { selectedTabIndex = it },
-                backdrop = bottomBarBackdrop,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-            )
-        }
-    }
+                // Sibling 2: Floating Liquid Glass navigation bar sampled strictly from Sibling 1
+                SplyraLiquidBottomBar(
+                    tabs = tabs,
+                    selectedIndex = pagerState.targetPage.coerceIn(0, tabs.lastIndex),
+                    onSelectIndex = { targetIdx ->
+                        if (targetIdx in tabs.indices) {
+                            scope.launch {
+                                pagerState.animateScrollToPage(
+                                    page = targetIdx,
+                                    animationSpec = spring(dampingRatio = 1f, stiffness = 380f),
+                                )
+                            }
+                        }
+                    },
+                    backdrop = bottomBarBackdrop,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                )
+            }
+        },
+        overlayContent = { route ->
+            when (route) {
+                is SplyraOverlayRoute.Editor -> ProjectEditorScreen(
+                    projectId = route.projectId,
+                    lsposedService = lsposedService,
+                    onBack = {
+                        editingProjectId = null
+                        projectsRefreshTick++
+                    },
+                )
+
+                is SplyraOverlayRoute.LogViewer -> LogViewerScreen(
+                    target = route.target,
+                    onBack = {
+                        activeLogTarget = null
+                    },
+                    onLogDeleted = {
+                        activeLogTarget = null
+                        logsRefreshTick++
+                    },
+                )
+            }
+        },
+    )
 }
 
 @Composable
@@ -188,6 +264,7 @@ internal fun SplyraAdaptiveTopBar(
     scrollBehavior: ScrollBehavior,
     isContentScrolled: Boolean,
     backdrop: LayerBackdrop?,
+    kyantBackdrop: Backdrop? = null,
     actionIcon: ImageVector? = null,
     actionContentDescription: String? = null,
     onActionClick: (() -> Unit)? = null,
@@ -200,7 +277,7 @@ internal fun SplyraAdaptiveTopBar(
             SplyraTopBarActionButton(
                 icon = actionIcon,
                 contentDescription = actionContentDescription,
-                useGlassBar = useGlassBar,
+                backdrop = kyantBackdrop,
                 onClick = onActionClick,
                 modifier = Modifier.padding(end = 12.dp),
             )
@@ -236,34 +313,23 @@ internal fun SplyraAdaptiveTopBar(
 internal fun SplyraTopBarActionButton(
     icon: ImageVector,
     contentDescription: String?,
-    useGlassBar: Boolean,
+    backdrop: Backdrop?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     val iconColor = MiuixTheme.colorScheme.onSurface
-    if (useGlassBar) {
-        GlassIconButton(
-            onClick = onClick,
-            modifier = modifier,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                modifier = Modifier.size(22.dp),
-                tint = iconColor,
-            )
-        }
-    } else {
-        IconButton(
-            onClick = onClick,
-            modifier = modifier,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                modifier = Modifier.size(22.dp),
-                tint = iconColor,
-            )
-        }
+    LiquidIconButton(
+        onClick = onClick,
+        backdrop = backdrop,
+        enabled = enabled,
+        modifier = modifier,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            modifier = Modifier.size(20.dp),
+            tint = iconColor,
+        )
     }
 }

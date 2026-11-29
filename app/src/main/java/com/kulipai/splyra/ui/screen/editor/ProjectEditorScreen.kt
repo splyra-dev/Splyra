@@ -52,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
@@ -71,6 +72,7 @@ import com.kulipai.splyra.ui.components.FileTypeIcon
 import com.kulipai.splyra.ui.components.GlassMenuItem
 import com.kulipai.splyra.ui.components.SplyraEditorIcons
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
+import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
 import com.kulipai.splyra.ui.components.rememberGlassMenuState
 import com.kulipai.splyra.ui.editor.CodeFormatter
 import com.kulipai.splyra.ui.editor.SoraTextMateManager
@@ -93,8 +95,8 @@ import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.blur.layerBackdrop
-import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import com.kyant.backdrop.backdrops.layerBackdrop as kyantLayerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop as rememberKyantLayerBackdrop
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.basic.Close
 import top.yukonga.miuix.kmp.icon.basic.Sidebar
@@ -214,7 +216,7 @@ fun ProjectEditorScreen(
 
     val menuState = rememberGlassMenuState()
     val shaderSupported = isRuntimeShaderSupported()
-    val menuBackdrop = if (shaderSupported) rememberLayerBackdrop(backgroundColor = colors.surface) else null
+    val menuBackdrop = if (shaderSupported) rememberKyantLayerBackdrop() else null
 
     // File tree dialogs state
     var showCreateFileParent by remember { mutableStateOf<String?>(null) }
@@ -394,7 +396,13 @@ fun ProjectEditorScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .let { base -> if (menuBackdrop != null) base.layerBackdrop(menuBackdrop) else base },
+                .let { base ->
+                    if (menuBackdrop != null) {
+                        base.kyantLayerBackdrop(menuBackdrop).background(colors.surface)
+                    } else {
+                        base
+                    }
+                },
         ) {
             ModalNavigationDrawer(
                 drawerState = drawerState,
@@ -494,7 +502,6 @@ fun ProjectEditorScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(colors.surface)
-                        .statusBarsPadding()
                         .navigationBarsPadding()
                         .imePadding(),
                 ) {
@@ -1024,16 +1031,24 @@ private fun EditorTopToolbar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(52.dp)
             .background(colors.surface)
+            .statusBarsPadding()
+            .height(52.dp)
             .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        IconButton(onClick = onOpenDrawer, minWidth = 38.dp, minHeight = 38.dp) {
+        LiquidIconButton(
+            onClick = onOpenDrawer,
+            backdrop = null,
+            size = 36.dp,
+            showBorder = false,
+            surfaceColor = Color.Transparent,
+        ) {
             Icon(
                 imageVector = MiuixIcons.Basic.Sidebar,
                 contentDescription = "文件管理",
-                modifier = Modifier.size(21.dp),
+                modifier = Modifier.size(20.dp),
                 tint = colors.onSurface,
             )
         }
@@ -1059,48 +1074,56 @@ private fun EditorTopToolbar(
             )
         }
 
-        IconButton(
+        LiquidIconButton(
             onClick = onUndo,
+            backdrop = null,
+            size = 34.dp,
             enabled = canUndo,
-            minWidth = 34.dp,
-            minHeight = 34.dp,
-            modifier = Modifier.alpha(if (canUndo) 1f else 0.35f),
+            showBorder = false,
+            surfaceColor = Color.Transparent,
         ) {
             Icon(
                 imageVector = MiuixIcons.Undo,
                 contentDescription = "撤销",
-                modifier = Modifier.size(19.dp),
+                modifier = Modifier.size(18.dp),
                 tint = colors.onSurface,
             )
         }
-        IconButton(
+        LiquidIconButton(
             onClick = onRedo,
+            backdrop = null,
+            size = 34.dp,
             enabled = canRedo,
-            minWidth = 34.dp,
-            minHeight = 34.dp,
-            modifier = Modifier.alpha(if (canRedo) 1f else 0.35f),
+            showBorder = false,
+            surfaceColor = Color.Transparent,
         ) {
             Icon(
                 imageVector = MiuixIcons.Redo,
                 contentDescription = "重做",
-                modifier = Modifier.size(19.dp),
+                modifier = Modifier.size(18.dp),
                 tint = colors.onSurface,
             )
         }
-        IconButton(onClick = onSave, minWidth = 34.dp, minHeight = 34.dp) {
+        LiquidIconButton(
+            onClick = onSave,
+            backdrop = null,
+            size = 34.dp,
+            showBorder = false,
+            surfaceColor = Color.Transparent,
+        ) {
             Icon(
                 imageVector = SplyraEditorIcons.Save,
                 contentDescription = "保存",
-                modifier = Modifier.size(19.dp),
+                modifier = Modifier.size(18.dp),
                 tint = if (anyDirty) colors.primary else colors.onSurface,
             )
         }
-        IconButton(
+        LiquidIconButton(
             onClick = onPushRun,
-            minWidth = 36.dp,
-            minHeight = 34.dp,
-            backgroundColor = colors.primary.copy(alpha = 0.14f),
-            cornerRadius = 10.dp,
+            backdrop = null,
+            size = 34.dp,
+            showBorder = false,
+            surfaceColor = colors.primary.copy(alpha = 0.14f),
         ) {
             Icon(
                 imageVector = MiuixIcons.Play,
@@ -1109,16 +1132,18 @@ private fun EditorTopToolbar(
                 tint = colors.primary,
             )
         }
-        IconButton(
+        LiquidIconButton(
             onClick = { onOpenMore(moreBtnBounds) },
-            minWidth = 34.dp,
-            minHeight = 34.dp,
+            backdrop = null,
+            size = 34.dp,
+            showBorder = false,
+            surfaceColor = Color.Transparent,
             modifier = Modifier.onGloballyPositioned { moreBtnBounds = it.boundsInWindow() },
         ) {
             Icon(
                 imageVector = MiuixIcons.More,
                 contentDescription = "更多选项",
-                modifier = Modifier.size(19.dp),
+                modifier = Modifier.size(18.dp),
                 tint = colors.onSurface,
             )
         }
