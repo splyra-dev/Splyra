@@ -107,10 +107,24 @@ android {
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
-            optimization {
-                enable = true
-                packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
-            }
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
+    }
+
+    packaging {
+        resources {
+            excludes += listOf(
+                "tables/Transcoder_*",
+                "DebugProbesKt.bin",
+                "META-INF/*.version",
+                "META-INF/CHANGES",
+                "META-INF/README.md",
+            )
         }
     }
     compileOptions {
