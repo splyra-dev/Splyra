@@ -44,12 +44,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -133,6 +136,18 @@ fun LogsScreen(
     var statusBanner by remember { mutableStateOf<String?>(null) }
     val menuState = rememberGlassMenuState()
     var moreAnchorBounds by remember { mutableStateOf(Rect.Zero) }
+    val searchFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    LaunchedEffect(showSearchBar) {
+        if (showSearchBar) {
+            delay(80L)
+            runCatching { searchFocusRequester.requestFocus() }
+            keyboardController?.show()
+        } else {
+            keyboardController?.hide()
+        }
+    }
 
     LaunchedEffect(mediaTreeUri, refreshTick, manualReloadTick) {
         isLoading = true
@@ -231,144 +246,179 @@ fun LogsScreen(
             },
             containerColor = surfaceColor,
             topBar = {
-                SplyraAdaptiveTopBar(
-                    title = if (selectionMode) "已选 ${selectedIds.size} 份" else "日志",
-                    subtitle = if (selectionMode) {
-                        "点击卡片切换勾选"
-                    } else {
-                        "${logs.size} 份会话日志 · ${packages.size} 个应用"
-                    },
-                    scrollBehavior = scrollBehavior,
-                    isContentScrolled = isContentScrolled,
-                    backdrop = topBarBackdrop,
-                    navigationIcon = {
-                        if (selectionMode) {
-                            SplyraTopBarActionButton(
-                                icon = MiuixIcons.Basic.Close,
-                                contentDescription = "退出多选",
-                                backdrop = topBarKyantBackdrop,
-                                onClick = {
-                                    selectionMode = false
-                                    selectedIds = emptySet()
-                                },
-                                modifier = Modifier.padding(start = 12.dp),
-                            )
-                        }
-                    },
-                    actions = {
-                        if (selectionMode) {
-                            SplyraTopBarActionButton(
-                                icon = MiuixIcons.SelectAll,
-                                contentDescription = "全选/反选",
-                                backdrop = topBarKyantBackdrop,
-                                onClick = {
-                                    val visibleIds = filteredLogs.map { it.id }.toSet()
-                                    selectedIds = if (selectedIds.containsAll(visibleIds) && visibleIds.isNotEmpty()) {
-                                        selectedIds - visibleIds
-                                    } else {
-                                        selectedIds + visibleIds
-                                    }
-                                },
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            SplyraTopBarActionButton(
-                                icon = MiuixIcons.Share,
-                                contentDescription = "批量分享",
-                                backdrop = topBarKyantBackdrop,
-                                onClick = {
-                                    shareLogs(logs.filter { it.id in selectedIds })
-                                },
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            SplyraTopBarActionButton(
-                                icon = MiuixIcons.Delete,
-                                contentDescription = "批量删除",
-                                backdrop = topBarKyantBackdrop,
-                                onClick = {
-                                    val targets = logs.filter { it.id in selectedIds }
-                                    if (targets.isNotEmpty()) {
-                                        pendingDeleteLogs = targets
-                                    }
-                                },
-                                modifier = Modifier.padding(end = 12.dp),
-                            )
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    SplyraAdaptiveTopBar(
+                        title = if (selectionMode) "已选 ${selectedIds.size} 份" else "日志",
+                        subtitle = if (selectionMode) {
+                            "点击卡片切换勾选"
                         } else {
-                            LiquidIconButton(
-                                onClick = {
-                                    manualReloadTick++
-                                    statusBanner = "正在扫描会话日志…"
-                                },
-                                backdrop = topBarKyantBackdrop,
-                            ) {
-                                Icon(
-                                    imageVector = MiuixIcons.Refresh,
-                                    contentDescription = "刷新日志列表",
-                                    modifier = Modifier.size(19.dp),
-                                    tint = MiuixTheme.colorScheme.onSurface,
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(6.dp))
-                            SplyraTopBarActionButton(
-                                icon = MiuixIcons.Search,
-                                contentDescription = "筛选检索",
-                                backdrop = topBarKyantBackdrop,
-                                onClick = { showSearchBar = !showSearchBar },
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Box(
-                                modifier = Modifier
-                                    .padding(end = 12.dp)
-                                    .onGloballyPositioned { moreAnchorBounds = it.boundsInWindow() },
-                            ) {
+                            "${logs.size} 份会话日志 · ${packages.size} 个应用"
+                        },
+                        scrollBehavior = scrollBehavior,
+                        isContentScrolled = isContentScrolled,
+                        backdrop = topBarBackdrop,
+                        navigationIcon = {
+                            if (selectionMode) {
                                 SplyraTopBarActionButton(
-                                    icon = MiuixIcons.More,
-                                    contentDescription = "更多日志操作",
+                                    icon = MiuixIcons.Basic.Close,
+                                    contentDescription = "退出多选",
                                     backdrop = topBarKyantBackdrop,
                                     onClick = {
-                                        menuState.open(
-                                            anchorBounds = moreAnchorBounds,
-                                            horizontalAlignment = Alignment.End,
-                                            items = listOf(
-                                                GlassMenuItem(
-                                                    id = "batch_manage",
-                                                    label = "批量管理",
-                                                    summary = "勾选导出或删除多份日志",
-                                                    icon = MiuixIcons.SelectAll,
-                                                    enabled = filteredLogs.isNotEmpty(),
-                                                    onClick = { selectionMode = true },
-                                                ),
-                                                GlassMenuItem(
-                                                    id = "view_logcat",
-                                                    label = "查看应用 Logcat",
-                                                    summary = "实时诊断 Splyra 自身运行日志",
-                                                    icon = SPLYRA_NOTES_ICON,
-                                                    onClick = onOpenLogcat,
-                                                ),
-                                                GlassMenuItem(
-                                                    id = "auth_media",
-                                                    label = if (mediaTreeUri == null) "授权 Android/media" else "重新授权 Android/media",
-                                                    summary = "免 Root 读取宿主包 splyra_logs/",
-                                                    icon = MiuixIcons.Unlock,
-                                                    onClick = onAuthorizeMedia,
-                                                ),
-                                                GlassMenuItem(
-                                                    id = "clear_filtered",
-                                                    label = if (selectedPackage == null) "清空全部日志" else "清空当前应用日志",
-                                                    summary = "删除列表中可见的 ${filteredLogs.size} 份日志",
-                                                    icon = MiuixIcons.Delete,
-                                                    enabled = filteredLogs.isNotEmpty(),
-                                                    destructive = true,
-                                                    showDividerBefore = true,
-                                                    onClick = { pendingDeleteLogs = filteredLogs },
-                                                ),
-                                            ),
-                                        )
+                                        selectionMode = false
+                                        selectedIds = emptySet()
                                     },
+                                    modifier = Modifier.padding(start = 12.dp),
                                 )
                             }
+                        },
+                        actions = {
+                            if (selectionMode) {
+                                SplyraTopBarActionButton(
+                                    icon = MiuixIcons.SelectAll,
+                                    contentDescription = "全选/反选",
+                                    backdrop = topBarKyantBackdrop,
+                                    onClick = {
+                                        val visibleIds = filteredLogs.map { it.id }.toSet()
+                                        selectedIds = if (selectedIds.containsAll(visibleIds) && visibleIds.isNotEmpty()) {
+                                            selectedIds - visibleIds
+                                        } else {
+                                            selectedIds + visibleIds
+                                        }
+                                    },
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                SplyraTopBarActionButton(
+                                    icon = MiuixIcons.Share,
+                                    contentDescription = "批量分享",
+                                    backdrop = topBarKyantBackdrop,
+                                    onClick = {
+                                        shareLogs(logs.filter { it.id in selectedIds })
+                                    },
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                SplyraTopBarActionButton(
+                                    icon = MiuixIcons.Delete,
+                                    contentDescription = "批量删除",
+                                    backdrop = topBarKyantBackdrop,
+                                    onClick = {
+                                        val targets = logs.filter { it.id in selectedIds }
+                                        if (targets.isNotEmpty()) {
+                                            pendingDeleteLogs = targets
+                                        }
+                                    },
+                                    modifier = Modifier.padding(end = 12.dp),
+                                )
+                            } else {
+                                LiquidIconButton(
+                                    onClick = {
+                                        manualReloadTick++
+                                        statusBanner = "正在扫描会话日志…"
+                                    },
+                                    backdrop = topBarKyantBackdrop,
+                                ) {
+                                    Icon(
+                                        imageVector = MiuixIcons.Refresh,
+                                        contentDescription = "刷新日志列表",
+                                        modifier = Modifier.size(19.dp),
+                                        tint = MiuixTheme.colorScheme.onSurface,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                SplyraTopBarActionButton(
+                                    icon = MiuixIcons.Search,
+                                    contentDescription = "筛选检索",
+                                    backdrop = topBarKyantBackdrop,
+                                    onClick = { showSearchBar = !showSearchBar },
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .padding(end = 12.dp)
+                                        .onGloballyPositioned { moreAnchorBounds = it.boundsInWindow() },
+                                ) {
+                                    SplyraTopBarActionButton(
+                                        icon = MiuixIcons.More,
+                                        contentDescription = "更多日志操作",
+                                        backdrop = topBarKyantBackdrop,
+                                        onClick = {
+                                            menuState.open(
+                                                anchorBounds = moreAnchorBounds,
+                                                horizontalAlignment = Alignment.End,
+                                                items = listOf(
+                                                    GlassMenuItem(
+                                                        id = "batch_manage",
+                                                        label = "批量管理",
+                                                        summary = "勾选导出或删除多份日志",
+                                                        icon = MiuixIcons.SelectAll,
+                                                        enabled = filteredLogs.isNotEmpty(),
+                                                        onClick = { selectionMode = true },
+                                                    ),
+                                                    GlassMenuItem(
+                                                        id = "view_logcat",
+                                                        label = "查看应用 Logcat",
+                                                        summary = "实时诊断 Splyra 自身运行日志",
+                                                        icon = SPLYRA_NOTES_ICON,
+                                                        onClick = onOpenLogcat,
+                                                    ),
+                                                    GlassMenuItem(
+                                                        id = "auth_media",
+                                                        label = if (mediaTreeUri == null) "授权 Android/media" else "重新授权 Android/media",
+                                                        summary = "免 Root 读取宿主包 splyra_logs/",
+                                                        icon = MiuixIcons.Unlock,
+                                                        onClick = onAuthorizeMedia,
+                                                    ),
+                                                    GlassMenuItem(
+                                                        id = "clear_filtered",
+                                                        label = if (selectedPackage == null) "清空全部日志" else "清空当前应用日志",
+                                                        summary = "删除列表中可见的 ${filteredLogs.size} 份日志",
+                                                        icon = MiuixIcons.Delete,
+                                                        enabled = filteredLogs.isNotEmpty(),
+                                                        destructive = true,
+                                                        showDividerBefore = true,
+                                                        onClick = { pendingDeleteLogs = filteredLogs },
+                                                    ),
+                                                ),
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        },
+                    )
+                    AnimatedVisibility(
+                        visible = showSearchBar,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut(),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(surfaceColor.copy(alpha = 0.96f))
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                        ) {
+                            TextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                label = "按包名、日志文件名或 PID 筛选",
+                                singleLine = true,
+                                modifier = Modifier.focusRequester(searchFocusRequester),
+                                trailingIcon = if (searchQuery.isNotEmpty()) {
+                                    {
+                                        IconButton(onClick = { searchQuery = "" }) {
+                                            Icon(
+                                                imageVector = MiuixIcons.Basic.Close,
+                                                contentDescription = "清除筛选",
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
+                            )
                         }
-                    },
-                )
+                    }
+                }
             },
         ) { innerPadding ->
             Box(
@@ -398,32 +448,6 @@ fun LogsScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (showSearchBar) {
-                        item(key = "search_bar") {
-                            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
-                                TextField(
-                                    value = searchQuery,
-                                    onValueChange = { searchQuery = it },
-                                    label = "按包名、日志文件名或 PID 筛选",
-                                    singleLine = true,
-                                    trailingIcon = if (searchQuery.isNotEmpty()) {
-                                        {
-                                            IconButton(onClick = { searchQuery = "" }) {
-                                                Icon(
-                                                    imageVector = MiuixIcons.Basic.Close,
-                                                    contentDescription = "清除筛选",
-                                                    modifier = Modifier.size(16.dp),
-                                                )
-                                            }
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                )
-                            }
-                        }
-                    }
-
                     if (mediaTreeUri == null) {
                         item(key = "saf_banner") {
                             SafLogsPromptCard(

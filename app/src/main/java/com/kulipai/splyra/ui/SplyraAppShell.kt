@@ -20,6 +20,7 @@ import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -37,19 +38,25 @@ import com.kulipai.splyra.storage.MediaSafStorage
 import com.kulipai.splyra.ui.components.MiuixOverlaySlideContainer
 import com.kulipai.splyra.ui.components.SplyraLiquidBottomBar
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
+import com.kulipai.splyra.ui.editor.SoraTextMateManager
+import com.kulipai.splyra.ui.editor.SplyraLuaCompletionCatalog
 import com.kulipai.splyra.ui.navigation.SplyraTab
 import com.kulipai.splyra.ui.screen.editor.ProjectEditorScreen
 import com.kulipai.splyra.ui.screen.home.HomeScreen
 import com.kulipai.splyra.ui.screen.logs.LogViewerScreen
 import com.kulipai.splyra.ui.screen.logs.LogViewerTarget
 import com.kulipai.splyra.ui.screen.logs.LogsScreen
-import com.kulipai.splyra.ui.screen.placeholder.SettingsPlaceholderScreen
 import com.kulipai.splyra.ui.screen.projects.ProjectsScreen
+import com.kulipai.splyra.ui.screen.settings.AboutScreen
+import com.kulipai.splyra.ui.screen.settings.SettingsScreen
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop as kyantLayerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop as rememberKyantLayerBackdrop
 import io.github.libxposed.service.XposedService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.TopAppBar
@@ -62,6 +69,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 private sealed interface SplyraOverlayRoute {
     data class Editor(val projectId: String) : SplyraOverlayRoute
     data class LogViewer(val target: LogViewerTarget) : SplyraOverlayRoute
+    data object About : SplyraOverlayRoute
 }
 
 @Composable
@@ -81,6 +89,17 @@ fun SplyraAppShell(
     var logsRefreshTick by remember { mutableIntStateOf(0) }
     var editingProjectId by rememberSaveable { mutableStateOf<String?>(null) }
     var activeLogTarget by remember { mutableStateOf<LogViewerTarget?>(null) }
+    var showAboutScreen by rememberSaveable { mutableStateOf(false) }
+
+    // Pre-warm Sora TextMate grammars, font, and Lua stubs off the UI thread so editor slide-in never drops frames
+    LaunchedEffect(Unit) {
+        delay(300L)
+        withContext(Dispatchers.IO) {
+            runCatching { SoraTextMateManager.ensureInitialized(context) }
+            runCatching { SoraTextMateManager.monoTypeface(context) }
+            runCatching { SplyraLuaCompletionCatalog.ensureLoaded(context) }
+        }
+    }
 
     DisposableEffect(Unit) {
         val listener = object : App.ServiceStateListener {
@@ -119,6 +138,7 @@ fun SplyraAppShell(
     val activeOverlay: SplyraOverlayRoute? = when {
         editingProjectId != null -> SplyraOverlayRoute.Editor(editingProjectId!!)
         activeLogTarget != null -> SplyraOverlayRoute.LogViewer(activeLogTarget!!)
+        showAboutScreen -> SplyraOverlayRoute.About
         else -> null
     }
 
@@ -142,6 +162,7 @@ fun SplyraAppShell(
                         state = pagerState,
                         beyondViewportPageCount = (tabs.size - 1).coerceAtLeast(1),
                         overscrollEffect = null,
+                        userScrollEnabled = false,
                         flingBehavior = PagerDefaults.flingBehavior(
                             state = pagerState,
                             snapAnimationSpec = spring(dampingRatio = 1f, stiffness = 380f),
@@ -202,8 +223,27 @@ fun SplyraAppShell(
                                 },
                             )
 
-                            SplyraTab.SETTINGS -> SettingsPlaceholderScreen(
+                            SplyraTab.SETTINGS -> SettingsScreen(
+                                mediaTreeUri = mediaTreeUri,
                                 bottomBarClearance = bottomBarClearance,
+                                isPageActive = isPageActive,
+                                onAuthorizeMedia = {
+                                    mediaLauncher.launch(MediaSafStorage.buildMediaTreeIntent())
+                                },
+                                onClearMediaAuth = {
+                                    MediaSafStorage.clearAuthorization(context)
+                                    mediaTreeUri = null
+                                    safMessage = "已清除 SAF 授权"
+                                    logsRefreshTick++
+                                },
+                                onBackupRestored = {
+                                    projectsRefreshTick++
+                                    logsRefreshTick++
+                                    refreshTick++
+                                },
+                                onOpenAbout = {
+                                    showAboutScreen = true
+                                },
                             )
                         }
                     }
@@ -251,6 +291,11 @@ fun SplyraAppShell(
                         activeLogTarget = null
                         logsRefreshTick++
                     },
+                )
+
+                SplyraOverlayRoute.About -> AboutScreen(
+                    nativeBanner = nativeBanner,
+                    onBack = { showAboutScreen = false },
                 )
             }
         },

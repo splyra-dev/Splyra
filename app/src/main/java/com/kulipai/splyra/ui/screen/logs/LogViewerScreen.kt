@@ -18,6 +18,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -51,6 +53,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -59,9 +63,11 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -162,8 +168,20 @@ fun LogViewerScreen(
     val listState = rememberLazyListState()
     val menuState = rememberGlassMenuState()
     var moreAnchorBounds by remember { mutableStateOf(Rect.Zero) }
+    val searchFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
     val shaderSupported = isRuntimeShaderSupported()
     val menuBackdrop = if (shaderSupported) rememberKyantLayerBackdrop() else null
+
+    LaunchedEffect(showSearchBar) {
+        if (showSearchBar) {
+            delay(80L)
+            runCatching { searchFocusRequester.requestFocus() }
+            keyboardController?.show()
+        } else {
+            keyboardController?.hide()
+        }
+    }
 
     LaunchedEffect(target, loadMaxBytes, reloadTick) {
         isLoading = true
@@ -557,7 +575,9 @@ fun LogViewerScreen(
                             onValueChange = { searchQuery = it },
                             label = "搜索关键字 (${filteredLines.size} 条匹配)",
                             singleLine = true,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(searchFocusRequester),
                             trailingIcon = if (searchQuery.isNotEmpty()) {
                                 {
                                     IconButton(onClick = { searchQuery = "" }) {
@@ -606,11 +626,12 @@ fun LogViewerScreen(
 
             HorizontalDivider()
 
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
             ) {
+                val minRowWidth = (maxWidth - 24.dp).coerceAtLeast(220.dp)
                 if (isLoading && contentResult.lines.isEmpty()) {
                     Box(
                         modifier = Modifier.fillMaxSize(),
@@ -654,6 +675,7 @@ fun LogViewerScreen(
                             LogLineRow(
                                 line = line,
                                 wordWrap = wordWrap,
+                                minRowWidth = minRowWidth,
                                 monoFamily = monoFamily,
                                 isDark = isDark,
                                 selectionMode = lineSelectionMode,
@@ -1054,6 +1076,7 @@ private fun LevelFilterChip(
 private fun LogLineRow(
     line: ParsedLogLine,
     wordWrap: Boolean,
+    minRowWidth: Dp,
     monoFamily: FontFamily,
     isDark: Boolean,
     selectionMode: Boolean,
@@ -1063,6 +1086,11 @@ private fun LogLineRow(
 ) {
     val colors = MiuixTheme.colorScheme
     val tint = levelColor(line.level, isDark, colors.primary)
+    val rowWidthModifier = if (wordWrap) {
+        Modifier.fillMaxWidth()
+    } else {
+        Modifier.widthIn(min = minRowWidth)
+    }
 
     if (line.level == LogLevel.HEADER) {
         val headerBg = if (isSelected) {
@@ -1071,8 +1099,7 @@ private fun LogLineRow(
             colors.primaryContainer.copy(alpha = 0.42f)
         }
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
+            modifier = rowWidthModifier
                 .clip(RoundedCornerShape(8.dp))
                 .background(headerBg)
                 .combinedClickable(onClick = onClick, onLongClick = onLongPress)
@@ -1104,8 +1131,7 @@ private fun LogLineRow(
     }
 
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = rowWidthModifier
             .clip(RoundedCornerShape(6.dp))
             .background(rowBg)
             .combinedClickable(onClick = onClick, onLongClick = onLongPress)
@@ -1146,7 +1172,7 @@ private fun LogLineRow(
             )
         }
 
-        Column(modifier = Modifier.weight(1f, fill = wordWrap)) {
+        Column(modifier = if (wordWrap) Modifier.weight(1f) else Modifier) {
             if (!line.timestamp.isNullOrBlank() || !line.tag.isNullOrBlank()) {
                 val meta = buildString {
                     if (!line.timestamp.isNullOrBlank()) append(line.timestamp)

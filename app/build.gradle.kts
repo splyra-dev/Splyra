@@ -4,6 +4,7 @@ import java.util.Properties
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.aboutLibraries.android)
 }
 
 // ==================== 版本号 ====================
@@ -152,6 +153,16 @@ dependencies {
     compileOnly(libs.libxposed.api)
     implementation(libs.libxposed.service)
     implementation(libs.dexkit)
+
+    implementation(libs.aboutlibraries.core)
+    implementation(libs.aboutlibraries.compose.m3)
+}
+
+aboutLibraries {
+    collect {
+        fetchRemoteLicense = false
+        fetchRemoteFunding = false
+    }
 }
 
 

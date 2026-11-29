@@ -6,6 +6,8 @@ import android.provider.OpenableColumns
 import android.system.Os
 import android.system.OsConstants
 import androidx.core.content.FileProvider
+import com.kulipai.splyra.settings.SplyraSettings
+import com.kulipai.splyra.settings.StorageChannelMode
 import com.kulipai.splyra.storage.MediaSafStorage
 import io.github.libxposed.service.XposedService
 import org.json.JSONArray
@@ -279,7 +281,9 @@ object ProjectRepository {
         val codeBytes = buildZipStoredBytes(codeEntries)
         val resBytes = if (resEntries.isNotEmpty()) buildZipStoredBytes(resEntries) else null
 
-        val hasRemote = service != null &&
+        val storageMode = SplyraSettings.current(context).storageChannel
+        val hasRemote = storageMode != StorageChannelMode.MEDIA_SAF_ONLY &&
+            service != null &&
             runCatching { (service.frameworkProperties and XposedService.PROP_CAP_REMOTE) != 0L }
                 .getOrDefault(false)
 
@@ -304,6 +308,14 @@ object ProjectRepository {
                     message = "已推送至 $pkg (RemoteFile: code.sly ${formatSize(codeBytes.size)}$resNote)",
                 )
             }
+        }
+
+        if (storageMode == StorageChannelMode.REMOTE_ONLY) {
+            return PushResult(
+                success = false,
+                channel = "RemoteFile",
+                message = "当前已设为「仅 RemoteFile」，但 XposedService 远程文件通道不可用；请在「设置」切换为自动或 Android/media",
+            )
         }
 
         if (MediaSafStorage.getAuthorizedTreeUri(context) != null) {

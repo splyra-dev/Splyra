@@ -183,7 +183,25 @@ fun ProjectEditorScreen(
     val initialExpandedDirs = remember { setOf("src", "src/utils", "assets", "dex", "libs") }
     var expandedDirs by remember(projectId) { mutableStateOf(initialExpandedDirs) }
     var fileTree by remember(projectId) {
-        mutableStateOf(ProjectRepository.listFileTree(activeProject.dir, initialExpandedDirs))
+        mutableStateOf<List<ProjectFileNode>>(emptyList())
+    }
+    var editorMounted by remember(projectId) { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            runCatching { SplyraLuaCompletionCatalog.ensureLoaded(context) }
+        }
+    }
+
+    LaunchedEffect(projectId) {
+        launch(Dispatchers.IO) {
+            val loadedTree = ProjectRepository.listFileTree(activeProject.dir, expandedDirs)
+            withContext(Dispatchers.Main) {
+                fileTree = loadedTree
+            }
+        }
+        delay(220L)
+        editorMounted = true
     }
 
     // Synchronous initial tab creation prevents 1-frame empty screen / white flash before Sora mounts
@@ -765,12 +783,32 @@ fun ProjectEditorScreen(
                                     colors = ButtonDefaults.textButtonColorsPrimary(),
                                 )
                             }
+                        } else if (!editorMounted) {
+                            val previewFont = remember(context) {
+                                FontFamily(SoraTextMateManager.monoTypeface(context))
+                            }
+                            val previewSnippet = remember(activeTab.file.absolutePath) {
+                                activeTab.content.toString().lineSequence().take(40).joinToString("\n")
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(colors.surface)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                            ) {
+                                Text(
+                                    text = previewSnippet,
+                                    fontFamily = previewFont,
+                                    fontSize = editorFontSize.sp,
+                                    lineHeight = (editorFontSize * 1.45f).sp,
+                                    color = colors.onSurface.copy(alpha = 0.85f),
+                                )
+                            }
                         } else {
                             AndroidView(
                                 modifier = Modifier.fillMaxSize(),
                                 factory = { ctx ->
                                     SoraTextMateManager.ensureInitialized(ctx)
-                                    SplyraLuaCompletionCatalog.ensureLoaded(ctx)
                                     val initialTab = activeTab
                                     CodeEditor(ctx).apply {
                                         // Paint SurfaceView / View background immediately to prevent opening white flash

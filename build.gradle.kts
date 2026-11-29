@@ -2,6 +2,7 @@
 plugins {
     alias(libs.plugins.android.application) apply false
     alias(libs.plugins.kotlin.compose) apply false
+    alias(libs.plugins.aboutLibraries.android) apply false
 }
 
 // 版本号自动推导（git 提交数 -> versionCode，短 hash -> versionName 后缀）
