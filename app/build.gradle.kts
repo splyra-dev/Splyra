@@ -118,7 +118,10 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
+
+    sourceSets["main"].assets.directories.add("build/generated/luaStubsAssets")
 }
 
 dependencies {
@@ -130,6 +133,18 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+
+    implementation(libs.miuix.ui)
+    implementation(libs.miuix.preference)
+    implementation(libs.miuix.icons)
+    implementation(libs.miuix.blur)
+    implementation(libs.miuix.glass)
+    implementation(libs.kyant.backdrop)
+    implementation(libs.kyant.shapes)
+
+    implementation(platform(libs.sora.editor.bom))
+    implementation(libs.sora.editor)
+    implementation(libs.sora.language.textmate)
 
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     debugImplementation(libs.androidx.compose.ui.tooling)
@@ -221,9 +236,19 @@ tasks.register<Delete>("cleanZigNative") {
     delete("src/main/native/.zig-cache", "src/main/native/zig-out", "src/main/jniLibs")
 }
 
-// 【自动联动】每次打包 / Run APK 时，先自动检查是否需要重新编译 Zig
-tasks.matching { it.name == "preBuild" }.configureEach {
-    dependsOn(buildZigNative)
+// ==================== Lua Stubs Assets 同步 ====================
+val syncLuaStubsAssets = tasks.register<Sync>("syncLuaStubsAssets") {
+    group = "build"
+    description = "Sync lua-stubs/*.lua into generated assets for in-app Sora autocomplete"
+    from(rootProject.file("lua-stubs")) {
+        include("*.lua")
+    }
+    into(layout.buildDirectory.dir("generated/luaStubsAssets/lua-stubs"))
+}
+
+// 【自动联动】每次打包 / Run APK 时，先自动检查是否需要重新编译 Zig 与同步 lua-stubs assets
+tasks.matching { it.name == "preBuild" || it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
+    dependsOn(buildZigNative, syncLuaStubsAssets)
 }
 
 // ==================== 发布前校验 ====================

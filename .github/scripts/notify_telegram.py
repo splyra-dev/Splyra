@@ -96,24 +96,9 @@ def build_caption(kind: str, tag: str, repo: str, files: list[str]) -> str:
             lines.append(f"• <code>{fname}</code> ({fsize})")
         files_block = "\n📦 <b>产物</b>\n" + "\n".join(lines) + "\n"
 
-    commits = recent_commits(tag)
-    changes_block = ""
-    if commits:
-        kept: list[str] = []
-        for subject in commits:
-            short = subject if len(subject) <= 72 else subject[:69] + "..."
-            cand_lines = kept + [f"• {html.escape(short)}"]
-            cand_block = "\n📝 <b>更新摘要</b>\n" + "\n".join(cand_lines) + "\n"
-            if len(header) + len(files_block) + len(cand_block) + len(footer) <= MAX_CAPTION_LEN:
-                kept.append(f"• {html.escape(short)}")
-            else:
-                break
-        if kept:
-            changes_block = "\n📝 <b>更新摘要</b>\n" + "\n".join(kept) + "\n"
-
-    caption = header + files_block + changes_block + footer
+    caption = header + files_block + footer
     if len(caption) > MAX_CAPTION_LEN:
-        caption = header + files_block + footer
+        caption = header + footer
     if len(caption) > MAX_CAPTION_LEN:
         caption = (header + footer)[:MAX_CAPTION_LEN]
     return caption

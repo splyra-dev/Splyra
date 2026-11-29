@@ -1,0 +1,662 @@
+package com.kulipai.splyra.project
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.system.Os
+import android.system.OsConstants
+import androidx.core.content.FileProvider
+import com.kulipai.splyra.storage.MediaSafStorage
+import io.github.libxposed.service.XposedService
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+
+object ProjectRepository {
+    private val TEXT_EXTENSIONS = setOf(
+        "lua", "json", "txt", "md", "xml", "yaml", "yml", "ini", "conf", "prop", "properties", "cfg", "sh", "gitignore",
+    )
+    private val SKIP_FILES = setOf(".DS_Store", ".gitkeep", ".gitignore", "keystore.properties")
+    private val SKIP_DIRS = setOf(".git", ".splyra", "__pycache__", "dist", "build")
+    private val CODE_SUFFIXES = setOf(".lua", ".luac", ".json")
+
+    fun projectsRoot(context: Context): File = File(context.filesDir, "projects").apply { mkdirs() }
+
+    fun listProjects(context: Context): List<SplyraProject> {
+        val root = projectsRoot(context)
+        val dirs = root.listFiles()?.filter { it.isDirectory } ?: return emptyList()
+        return dirs.mapNotNull { parseProject(it) }
+            .sortedByDescending { it.lastModified }
+    }
+
+    fun findProject(context: Context, projectId: String): SplyraProject? {
+        val dir = File(projectsRoot(context), projectId)
+        return if (dir.isDirectory) parseProject(dir) else null
+    }
+
+    private fun parseProject(dir: File): SplyraProject? {
+        if (!dir.isDirectory) return null
+        val manifestFile = File(dir, "splyra.json")
+        val json = runCatching {
+            if (manifestFile.isFile) JSONObject(manifestFile.readText(Charsets.UTF_8)) else null
+        }.getOrNull()
+
+        val name = json?.optString("name", "")?.takeIf { it.isNotBlank() } ?: dir.name
+        val version = json?.optString("version", "")?.takeIf { it.isNotBlank() } ?: "1.0.0"
+        val targetPkg = json?.optString("package", "")?.trim().orEmpty()
+        val entry = json?.optString("entry", "")?.takeIf { it.isNotBlank() } ?: "src/main.lua"
+        val description = json?.optString("description", "")?.trim().orEmpty()
+
+        var latestMod = dir.lastModified()
+        var fileCount = 0
+        dir.walkTopDown().onEnter { d -> d.name !in SKIP_DIRS && d.name != ".git" }.forEach { f ->
+            if (f.isFile && f.name !in SKIP_FILES) {
+                fileCount++
+                if (f.lastModified() > latestMod) latestMod = f.lastModified()
+            }
+        }
+
+        return SplyraProject(
+            id = dir.name,
+            dir = dir,
+            name = name,
+            version = version,
+            targetPackage = targetPkg,
+            entry = entry,
+            description = description,
+            lastModified = latestMod,
+            fileCount = fileCount,
+        )
+    }
+
+    fun createProject(
+        context: Context,
+        name: String,
+        targetPackage: String,
+        description: String,
+        template: ProjectTemplate,
+    ): SplyraProject {
+        val cleanName = name.trim().ifEmpty { "SplyraMod" }
+        val cleanPkg = targetPackage.trim()
+        val slugBase = cleanName.lowercase()
+            .replace(Regex("[^a-z0-9._-]+"), "-")
+            .trim('-')
+            .ifEmpty { "project" }
+
+        val root = projectsRoot(context)
+        var projectDir = File(root, slugBase)
+        var suffix = 2
+        while (projectDir.exists()) {
+            projectDir = File(root, "${slugBase}_$suffix")
+            suffix++
+        }
+        projectDir.mkdirs()
+
+        listOf("src/utils", "assets", "dex", "libs/arm64-v8a").forEach { sub ->
+            File(projectDir, sub).mkdirs()
+        }
+
+        val manifest = JSONObject().apply {
+            put("name", cleanName)
+            put("version", "1.0.0")
+            put("package", cleanPkg)
+            put("entry", "src/main.lua")
+            put("luac", false)
+            put("description", description.trim().ifEmpty { "Splyra Xposed Module ($cleanName)" })
+            put("author", "")
+            put("scope", JSONArray().apply { if (cleanPkg.isNotEmpty()) put(cleanPkg) })
+        }
+
+        File(projectDir, "splyra.json").writeText(manifest.toString(2) + "\n", Charsets.UTF_8)
+        File(projectDir, "src/main.lua").writeText(templateMainLua(template), Charsets.UTF_8)
+        File(projectDir, "src/utils/helper.lua").writeText(
+            """
+            local Log = require("Log")
+            local M = {}
+
+            function M.greet(tag)
+                Log.i("[" .. tostring(tag) .. "]", "Helper loaded from .sly bundle!")
+            end
+
+            return M
+            """.trimIndent() + "\n",
+            Charsets.UTF_8,
+        )
+        val cfg = JSONObject().apply {
+            put("banner", "Splyra $cleanName")
+            put("enabled", true)
+        }
+        File(projectDir, "assets/config.json").writeText(cfg.toString(2) + "\n", Charsets.UTF_8)
+
+        return parseProject(projectDir)
+            ?: throw IllegalStateException("Failed to initialize project at ${projectDir.absolutePath}")
+    }
+
+    fun deleteProjects(projects: List<SplyraProject>): Int {
+        var deleted = 0
+        for (p in projects) {
+            if (p.dir.exists() && p.dir.deleteRecursively()) {
+                deleted++
+            }
+        }
+        return deleted
+    }
+
+    fun exportProjectSly(context: Context, project: SplyraProject): Uri {
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val safeName = project.name.replace(Regex("[^A-Za-z0-9._\\u4e00-\\u9fa5-]+"), "_").trim('_').ifEmpty { project.id }
+        val outFile = File(exportDir, "$safeName.sly")
+        writeZipStored(outFile, collectArchiveEntries(project.dir))
+        return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+    }
+
+    fun exportMultipleProjectsZip(context: Context, projects: List<SplyraProject>): Uri {
+        require(projects.isNotEmpty()) { "No projects selected for export" }
+        if (projects.size == 1) return exportProjectSly(context, projects.first())
+
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val outFile = File(exportDir, "splyra-projects-${System.currentTimeMillis()}.zip")
+        val usedNames = mutableSetOf<String>()
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(outFile))).use { zos ->
+            for (proj in projects) {
+                val safeBase = proj.name.replace(Regex("[^A-Za-z0-9._\\u4e00-\\u9fa5-]+"), "_").trim('_').ifEmpty { proj.id }
+                var entryName = "$safeBase.sly"
+                var idx = 2
+                while (!usedNames.add(entryName)) {
+                    entryName = "${safeBase}_$idx.sly"
+                    idx++
+                }
+                val slyBytes = buildZipStoredBytes(collectArchiveEntries(proj.dir))
+                putStoredEntry(zos, entryName, slyBytes)
+            }
+        }
+        return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+    }
+
+    fun importProjectSly(context: Context, uri: Uri): SplyraProject {
+        val rawDisplay = queryDisplayName(context, uri)
+            ?.substringBeforeLast('.')
+            ?.replace(Regex("[^a-zA-Z0-9._-]+"), "-")
+            ?.trim('-')
+            ?.ifEmpty { null }
+            ?: "imported_${System.currentTimeMillis()}"
+
+        val root = projectsRoot(context)
+        var targetDir = File(root, rawDisplay)
+        var suffix = 2
+        while (targetDir.exists()) {
+            targetDir = File(root, "${rawDisplay}_$suffix")
+            suffix++
+        }
+        targetDir.mkdirs()
+
+        var entryCount = 0
+        try {
+            val rootCanonical = targetDir.canonicalPath
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                ZipInputStream(input).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        val rel = entry.name.replace('\\', '/').trimStart('/')
+                        if (rel.isNotEmpty() && !entry.isDirectory) {
+                            val outFile = File(targetDir, rel)
+                            val outCanonical = outFile.canonicalPath
+                            if (!outCanonical.startsWith(rootCanonical + File.separator)) {
+                                throw SecurityException("Unsafe zip entry path: ${entry.name}")
+                            }
+                            outFile.parentFile?.mkdirs()
+                            FileOutputStream(outFile).use { fos ->
+                                zis.copyTo(fos)
+                            }
+                            entryCount++
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+            } ?: throw IllegalStateException("无法读取所选文件")
+
+            if (entryCount == 0) {
+                throw IllegalStateException("所选 .sly 文件不包含任何有效内容")
+            }
+
+            val manifestFile = File(targetDir, "splyra.json")
+            if (!manifestFile.isFile) {
+                val fallback = JSONObject().apply {
+                    put("name", rawDisplay)
+                    put("version", "1.0.0")
+                    put("package", "")
+                    put("entry", "src/main.lua")
+                    put("luac", false)
+                    put("description", "Imported .sly project")
+                    put("scope", JSONArray())
+                }
+                manifestFile.writeText(fallback.toString(2) + "\n", Charsets.UTF_8)
+            }
+            listOf("src", "assets", "dex", "libs").forEach { sub ->
+                File(targetDir, sub).mkdirs()
+            }
+            return parseProject(targetDir)
+                ?: throw IllegalStateException("导入后的项目结构解析失败")
+        } catch (t: Throwable) {
+            targetDir.deleteRecursively()
+            throw t
+        }
+    }
+
+    fun pushProjectToTarget(
+        context: Context,
+        project: SplyraProject,
+        service: XposedService?,
+        targetPackageOverride: String? = null,
+    ): PushResult {
+        val refreshed = findProject(context, project.id) ?: project
+        val pkg = (targetPackageOverride ?: refreshed.targetPackage).trim()
+        if (pkg.isEmpty()) {
+            return PushResult(
+                success = false,
+                channel = "配置缺失",
+                message = "请在 splyra.json 中配置 target \"package\" 后再推送",
+            )
+        }
+
+        val (codeEntries, resEntries) = collectRuntimeBundles(refreshed.dir)
+        if (codeEntries.none { (name, _) -> name.endsWith(".lua") || name.endsWith(".luac") }) {
+            return PushResult(
+                success = false,
+                channel = "脚本缺失",
+                message = "项目中未找到 .lua/.luac 脚本（请检查 src/）",
+            )
+        }
+
+        val codeBytes = buildZipStoredBytes(codeEntries)
+        val resBytes = if (resEntries.isNotEmpty()) buildZipStoredBytes(resEntries) else null
+
+        val hasRemote = service != null &&
+            runCatching { (service.frameworkProperties and XposedService.PROP_CAP_REMOTE) != 0L }
+                .getOrDefault(false)
+
+        if (hasRemote && service != null) {
+            val remoteOk = runCatching {
+                val codeName = "splyra_code_$pkg.sly"
+                val resName = "splyra_res_$pkg.sly"
+                runCatching { service.deleteRemoteFile("splyra_$pkg.lua") }
+                runCatching { service.deleteRemoteFile("splyra_$pkg.luac") }
+                writeRemoteFile(service, codeName, codeBytes)
+                if (resBytes != null) {
+                    writeRemoteFile(service, resName, resBytes)
+                } else {
+                    runCatching { service.deleteRemoteFile(resName) }
+                }
+            }
+            if (remoteOk.isSuccess) {
+                val resNote = if (resBytes != null) " + res.sly (${formatSize(resBytes.size)})" else ""
+                return PushResult(
+                    success = true,
+                    channel = "RemoteFile",
+                    message = "已推送至 $pkg (RemoteFile: code.sly ${formatSize(codeBytes.size)}$resNote)",
+                )
+            }
+        }
+
+        if (MediaSafStorage.getAuthorizedTreeUri(context) != null) {
+            val codeOk = MediaSafStorage.writePackageFile(context, pkg, "code.sly", codeBytes)
+            val resOk = if (resBytes != null) {
+                MediaSafStorage.writePackageFile(context, pkg, "res.sly", resBytes)
+            } else {
+                true
+            }
+            if (codeOk && resOk) {
+                val resNote = if (resBytes != null) " + res.sly" else ""
+                return PushResult(
+                    success = true,
+                    channel = "Android/media SAF",
+                    message = "已推送至 $pkg (Android/media/.splyra: code.sly$resNote)",
+                )
+            }
+            return PushResult(
+                success = false,
+                channel = "Android/media SAF",
+                message = "写入 Android/media/$pkg/.splyra 失败，请检查 SAF 授权后重试",
+            )
+        }
+
+        return PushResult(
+            success = false,
+            channel = "无可用通道",
+            message = "RemoteFile 不可用且尚未授权 Android/media，请到「主页」激活模块或授权 SAF 通道",
+        )
+    }
+
+    fun listFileTree(projectDir: File, expandedDirs: Set<String>): List<ProjectFileNode> {
+        val result = mutableListOf<ProjectFileNode>()
+        fun walk(dir: File, depth: Int) {
+            val children = dir.listFiles()
+                ?.filter { f ->
+                    val skipDir = f.isDirectory && f.name in SKIP_DIRS
+                    val skipFile = f.isFile && f.name in SKIP_FILES
+                    !skipDir && !skipFile
+                }
+                ?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+                ?: return
+            for (child in children) {
+                val rel = child.relativeTo(projectDir).invariantSeparatorsPath
+                result.add(
+                    ProjectFileNode(
+                        file = child,
+                        relativePath = rel,
+                        name = child.name,
+                        isDirectory = child.isDirectory,
+                        depth = depth,
+                    ),
+                )
+                if (child.isDirectory && rel in expandedDirs) {
+                    walk(child, depth + 1)
+                }
+            }
+        }
+        walk(projectDir, 0)
+        return result
+    }
+
+    fun findDefaultEntryFile(project: SplyraProject): File? {
+        val configured = File(project.dir, project.entry)
+        if (configured.isFile && isEditableTextFile(configured)) return configured
+        val fallbackMain = File(project.dir, "src/main.lua")
+        if (fallbackMain.isFile) return fallbackMain
+        return project.dir.walkTopDown()
+            .onEnter { it.name !in SKIP_DIRS }
+            .firstOrNull { it.isFile && isEditableTextFile(it) }
+    }
+
+    fun isEditableTextFile(file: File): Boolean {
+        if (!file.isFile) return false
+        val ext = file.extension.lowercase()
+        if (ext in TEXT_EXTENSIONS) return true
+        return file.name in setOf("splyra.json", ".luarc.json")
+    }
+
+    fun createFile(projectDir: File, parentRelDir: String, rawName: String): Result<File> = runCatching {
+        val cleanName = rawName.trim().replace('\\', '/')
+        require(cleanName.isNotEmpty() && !cleanName.contains("..")) { "文件名不合法" }
+        val baseDir = if (parentRelDir.isBlank()) projectDir else File(projectDir, parentRelDir)
+        val target = File(baseDir, cleanName)
+        require(target.canonicalPath.startsWith(projectDir.canonicalPath + File.separator)) { "路径越界" }
+        require(!target.exists()) { "文件已存在: ${target.name}" }
+        target.parentFile?.mkdirs()
+        val initialText = when {
+            target.name.endsWith(".lua", ignoreCase = true) ->
+                "local Log = require(\"Log\")\n\n"
+            target.name.endsWith(".json", ignoreCase = true) ->
+                "{\n}\n"
+            else -> ""
+        }
+        target.writeText(initialText, Charsets.UTF_8)
+        target
+    }
+
+    fun createFolder(projectDir: File, parentRelDir: String, rawName: String): Result<File> = runCatching {
+        val cleanName = rawName.trim().replace('\\', '/')
+        require(cleanName.isNotEmpty() && !cleanName.contains("..")) { "目录名不合法" }
+        val baseDir = if (parentRelDir.isBlank()) projectDir else File(projectDir, parentRelDir)
+        val target = File(baseDir, cleanName)
+        require(target.canonicalPath.startsWith(projectDir.canonicalPath + File.separator)) { "路径越界" }
+        require(!target.exists()) { "目录已存在: ${target.name}" }
+        if (!target.mkdirs()) throw IllegalStateException("创建目录失败")
+        target
+    }
+
+    fun renameFile(projectDir: File, target: File, newName: String): Result<File> = runCatching {
+        val clean = newName.trim()
+        require(clean.isNotEmpty() && !clean.contains('/') && !clean.contains('\\') && clean != "." && clean != "..") {
+            "新名称不合法"
+        }
+        val dest = File(target.parentFile ?: projectDir, clean)
+        require(!dest.exists()) { "同名文件或目录已存在" }
+        if (!target.renameTo(dest)) throw IllegalStateException("重命名失败")
+        dest
+    }
+
+    fun deleteFileNode(target: File): Boolean = target.deleteRecursively()
+
+    fun importExternalFile(context: Context, uri: Uri, targetDir: File): Result<File> = runCatching {
+        val rawName = queryDisplayName(context, uri)
+            ?.replace('/', '_')
+            ?.replace('\\', '_')
+            ?.ifBlank { null }
+            ?: "imported_${System.currentTimeMillis()}"
+        targetDir.mkdirs()
+        var dest = File(targetDir, rawName)
+        if (dest.exists()) {
+            val stem = rawName.substringBeforeLast('.', rawName)
+            val ext = rawName.substringAfterLast('.', "")
+            val extSuffix = if (ext.isNotEmpty() && rawName.contains('.')) ".$ext" else ""
+            dest = File(targetDir, "${stem}_${System.currentTimeMillis()}$extSuffix")
+        }
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(dest).use { output -> input.copyTo(output) }
+        } ?: throw IllegalStateException("无法读取外部文件")
+        dest
+    }
+
+    private fun writeRemoteFile(service: XposedService, name: String, data: ByteArray) {
+        service.openRemoteFile(name).use { pfd ->
+            Os.ftruncate(pfd.fileDescriptor, 0L)
+            Os.lseek(pfd.fileDescriptor, 0L, OsConstants.SEEK_SET)
+            FileOutputStream(pfd.fileDescriptor).use { fos ->
+                fos.write(data)
+                fos.flush()
+            }
+        }
+    }
+
+    private fun collectArchiveEntries(projectDir: File): List<Pair<String, ByteArray>> {
+        val entries = mutableListOf<Pair<String, ByteArray>>()
+        projectDir.walkTopDown()
+            .onEnter { it.name !in SKIP_DIRS && it.name != ".git" }
+            .filter { f ->
+                f.isFile && f.name !in SKIP_FILES && !f.name.endsWith(".sly") && !f.name.endsWith(".apk")
+            }
+            .sortedBy { it.relativeTo(projectDir).invariantSeparatorsPath }
+            .forEach { file ->
+                val rel = file.relativeTo(projectDir).invariantSeparatorsPath
+                entries.add(rel to file.readBytes())
+            }
+        return entries
+    }
+
+    private fun collectRuntimeBundles(
+        projectDir: File,
+    ): Pair<List<Pair<String, ByteArray>>, List<Pair<String, ByteArray>>> {
+        val codeEntries = mutableListOf<Pair<String, ByteArray>>()
+        val seenCode = mutableSetOf<String>()
+
+        val manifestFile = File(projectDir, "splyra.json")
+        var manifestJson: JSONObject? = null
+        if (manifestFile.isFile) {
+            val raw = manifestFile.readBytes()
+            codeEntries.add("splyra.json" to raw)
+            seenCode.add("splyra.json")
+            manifestJson = runCatching { JSONObject(raw.toString(Charsets.UTF_8)) }.getOrNull()
+        }
+
+        val srcDir = File(projectDir, "src")
+        val walkRoot = if (srcDir.isDirectory) srcDir else projectDir
+        walkRoot.walkTopDown()
+            .onEnter { d -> d.name !in SKIP_DIRS && d.name !in setOf("assets", "dex", "libs") }
+            .filter { f ->
+                f.isFile &&
+                    f.name !in SKIP_FILES &&
+                    f.name !in setOf(".luarc.json", "splyra.json") &&
+                    !f.name.endsWith(".sly") &&
+                    !f.name.endsWith(".apk")
+            }
+            .sortedBy { it.relativeTo(projectDir).invariantSeparatorsPath }
+            .forEach { file ->
+                val rel = file.relativeTo(projectDir).invariantSeparatorsPath
+                val lower = file.name.lowercase()
+                if (CODE_SUFFIXES.any { lower.endsWith(it) } && seenCode.add(rel)) {
+                    codeEntries.add(rel to file.readBytes())
+                }
+            }
+
+        for (key in listOf("entry", "page")) {
+            val decl = manifestJson?.optString(key, "")?.trim()?.trimStart('/')?.replace('\\', '/')
+            if (!decl.isNullOrEmpty()) {
+                val f = File(projectDir, decl)
+                if (f.isFile && seenCode.add(decl)) {
+                    codeEntries.add(decl to f.readBytes())
+                }
+            }
+        }
+
+        val resEntries = mutableListOf<Pair<String, ByteArray>>()
+        for (resSub in listOf("assets", "dex", "libs")) {
+            val subDir = File(projectDir, resSub)
+            if (!subDir.isDirectory) continue
+            subDir.walkTopDown()
+                .onEnter { d -> d.name != ".git" && d.name != "__pycache__" }
+                .filter { f -> f.isFile && f.name !in SKIP_FILES && !f.name.endsWith(".sly") }
+                .sortedBy { it.relativeTo(projectDir).invariantSeparatorsPath }
+                .forEach { file ->
+                    val rel = file.relativeTo(projectDir).invariantSeparatorsPath
+                    resEntries.add(rel to file.readBytes())
+                }
+        }
+
+        return codeEntries to resEntries
+    }
+
+    private fun buildZipStoredBytes(entries: List<Pair<String, ByteArray>>): ByteArray {
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(BufferedOutputStream(baos)).use { zos ->
+            for ((name, bytes) in entries) {
+                putStoredEntry(zos, name, bytes)
+            }
+        }
+        return baos.toByteArray()
+    }
+
+    private fun writeZipStored(outFile: File, entries: List<Pair<String, ByteArray>>) {
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(outFile))).use { zos ->
+            for ((name, bytes) in entries) {
+                putStoredEntry(zos, name, bytes)
+            }
+        }
+    }
+
+    private fun putStoredEntry(zos: ZipOutputStream, name: String, data: ByteArray) {
+        val crc = CRC32().apply { update(data) }
+        val zi = ZipEntry(name).apply {
+            method = ZipEntry.STORED
+            size = data.size.toLong()
+            compressedSize = data.size.toLong()
+            this.crc = crc.value
+        }
+        zos.putNextEntry(zi)
+        zos.write(data)
+        zos.closeEntry()
+    }
+
+    private fun queryDisplayName(context: Context, uri: Uri): String? {
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) return c.getString(idx)
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')
+    }
+
+    private fun formatSize(bytes: Int): String = when {
+        bytes < 1024 -> "${bytes}B"
+        bytes < 1024 * 1024 -> String.format("%.1fKB", bytes / 1024f)
+        else -> String.format("%.2fMB", bytes / (1024f * 1024f))
+    }
+
+    private fun templateMainLua(template: ProjectTemplate): String = when (template) {
+        ProjectTemplate.UI -> """
+            local Log = require("Log")
+            local Sys = require("Sys")
+            local Ui = require("Ui")
+            local Bundle = require("Bundle")
+            local Helper = require("utils.helper")
+
+            function onApplicationCreate(app)
+                Helper.greet("ui-mod")
+                local cfg = Bundle.read("assets/config.json") or "{}"
+                local enabled = Ui.state(false, "demo_switch")
+                Ui.Overlay("main", function()
+                    Ui.Tab("控制", function()
+                        Ui.Text("Splyra Project Overlay"):bold()
+                        Ui.Switch("功能开关", enabled, function(v)
+                            Log.i("[ui]", "switch ->", tostring(v))
+                        end)
+                        Ui.Text("Assets: " .. cfg):textSize(11)
+                    end)
+                    Ui.Tab("日志", function() Ui.LogView() end)
+                    Ui.Tab("REPL", function() Ui.ReplBox() end)
+                end):title("Splyra Mod"):theme("dark"):width(300):height(360):expanded(true)
+                Log.i("[project]", "UI initialized in", Sys.packageName())
+            end
+        """.trimIndent() + "\n"
+
+        ProjectTemplate.DEX -> """
+            local Log = require("Log")
+            local Dex = require("Dex")
+            local Sys = require("Sys")
+            local Helper = require("utils.helper")
+
+            function onPackageReady(param)
+                Helper.greet("dex-mod")
+                local pkg = param.packageName
+                local target = Dex.cached("main_entry_v1", function(d)
+                    return {
+                        methods = d:findMethods({ packages = { pkg }, limit = 5 }),
+                    }
+                end)
+                Log.i("[dex-mod]", "cached methods=", #(target.methods or {}), "pid=", Sys.pid())
+            end
+        """.trimIndent() + "\n"
+
+        ProjectTemplate.IL2CPP -> """
+            local Log = require("Log")
+            local Il2Cpp = require("Il2Cpp")
+            local Helper = require("utils.helper")
+
+            function onPackageReady(param)
+                Helper.greet("il2cpp-mod")
+                Il2Cpp.perform(function()
+                    local assemblies = Il2Cpp.assemblies() or {}
+                    Log.i("[il2cpp-mod]", "runtime ready, assemblies=", #assemblies)
+                end)
+            end
+        """.trimIndent() + "\n"
+
+        ProjectTemplate.BASIC -> """
+            local Log = require("Log")
+            local Sys = require("Sys")
+            local Bundle = require("Bundle")
+            local Helper = require("utils.helper")
+
+            function onNativeInit()
+                Helper.greet("native")
+                local cfg = Bundle.read("assets/config.json")
+                Log.i("[project]", "onNativeInit asset=", tostring(cfg))
+            end
+
+            function onPackageReady(param)
+                Log.i("[project]", "onPackageReady pkg=", param.packageName, "proc=", Sys.processName())
+            end
+        """.trimIndent() + "\n"
+    }
+}
