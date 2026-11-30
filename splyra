@@ -112,6 +112,10 @@ def remote_bundle_names(pkg=None):
     )
 
 
+def remote_disabled_name(pkg):
+    return f"splyra_disabled_{pkg}"
+
+
 def media_script_dir(pkg):
     return f"/sdcard/Android/media/{pkg}/.splyra"
 
@@ -413,6 +417,169 @@ def clear_remote_scripts():
     return bool(res and res.startswith("OK:")), res
 
 
+def pause_remote_script(pkg):
+    res = send_module_broadcast("com.kulipai.splyra.ACTION_SCRIPT", {"op": "pause", "package": pkg})
+    return bool(res and res.startswith("OK:")), res
+
+
+def resume_remote_script(pkg):
+    res = send_module_broadcast("com.kulipai.splyra.ACTION_SCRIPT", {"op": "resume", "package": pkg})
+    return bool(res and res.startswith("OK:")), res
+
+
+def list_media_deployments(pkg=None):
+    """扫描 `/sdcard/Android/media/<pkg>/.splyra/` 下的持久化脚本与 `.disabled` 状态。"""
+    target_glob = shlex.quote(pkg) if pkg else "*"
+    cmd = (
+        f"for d in /sdcard/Android/media/{target_glob}/.splyra; do "
+        f"[ -d \"$d\" ] || continue; "
+        f"p=${{d%/\\.splyra}}; p=${{p##*/}}; "
+        f"paused=0; [ -e \"$d/.disabled\" ] && paused=1; "
+        f"for f in code.sly res.sly res.sha256 script.lua script.luac; do "
+        f"if [ -f \"$d/$f\" ]; then "
+        f"sz=$(wc -c < \"$d/$f\" 2>/dev/null || echo 0); "
+        f"printf '%s\\t%s\\t%s\\t%s\\n' \"$p\" \"$f\" \"$sz\" \"$paused\"; "
+        f"fi; done; done"
+    )
+    out, err = adb_shell_script(cmd, check=False)
+    if out is None:
+        return [], err or "adb shell failed"
+    grouped = {}
+    for line in out.splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) < 4:
+            continue
+        p_name, fname, sz_raw, paused_raw = parts[0], parts[1], parts[2], parts[3]
+        try:
+            sz = int(sz_raw)
+        except ValueError:
+            sz = 0
+        entry = grouped.setdefault(
+            p_name,
+            {"package": p_name, "paused": paused_raw == "1", "files": [], "total_bytes": 0},
+        )
+        entry["paused"] = entry["paused"] or (paused_raw == "1")
+        entry["files"].append({"name": fname, "size": sz})
+        entry["total_bytes"] += max(0, sz)
+    return [grouped[k] for k in sorted(grouped.keys())], None
+
+
+def set_media_paused(pkg, paused):
+    if not pkg:
+        return False, "missing package"
+    mdir = media_script_dir(pkg)
+    marker = f"{mdir}/.disabled"
+    if paused:
+        q_dir = shlex.quote(mdir)
+        q_marker = shlex.quote(marker)
+        out, err = adb_shell_script(f"mkdir -p {q_dir} && printf '1\\n' > {q_marker}", check=False)
+        if out is None:
+            return False, err or "failed to write .disabled"
+        return True, marker
+    out, err = adb_shell_argv("rm", "-f", marker, check=False)
+    if out is None:
+        return False, err or "failed to remove .disabled"
+    return True, marker
+
+
+def clear_all_media_deployments():
+    deps, err = list_media_deployments()
+    if err and not deps:
+        return 0, err
+    for d in deps:
+        clear_media_pkg_dir(d["package"])
+    return len(deps), None
+
+
+def build_deployment_summary(remote_files, media_deployments):
+    """按目标包名合并 RemoteFile 与 Android/media 持久化状态（纯函数，便于单测）。"""
+    groups = {}
+
+    def ensure_grp(pkg, is_default=False):
+        key = "__global_default__" if is_default else pkg
+        return groups.setdefault(
+            key,
+            {
+                "package": pkg,
+                "default": is_default,
+                "channels": [],
+                "remote_files": [],
+                "media_files": [],
+                "total_bytes": 0,
+                "paused": False,
+                "_remote_paused": False,
+                "_media_paused": False,
+            },
+        )
+
+    remote_disabled = set()
+    for rf in remote_files or []:
+        name = str(rf.get("name") or "")
+        if name.startswith("splyra_disabled_"):
+            p = name[len("splyra_disabled_"):].strip()
+            if p:
+                remote_disabled.add(p)
+
+    for rf in remote_files or []:
+        name = str(rf.get("name") or "")
+        sz = rf.get("size", 0)
+        if not isinstance(sz, int) or sz < 0:
+            sz = 0
+        if not name.startswith("splyra_") or name.startswith("splyra_disabled_"):
+            continue
+        grp = None
+        if name in (
+            "splyra_default.sly",
+            "splyra_default_res.sly",
+            "splyra_default_res.sha256",
+            "splyra_default.lua",
+            "splyra_default.luac",
+        ):
+            grp = ensure_grp("default", is_default=True)
+        else:
+            m = (
+                re.match(r"^splyra_code_(.+)\.sly$", name)
+                or re.match(r"^splyra_res_(.+)\.sly$", name)
+                or re.match(r"^splyra_res_(.+)\.sha256$", name)
+                or re.match(r"^splyra_([A-Za-z0-9_.-]+)\.(luac|lua)$", name)
+            )
+            if m:
+                grp = ensure_grp(m.group(1), is_default=False)
+        if grp is None:
+            continue
+        if "RemoteFile" not in grp["channels"]:
+            grp["channels"].append("RemoteFile")
+        grp["remote_files"].append(name)
+        grp["total_bytes"] += sz
+
+    for md in media_deployments or []:
+        pkg = md.get("package")
+        if not pkg:
+            continue
+        grp = ensure_grp(pkg, is_default=False)
+        if "Android/media" not in grp["channels"]:
+            grp["channels"].append("Android/media")
+        for f in md.get("files") or []:
+            grp["media_files"].append(f.get("name"))
+            sz = f.get("size", 0)
+            if isinstance(sz, int) and sz > 0:
+                grp["total_bytes"] += sz
+        grp["_media_paused"] = bool(md.get("paused"))
+
+    result = []
+    for grp in groups.values():
+        if not grp["remote_files"] and not grp["media_files"]:
+            continue
+        if not grp["default"] and "RemoteFile" in grp["channels"]:
+            grp["_remote_paused"] = grp["package"] in remote_disabled
+        grp["paused"] = False if grp["default"] else (grp["_remote_paused"] or grp["_media_paused"])
+        grp.pop("_remote_paused", None)
+        grp.pop("_media_paused", None)
+        result.append(grp)
+
+    return sorted(result, key=lambda g: (bool(g["default"]), bool(g["paused"]), str(g["package"]).lower()))
+
+
 def push_via_media(raw_bytes, pkg, filename, stale_files=None):
     """Tier 2: 推送到 `/sdcard/Android/media/<pkg>/.splyra/<filename>` 并自动创建 `.nomedia`"""
     mdir = media_script_dir(pkg)
@@ -455,7 +622,7 @@ def clear_media_pkg_dir(pkg):
     adb_shell_argv(
         "rm", "-f",
         f"{mdir}/code.sly", f"{mdir}/res.sly", f"{mdir}/res.sha256",
-        f"{mdir}/script.lua", f"{mdir}/script.luac",
+        f"{mdir}/script.lua", f"{mdir}/script.luac", f"{mdir}/.disabled",
         check=False,
     )
     # 仅当目录里再无其它文件时才清理 .nomedia 并删除空目录；
@@ -933,9 +1100,12 @@ def cmd_push(args):
             rname = remote_script_name(pkg, is_luac=is_luac)
             r_stale = remote_script_name(pkg, is_luac=not is_luac)
             b_code, b_res, b_sha = remote_bundle_names(pkg)
+            stale_rf = [r_stale, b_code, b_res, b_sha]
+            if pkg:
+                stale_rf.append(remote_disabled_name(pkg))
             log_info(f"推送脚本 (RemoteFile): {src} -> {rname}")
             ok_rf, msg_rf = push_via_remote_file(
-                payload_bytes, rname, stale_names=[r_stale, b_code, b_res, b_sha]
+                payload_bytes, rname, stale_names=stale_rf
             )
             if ok_rf:
                 if pkg:
@@ -951,7 +1121,7 @@ def cmd_push(args):
         # Tier 2: Android/media/<pkg>/.splyra/ （免 Root 自动回退或显式 --media）
         if not custom_dest and not force_tmp and pkg:
             mname = "script.luac" if is_luac else "script.lua"
-            mstale = ["script.lua" if is_luac else "script.luac", "code.sly", "res.sly", "res.sha256"]
+            mstale = ["script.lua" if is_luac else "script.luac", "code.sly", "res.sly", "res.sha256", ".disabled"]
             log_info(f"推送脚本 (Android/media): {src} -> {media_script_dir(pkg)}/{mname}")
             ok_m, res_m = push_via_media(payload_bytes, pkg, mname, stale_files=mstale)
             if ok_m:
@@ -2379,7 +2549,8 @@ def push_project(args, project_dir=None):
 
     # Tier 1: RemoteFile (支持流式直写与 res.sha256 哈希跳过)
     if not force_tmp and not force_media:
-        ok_code, msg_code = push_via_remote_file(code_bytes, r_code, stale_names=[s_lua, s_luac])
+        stale_rf_proj = [s_lua, s_luac] + ([remote_disabled_name(pkg)] if pkg else [])
+        ok_code, msg_code = push_via_remote_file(code_bytes, r_code, stale_names=stale_rf_proj)
         if ok_code:
             if pkg:
                 clear_media_pkg_dir(pkg)
@@ -2407,7 +2578,7 @@ def push_project(args, project_dir=None):
 
     # Tier 2: Android/media/<pkg>/.splyra/
     if not force_tmp and pkg:
-        ok_m, res_m = push_via_media(code_bytes, pkg, "code.sly", stale_files=["script.lua", "script.luac"])
+        ok_m, res_m = push_via_media(code_bytes, pkg, "code.sly", stale_files=["script.lua", "script.luac", ".disabled"])
         if ok_m:
             delete_remote_script(r_code, extra_names=[r_res, r_sha, s_lua, s_luac])
             clear_tmp_pkg_files(pkg)
@@ -3354,48 +3525,113 @@ def cmd_logs(args):
 # ==================== RemoteFile 脚本管理 (`splyra scripts`) ====================
 
 def cmd_scripts(args):
-    """管理 LSPosed RemoteFile 托管的持久化启动脚本"""
+    """管理持久化启动脚本 (LSPosed RemoteFile + Android/media，支持 list/pause/resume/rm/clear)"""
     json_mode = getattr(args, "json", False)
     set_json_mode(json_mode)
     action = getattr(args, "scripts_action", "list") or "list"
+    if action == "disable":
+        action = "pause"
+    elif action == "enable":
+        action = "resume"
     raw_pkg = getattr(args, "package", None)
     pkg = resolve_package(raw_pkg) if raw_pkg else None
     target = getattr(args, "target", None)
+    media_only = bool(getattr(args, "media", False))
+    include_all = bool(getattr(args, "all", False))
 
     if action == "list":
-        files, err = list_remote_scripts()
-        if files is None:
+        files, err = ([], None) if media_only else list_remote_scripts()
+        if not media_only and files is None and pkg:
+            # RemoteFile 不可用时仍尝试读取 Android/media 部署状态
+            files = []
+        media_deps, media_err = list_media_deployments(pkg=pkg)
+        if files is None and not media_deps:
             abort_cli(f"获取 RemoteFile 列表失败: {err}")
+        remote_list = files or []
         if pkg:
-            prefixes = (f"splyra_{pkg}.", f"splyra_code_{pkg}.", f"splyra_res_{pkg}.")
-            files = [f for f in files if f.get("name", "").startswith(prefixes)]
+            prefixes = (
+                f"splyra_{pkg}.",
+                f"splyra_code_{pkg}.",
+                f"splyra_res_{pkg}.",
+                remote_disabled_name(pkg),
+            )
+            remote_list = [f for f in remote_list if f.get("name", "") == remote_disabled_name(pkg) or f.get("name", "").startswith(prefixes)]
+        summary = build_deployment_summary(remote_list, media_deps)
         if json_mode:
-            emit_json({"ok": True, "action": "list", "package": pkg, "files": files})
+            emit_json({
+                "ok": True,
+                "action": "list",
+                "package": pkg,
+                "files": remote_list,
+                "media_deployments": media_deps,
+                "deployments": summary,
+            })
             return
-        if not files:
-            log_warn("RemoteFile 目录中暂无匹配的脚本。" if pkg else "RemoteFile 目录中暂无脚本。")
+        if not summary:
+            log_warn("暂无匹配的持久化脚本。" if pkg else "RemoteFile 与 Android/media 暂无持久化脚本。")
             return
-        log_info(f"RemoteFile 共有 {len(files)} 个文件：")
-        for f in files:
-            sz = f.get("size", -1)
-            sz_str = format_human_size(sz) if isinstance(sz, int) and sz >= 0 else "?"
-            print(f"  {Color.GREEN}{f['name']}{Color.RESET}  {Color.CYAN}{sz_str}{Color.RESET}")
+        log_info(f"共有 {len(summary)} 个持久化目标：")
+        for item in summary:
+            status_tag = f"{Color.YELLOW}[已暂停]{Color.RESET}" if item["paused"] else f"{Color.GREEN}[运行中]{Color.RESET}"
+            channels_str = ", ".join(item["channels"])
+            sz_str = format_human_size(item["total_bytes"]) if item["total_bytes"] > 0 else "0B"
+            all_names = ", ".join(item["remote_files"] + item["media_files"])
+            print(f"  {status_tag} {Color.CYAN}{item['package']}{Color.RESET}  ({channels_str}, {sz_str})")
+            if all_names:
+                print(f"      文件: {all_names}")
+        return
+
+    if action in ("pause", "resume"):
+        want_pause = action == "pause"
+        if not pkg:
+            abort_cli(f"请指定 `-p <pkg>`: splyra scripts {action} -p 0x5")
+        updated_channels = []
+        if not media_only:
+            ok_rf, msg_rf = pause_remote_script(pkg) if want_pause else resume_remote_script(pkg)
+            if ok_rf:
+                updated_channels.append("RemoteFile")
+        media_deps, _ = list_media_deployments(pkg=pkg)
+        if media_only or media_deps:
+            ok_m, _ = set_media_paused(pkg, want_pause)
+            if ok_m:
+                updated_channels.append("Android/media")
+        if not updated_channels:
+            abort_cli(f"{'暂停' if want_pause else '恢复'} {pkg} 失败：RemoteFile 与 Android/media 均不可用")
+        if json_mode:
+            emit_json({
+                "ok": True,
+                "action": action,
+                "package": pkg,
+                "paused": want_pause,
+                "channels": updated_channels,
+            })
+        else:
+            verb = "已暂停" if want_pause else "已恢复"
+            log_success(f"{verb} {pkg} 自动注入 ({', '.join(updated_channels)})，重启目标应用生效")
         return
 
     if action == "rm":
         if pkg:
-            b_code, b_res, b_sha = remote_bundle_names(pkg)
-            ok, msg = delete_remote_script(
-                remote_script_name(pkg, is_luac=False),
-                remote_script_name(pkg, is_luac=True),
-                extra_names=[b_code, b_res, b_sha],
-            )
-            if not ok:
-                abort_cli(f"删除 RemoteFile 失败: {msg}")
+            removed_from = []
+            if not media_only:
+                b_code, b_res, b_sha = remote_bundle_names(pkg)
+                ok, msg = delete_remote_script(
+                    remote_script_name(pkg, is_luac=False),
+                    remote_script_name(pkg, is_luac=True),
+                    extra_names=[b_code, b_res, b_sha, remote_disabled_name(pkg)],
+                )
+                if ok:
+                    removed_from.append(f"RemoteFile ({msg})")
+            media_deps, _ = list_media_deployments(pkg=pkg)
+            if media_only or media_deps:
+                clear_media_pkg_dir(pkg)
+                removed_from.append("Android/media")
+            if not removed_from:
+                abort_cli(f"清除 {pkg} 部署脚本失败：RemoteFile 与 Android/media 均未找到可删项")
             if json_mode:
-                emit_json({"ok": True, "action": "rm", "package": pkg, "message": msg})
+                emit_json({"ok": True, "action": "rm", "package": pkg, "removed": removed_from})
             else:
-                log_success(f"已清理 {pkg} 的 RemoteFile 脚本 ({msg})")
+                log_success(f"已清理 {pkg} 的持久化脚本 ({'; '.join(removed_from)})")
             return
         if target:
             ok, msg = delete_remote_script(target)
@@ -3409,13 +3645,22 @@ def cmd_scripts(args):
         abort_cli("请指定 `-p <pkg>` 或脚本文件名: splyra scripts rm -p 0x5")
 
     if action == "clear":
-        ok, msg = clear_remote_scripts()
-        if not ok:
-            abort_cli(f"清空 RemoteFile 失败: {msg}")
+        msgs = []
+        if not media_only:
+            ok, msg = clear_remote_scripts()
+            if ok:
+                msgs.append(f"RemoteFile: {msg}")
+            elif not include_all:
+                abort_cli(f"清空 RemoteFile 失败: {msg}")
+        if media_only or include_all:
+            cnt, merr = clear_all_media_deployments()
+            if merr and cnt == 0:
+                abort_cli(f"清空 Android/media 失败: {merr}")
+            msgs.append(f"Android/media: {cnt} 个目标")
         if json_mode:
-            emit_json({"ok": True, "action": "clear", "message": msg})
+            emit_json({"ok": True, "action": "clear", "details": msgs})
         else:
-            log_success(f"已清空全部 splyra_* RemoteFile 脚本 ({msg})")
+            log_success(f"已清空持久化脚本 ({'; '.join(msgs)})")
 
 
 # ==================== 环境与目标自检 (`splyra doctor`) ====================
@@ -3830,10 +4075,18 @@ def main():
     p_push.add_argument("--media", action="store_true", default=argparse.SUPPRESS, help="使用 Android/media 通道")
     p_push.add_argument("--tmp", action="store_true", default=argparse.SUPPRESS, help="强制使用 /data/local/tmp 推送")
 
-    p_scripts = subparsers.add_parser("scripts", help="管理 LSPosed RemoteFile 托管脚本 (list/rm/clear)")
-    p_scripts.add_argument("scripts_action", choices=["list", "rm", "clear"], default="list", nargs="?", help="操作类型")
+    p_scripts = subparsers.add_parser("scripts", help="管理持久化托管脚本: RemoteFile + Android/media (list/pause/resume/rm/clear)")
+    p_scripts.add_argument(
+        "scripts_action",
+        choices=["list", "pause", "disable", "resume", "enable", "rm", "clear"],
+        default="list",
+        nargs="?",
+        help="操作类型",
+    )
     p_scripts.add_argument("target", nargs="?", help="rm 时的 RemoteFile 文件名")
-    p_scripts.add_argument("-p", "--package", default=argparse.SUPPRESS, help="按目标包名过滤或删除")
+    p_scripts.add_argument("-p", "--package", default=argparse.SUPPRESS, help="按目标包名过滤、暂停/恢复或删除")
+    p_scripts.add_argument("--media", action="store_true", default=argparse.SUPPRESS, help="仅操作 Android/media 通道")
+    p_scripts.add_argument("--all", action="store_true", default=argparse.SUPPRESS, help="clear 时同时清理 RemoteFile 与 Android/media")
     p_scripts.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 格式输出")
 
     p_log = subparsers.add_parser("log", help="实时监听 Logcat 日志 (管理持久化会话日志文件请用 `splyra logs`)")

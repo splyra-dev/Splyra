@@ -52,6 +52,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
@@ -60,6 +61,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.getSystemService
+import com.kulipai.splyra.R
 import com.kulipai.splyra.logs.LogRepository
 import com.kulipai.splyra.logs.LogSource
 import com.kulipai.splyra.logs.SessionLogEntry
@@ -217,9 +219,9 @@ fun LogsScreen(
                     putExtra(Intent.EXTRA_STREAM, uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                context.startActivity(Intent.createChooser(intent, "分享 Splyra 日志"))
+                context.startActivity(Intent.createChooser(intent, context.getString(R.string.logs_share_chooser)))
             }.onFailure { err ->
-                statusBanner = "导出日志失败: ${err.message ?: err.javaClass.simpleName}"
+                statusBanner = context.getString(R.string.logs_export_failed, err.message ?: err.javaClass.simpleName)
             }
         }
     }
@@ -248,11 +250,11 @@ fun LogsScreen(
             topBar = {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     SplyraAdaptiveTopBar(
-                        title = if (selectionMode) "已选 ${selectedIds.size} 份" else "日志",
+                        title = if (selectionMode) context.getString(R.string.logs_selected_count, selectedIds.size) else context.getString(R.string.logs_title),
                         subtitle = if (selectionMode) {
-                            "点击卡片切换勾选"
+                            context.getString(R.string.logs_selection_hint)
                         } else {
-                            "${logs.size} 份会话日志 · ${packages.size} 个应用"
+                            context.getString(R.string.logs_count_summary, logs.size, packages.size)
                         },
                         scrollBehavior = scrollBehavior,
                         isContentScrolled = isContentScrolled,
@@ -261,7 +263,7 @@ fun LogsScreen(
                             if (selectionMode) {
                                 SplyraTopBarActionButton(
                                     icon = MiuixIcons.Basic.Close,
-                                    contentDescription = "退出多选",
+                                    contentDescription = stringResource(R.string.logs_exit_selection),
                                     backdrop = topBarKyantBackdrop,
                                     onClick = {
                                         selectionMode = false
@@ -275,7 +277,7 @@ fun LogsScreen(
                             if (selectionMode) {
                                 SplyraTopBarActionButton(
                                     icon = MiuixIcons.SelectAll,
-                                    contentDescription = "全选/反选",
+                                    contentDescription = stringResource(R.string.logs_select_toggle),
                                     backdrop = topBarKyantBackdrop,
                                     onClick = {
                                         val visibleIds = filteredLogs.map { it.id }.toSet()
@@ -289,7 +291,7 @@ fun LogsScreen(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 SplyraTopBarActionButton(
                                     icon = MiuixIcons.Share,
-                                    contentDescription = "批量分享",
+                                    contentDescription = stringResource(R.string.logs_batch_share),
                                     backdrop = topBarKyantBackdrop,
                                     onClick = {
                                         shareLogs(logs.filter { it.id in selectedIds })
@@ -298,7 +300,7 @@ fun LogsScreen(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 SplyraTopBarActionButton(
                                     icon = MiuixIcons.Delete,
-                                    contentDescription = "批量删除",
+                                    contentDescription = stringResource(R.string.logs_batch_delete),
                                     backdrop = topBarKyantBackdrop,
                                     onClick = {
                                         val targets = logs.filter { it.id in selectedIds }
@@ -312,13 +314,13 @@ fun LogsScreen(
                                 LiquidIconButton(
                                     onClick = {
                                         manualReloadTick++
-                                        statusBanner = "正在扫描会话日志…"
+                                        statusBanner = context.getString(R.string.logs_scanning)
                                     },
                                     backdrop = topBarKyantBackdrop,
                                 ) {
                                     Icon(
                                         imageVector = MiuixIcons.Refresh,
-                                        contentDescription = "刷新日志列表",
+                                        contentDescription = stringResource(R.string.logs_refresh),
                                         modifier = Modifier.size(19.dp),
                                         tint = MiuixTheme.colorScheme.onSurface,
                                     )
@@ -326,7 +328,7 @@ fun LogsScreen(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 SplyraTopBarActionButton(
                                     icon = MiuixIcons.Search,
-                                    contentDescription = "筛选检索",
+                                    contentDescription = stringResource(R.string.logs_search_toggle),
                                     backdrop = topBarKyantBackdrop,
                                     onClick = { showSearchBar = !showSearchBar },
                                 )
@@ -338,7 +340,7 @@ fun LogsScreen(
                                 ) {
                                     SplyraTopBarActionButton(
                                         icon = MiuixIcons.More,
-                                        contentDescription = "更多日志操作",
+                                        contentDescription = stringResource(R.string.logs_more_actions),
                                         backdrop = topBarKyantBackdrop,
                                         onClick = {
                                             menuState.open(
@@ -347,30 +349,30 @@ fun LogsScreen(
                                                 items = listOf(
                                                     GlassMenuItem(
                                                         id = "batch_manage",
-                                                        label = "批量管理",
-                                                        summary = "勾选导出或删除多份日志",
+                                                        label = context.getString(R.string.logs_menu_batch),
+                                                        summary = context.getString(R.string.logs_menu_batch_summary),
                                                         icon = MiuixIcons.SelectAll,
                                                         enabled = filteredLogs.isNotEmpty(),
                                                         onClick = { selectionMode = true },
                                                     ),
                                                     GlassMenuItem(
                                                         id = "view_logcat",
-                                                        label = "查看应用 Logcat",
-                                                        summary = "实时诊断 Splyra 自身运行日志",
+                                                        label = context.getString(R.string.logs_menu_logcat),
+                                                        summary = context.getString(R.string.logs_menu_logcat_summary),
                                                         icon = SPLYRA_NOTES_ICON,
                                                         onClick = onOpenLogcat,
                                                     ),
                                                     GlassMenuItem(
                                                         id = "auth_media",
-                                                        label = if (mediaTreeUri == null) "授权 Android/media" else "重新授权 Android/media",
-                                                        summary = "免 Root 读取宿主包 splyra_logs/",
+                                                        label = context.getString(if (mediaTreeUri == null) R.string.logs_menu_grant_media else R.string.logs_menu_regrant_media),
+                                                        summary = context.getString(R.string.logs_menu_grant_media_summary),
                                                         icon = MiuixIcons.Unlock,
                                                         onClick = onAuthorizeMedia,
                                                     ),
                                                     GlassMenuItem(
                                                         id = "clear_filtered",
-                                                        label = if (selectedPackage == null) "清空全部日志" else "清空当前应用日志",
-                                                        summary = "删除列表中可见的 ${filteredLogs.size} 份日志",
+                                                        label = context.getString(if (selectedPackage == null) R.string.logs_menu_clear_all else R.string.logs_menu_clear_current),
+                                                        summary = context.getString(R.string.logs_menu_clear_summary, filteredLogs.size),
                                                         icon = MiuixIcons.Delete,
                                                         enabled = filteredLogs.isNotEmpty(),
                                                         destructive = true,
@@ -399,7 +401,7 @@ fun LogsScreen(
                             TextField(
                                 value = searchQuery,
                                 onValueChange = { searchQuery = it },
-                                label = "按包名、日志文件名或 PID 筛选",
+                                label = stringResource(R.string.logs_search_hint),
                                 singleLine = true,
                                 modifier = Modifier.focusRequester(searchFocusRequester),
                                 trailingIcon = if (searchQuery.isNotEmpty()) {
@@ -407,7 +409,7 @@ fun LogsScreen(
                                         IconButton(onClick = { searchQuery = "" }) {
                                             Icon(
                                                 imageVector = MiuixIcons.Basic.Close,
-                                                contentDescription = "清除筛选",
+                                                contentDescription = stringResource(R.string.logs_clear_filter),
                                                 modifier = Modifier.size(16.dp),
                                             )
                                         }
@@ -481,12 +483,12 @@ fun LogsScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = "共 ${filteredLogs.size} 份 · ${LogRepository.formatSize(totalBytes)}",
+                                    text = stringResource(R.string.logs_total_summary, filteredLogs.size, LogRepository.formatSize(totalBytes)),
                                     fontSize = 12.sp,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 )
                                 Text(
-                                    text = "点击查看 Logcat ↗",
+                                    text = stringResource(R.string.logs_view_logcat_link),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = MiuixTheme.colorScheme.primary,
@@ -541,29 +543,29 @@ fun LogsScreen(
                                         items = listOf(
                                             GlassMenuItem(
                                                 id = "view",
-                                                label = "查看日志正文",
+                                                label = context.getString(R.string.logs_menu_view_body),
                                                 icon = SPLYRA_NOTES_ICON,
                                                 onClick = { onOpenLog(entry) },
                                             ),
                                             GlassMenuItem(
                                                 id = "share",
-                                                label = "分享导出 (.log)",
+                                                label = context.getString(R.string.logs_menu_share),
                                                 icon = MiuixIcons.Share,
                                                 onClick = { shareLogs(listOf(entry)) },
                                             ),
                                             GlassMenuItem(
                                                 id = "copy_path",
-                                                label = "复制日志路径",
+                                                label = context.getString(R.string.logs_menu_copy_path),
                                                 icon = MiuixIcons.Edit,
                                                 onClick = {
                                                     val cb = context.getSystemService<ClipboardManager>()
                                                     cb?.setPrimaryClip(ClipData.newPlainText("log_path", entry.displayPath))
-                                                    statusBanner = "已复制路径: ${entry.fileName}"
+                                                    statusBanner = context.getString(R.string.logs_path_copied, entry.fileName)
                                                 },
                                             ),
                                             GlassMenuItem(
                                                 id = "delete",
-                                                label = "删除日志",
+                                                label = context.getString(R.string.logs_menu_delete),
                                                 icon = MiuixIcons.Delete,
                                                 destructive = true,
                                                 showDividerBefore = true,
@@ -612,7 +614,7 @@ fun LogsScreen(
                         )
                         Icon(
                             imageVector = MiuixIcons.Basic.Close,
-                            contentDescription = "关闭提示",
+                            contentDescription = stringResource(R.string.action_close),
                             modifier = Modifier.size(16.dp),
                             tint = colors.onPrimaryContainer,
                         )
@@ -629,13 +631,13 @@ fun LogsScreen(
 
     pendingDeleteLogs?.let { targets ->
         val summary = if (targets.size == 1) {
-            "确定要永久删除「${targets.first().fileName}」吗？此操作无法撤销。"
+            context.getString(R.string.logs_delete_one_summary, targets.first().fileName)
         } else {
-            "确定要永久删除选中的 ${targets.size} 份会话日志吗？此操作无法撤销。"
+            context.getString(R.string.logs_delete_many_summary, targets.size)
         }
         WindowDialog(
             show = true,
-            title = if (targets.size == 1) "删除日志" else "批量删除日志",
+            title = stringResource(if (targets.size == 1) R.string.logs_delete_title_one else R.string.logs_delete_title_many),
             summary = summary,
             onDismissRequest = { pendingDeleteLogs = null },
         ) {
@@ -644,12 +646,12 @@ fun LogsScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 TextButton(
-                    text = "取消",
+                    text = stringResource(R.string.action_cancel),
                     onClick = { pendingDeleteLogs = null },
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(
-                    text = "删除",
+                    text = stringResource(R.string.logs_delete_confirm),
                     onClick = {
                         pendingDeleteLogs = null
                         scope.launch {
@@ -659,7 +661,7 @@ fun LogsScreen(
                             selectionMode = false
                             selectedIds = emptySet()
                             manualReloadTick++
-                            statusBanner = "已删除 $deleted 份日志文件"
+                            statusBanner = context.getString(R.string.logs_deleted_count, deleted)
                         }
                     },
                     colors = ButtonDefaults.textButtonColors(
@@ -691,7 +693,7 @@ private fun PackageFilterStrip(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         FilterChipPill(
-            label = "全部 ($totalCount)",
+            label = stringResource(R.string.logs_filter_all, totalCount),
             selected = selectedPackage == null,
             onClick = { onSelectPackage(null) },
         )
@@ -753,26 +755,26 @@ private fun SafLogsPromptCard(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = "授权 Android/media 读取目标应用日志",
+                text = stringResource(R.string.logs_empty_grant_title),
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.onSecondaryContainer,
             )
             Text(
-                text = "目标应用运行后会自动把会话日志落盘到 Android/media/<pkg>/splyra_logs/*.log，一次性授权即可免 Root 查看与清理。",
+                text = stringResource(R.string.logs_empty_grant_desc),
                 fontSize = 12.sp,
                 color = colors.onSecondaryContainer.copy(alpha = 0.85f),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 TextButton(
-                    text = "立即授权",
+                    text = stringResource(R.string.logs_empty_grant_action),
                     onClick = onAuthorizeMedia,
                     colors = ButtonDefaults.textButtonColorsPrimary(),
                     minHeight = 36.dp,
                     insideMargin = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                 )
                 TextButton(
-                    text = "查看应用 Logcat",
+                    text = stringResource(R.string.logs_menu_logcat),
                     onClick = onOpenLogcat,
                     minHeight = 36.dp,
                     insideMargin = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
@@ -799,16 +801,16 @@ private fun EmptyLogsCard(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                text = if (hasSearch) "没有匹配的会话日志" else "暂无捕获的会话日志",
+                text = stringResource(if (hasSearch) R.string.logs_empty_search_title else R.string.logs_empty_title),
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.onSurfaceContainer,
             )
             Text(
                 text = when {
-                    hasSearch -> "可以尝试清除关键字或切换包名筛选。"
-                    hasSaf -> "启动已注入脚本的目标应用后，splyra_logs/*.log 会自动显示在这里。"
-                    else -> "先授权 Android/media 目录，或者查看 Splyra 自身的 Logcat 输出。"
+                    hasSearch -> stringResource(R.string.logs_empty_search_desc)
+                    hasSaf -> stringResource(R.string.logs_empty_saf_desc)
+                    else -> stringResource(R.string.logs_empty_nosaf_desc)
                 },
                 fontSize = 13.sp,
                 color = colors.onSurfaceVariantSummary,
@@ -816,21 +818,21 @@ private fun EmptyLogsCard(
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (hasSearch) {
                     TextButton(
-                        text = "重置筛选",
+                        text = stringResource(R.string.logs_reset_filter),
                         onClick = onResetFilters,
                         colors = ButtonDefaults.textButtonColorsPrimary(),
                         minHeight = 36.dp,
                     )
                 } else if (!hasSaf) {
                     TextButton(
-                        text = "授权 Android/media",
+                        text = stringResource(R.string.logs_empty_grant_action_short),
                         onClick = onAuthorizeMedia,
                         colors = ButtonDefaults.textButtonColorsPrimary(),
                         minHeight = 36.dp,
                     )
                 }
                 TextButton(
-                    text = "打开 Logcat",
+                    text = stringResource(R.string.logs_open_logcat),
                     onClick = onOpenLogcat,
                     minHeight = 36.dp,
                 )
@@ -923,7 +925,7 @@ private fun SessionLogCard(
                             .padding(horizontal = 8.dp, vertical = 2.dp),
                     ) {
                         Text(
-                            text = if (entry.source == LogSource.SAF_MEDIA) "SAF" else "本地",
+                            text = stringResource(if (entry.source == LogSource.SAF_MEDIA) R.string.logs_source_saf else R.string.logs_source_local),
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = badgeFg,
@@ -962,7 +964,7 @@ private fun SessionLogCard(
                 ) {
                     Icon(
                         imageVector = MiuixIcons.More,
-                        contentDescription = "日志选项",
+                        contentDescription = stringResource(R.string.logs_entry_options),
                         modifier = Modifier.size(20.dp),
                         tint = subColor,
                     )

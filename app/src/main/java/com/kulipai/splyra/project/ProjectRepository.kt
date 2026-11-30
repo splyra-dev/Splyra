@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import android.system.Os
 import android.system.OsConstants
 import androidx.core.content.FileProvider
+import com.kulipai.splyra.R
 import com.kulipai.splyra.settings.SplyraSettings
 import com.kulipai.splyra.settings.StorageChannelMode
 import com.kulipai.splyra.storage.MediaSafStorage
@@ -223,10 +224,10 @@ object ProjectRepository {
                         entry = zis.nextEntry
                     }
                 }
-            } ?: throw IllegalStateException("无法读取所选文件")
+            } ?: throw IllegalStateException(context.getString(R.string.repo_cannot_read_file))
 
             if (entryCount == 0) {
-                throw IllegalStateException("所选 .sly 文件不包含任何有效内容")
+                throw IllegalStateException(context.getString(R.string.repo_empty_sly))
             }
 
             val manifestFile = File(targetDir, "splyra.json")
@@ -246,7 +247,7 @@ object ProjectRepository {
                 File(targetDir, sub).mkdirs()
             }
             return parseProject(targetDir)
-                ?: throw IllegalStateException("导入后的项目结构解析失败")
+                ?: throw IllegalStateException(context.getString(R.string.repo_parse_failed))
         } catch (t: Throwable) {
             targetDir.deleteRecursively()
             throw t
@@ -264,8 +265,8 @@ object ProjectRepository {
         if (pkg.isEmpty()) {
             return PushResult(
                 success = false,
-                channel = "配置缺失",
-                message = "请在 splyra.json 中配置 target \"package\" 后再推送",
+                channel = context.getString(R.string.push_channel_missing_config),
+                message = context.getString(R.string.push_need_target_pkg),
             )
         }
 
@@ -273,8 +274,8 @@ object ProjectRepository {
         if (codeEntries.none { (name, _) -> name.endsWith(".lua") || name.endsWith(".luac") }) {
             return PushResult(
                 success = false,
-                channel = "脚本缺失",
-                message = "项目中未找到 .lua/.luac 脚本（请检查 src/）",
+                channel = context.getString(R.string.push_channel_no_script),
+                message = context.getString(R.string.push_no_scripts),
             )
         }
 
@@ -293,6 +294,7 @@ object ProjectRepository {
                 val resName = "splyra_res_$pkg.sly"
                 runCatching { service.deleteRemoteFile("splyra_$pkg.lua") }
                 runCatching { service.deleteRemoteFile("splyra_$pkg.luac") }
+                runCatching { service.deleteRemoteFile("splyra_disabled_$pkg") }
                 writeRemoteFile(service, codeName, codeBytes)
                 if (resBytes != null) {
                     writeRemoteFile(service, resName, resBytes)
@@ -305,7 +307,7 @@ object ProjectRepository {
                 return PushResult(
                     success = true,
                     channel = "RemoteFile",
-                    message = "已推送至 $pkg (RemoteFile: code.sly ${formatSize(codeBytes.size)}$resNote)",
+                    message = context.getString(R.string.push_ok_remote, pkg, formatSize(codeBytes.size), resNote),
                 )
             }
         }
@@ -314,7 +316,7 @@ object ProjectRepository {
             return PushResult(
                 success = false,
                 channel = "RemoteFile",
-                message = "当前已设为「仅 RemoteFile」，但 XposedService 远程文件通道不可用；请在「设置」切换为自动或 Android/media",
+                message = context.getString(R.string.push_remote_only_unavailable),
             )
         }
 
@@ -326,24 +328,25 @@ object ProjectRepository {
                 true
             }
             if (codeOk && resOk) {
+                MediaSafStorage.setPackageDisabled(context, pkg, false)
                 val resNote = if (resBytes != null) " + res.sly" else ""
                 return PushResult(
                     success = true,
                     channel = "Android/media SAF",
-                    message = "已推送至 $pkg (Android/media/.splyra: code.sly$resNote)",
+                    message = context.getString(R.string.push_ok_media, pkg, resNote),
                 )
             }
             return PushResult(
                 success = false,
                 channel = "Android/media SAF",
-                message = "写入 Android/media/$pkg/.splyra 失败，请检查 SAF 授权后重试",
+                message = context.getString(R.string.push_media_failed, pkg),
             )
         }
 
         return PushResult(
             success = false,
-            channel = "无可用通道",
-            message = "RemoteFile 不可用且尚未授权 Android/media，请到「主页」激活模块或授权 SAF 通道",
+            channel = context.getString(R.string.push_channel_none),
+            message = context.getString(R.string.push_no_channel),
         )
     }
 
@@ -395,13 +398,13 @@ object ProjectRepository {
         return file.name in setOf("splyra.json", ".luarc.json")
     }
 
-    fun createFile(projectDir: File, parentRelDir: String, rawName: String): Result<File> = runCatching {
+    fun createFile(context: Context, projectDir: File, parentRelDir: String, rawName: String): Result<File> = runCatching {
         val cleanName = rawName.trim().replace('\\', '/')
-        require(cleanName.isNotEmpty() && !cleanName.contains("..")) { "文件名不合法" }
+        require(cleanName.isNotEmpty() && !cleanName.contains("..")) { context.getString(R.string.file_invalid_name) }
         val baseDir = if (parentRelDir.isBlank()) projectDir else File(projectDir, parentRelDir)
         val target = File(baseDir, cleanName)
-        require(target.canonicalPath.startsWith(projectDir.canonicalPath + File.separator)) { "路径越界" }
-        require(!target.exists()) { "文件已存在: ${target.name}" }
+        require(target.canonicalPath.startsWith(projectDir.canonicalPath + File.separator)) { context.getString(R.string.file_path_escape) }
+        require(!target.exists()) { context.getString(R.string.file_already_exists, target.name) }
         target.parentFile?.mkdirs()
         val initialText = when {
             target.name.endsWith(".lua", ignoreCase = true) ->
@@ -414,25 +417,25 @@ object ProjectRepository {
         target
     }
 
-    fun createFolder(projectDir: File, parentRelDir: String, rawName: String): Result<File> = runCatching {
+    fun createFolder(context: Context, projectDir: File, parentRelDir: String, rawName: String): Result<File> = runCatching {
         val cleanName = rawName.trim().replace('\\', '/')
-        require(cleanName.isNotEmpty() && !cleanName.contains("..")) { "目录名不合法" }
+        require(cleanName.isNotEmpty() && !cleanName.contains("..")) { context.getString(R.string.dir_invalid_name) }
         val baseDir = if (parentRelDir.isBlank()) projectDir else File(projectDir, parentRelDir)
         val target = File(baseDir, cleanName)
-        require(target.canonicalPath.startsWith(projectDir.canonicalPath + File.separator)) { "路径越界" }
-        require(!target.exists()) { "目录已存在: ${target.name}" }
-        if (!target.mkdirs()) throw IllegalStateException("创建目录失败")
+        require(target.canonicalPath.startsWith(projectDir.canonicalPath + File.separator)) { context.getString(R.string.file_path_escape) }
+        require(!target.exists()) { context.getString(R.string.dir_already_exists, target.name) }
+        if (!target.mkdirs()) throw IllegalStateException(context.getString(R.string.dir_create_failed))
         target
     }
 
-    fun renameFile(projectDir: File, target: File, newName: String): Result<File> = runCatching {
+    fun renameFile(context: Context, projectDir: File, target: File, newName: String): Result<File> = runCatching {
         val clean = newName.trim()
         require(clean.isNotEmpty() && !clean.contains('/') && !clean.contains('\\') && clean != "." && clean != "..") {
-            "新名称不合法"
+            context.getString(R.string.rename_invalid_name)
         }
         val dest = File(target.parentFile ?: projectDir, clean)
-        require(!dest.exists()) { "同名文件或目录已存在" }
-        if (!target.renameTo(dest)) throw IllegalStateException("重命名失败")
+        require(!dest.exists()) { context.getString(R.string.rename_exists) }
+        if (!target.renameTo(dest)) throw IllegalStateException(context.getString(R.string.rename_failed))
         dest
     }
 
@@ -454,7 +457,7 @@ object ProjectRepository {
         }
         context.contentResolver.openInputStream(uri)?.use { input ->
             FileOutputStream(dest).use { output -> input.copyTo(output) }
-        } ?: throw IllegalStateException("无法读取外部文件")
+        } ?: throw IllegalStateException(context.getString(R.string.file_cannot_read_external))
         dest
     }
 
@@ -608,14 +611,14 @@ object ProjectRepository {
                 local cfg = Bundle.read("assets/config.json") or "{}"
                 local enabled = Ui.state(false, "demo_switch")
                 Ui.Overlay("main", function()
-                    Ui.Tab("控制", function()
+                    Ui.Tab("Control", function()
                         Ui.Text("Splyra Project Overlay"):bold()
-                        Ui.Switch("功能开关", enabled, function(v)
+                        Ui.Switch("Feature toggle", enabled, function(v)
                             Log.i("[ui]", "switch ->", tostring(v))
                         end)
                         Ui.Text("Assets: " .. cfg):textSize(11)
                     end)
-                    Ui.Tab("日志", function() Ui.LogView() end)
+                    Ui.Tab("Logs", function() Ui.LogView() end)
                     Ui.Tab("REPL", function() Ui.ReplBox() end)
                 end):title("Splyra Mod"):theme("dark"):width(300):height(360):expanded(true)
                 Log.i("[project]", "UI initialized in", Sys.packageName())

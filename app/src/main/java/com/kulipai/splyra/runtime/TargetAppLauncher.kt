@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.getSystemService
+import com.kulipai.splyra.R
 
 interface PrivilegedAppController {
     val name: String
@@ -28,7 +29,7 @@ object TargetAppLauncher {
             return LaunchResult(
                 launched = false,
                 killedFirst = false,
-                message = "未设置目标应用包名",
+                message = context.getString(R.string.launch_no_target),
             )
         }
 
@@ -50,14 +51,14 @@ object TargetAppLauncher {
             return LaunchResult(
                 launched = false,
                 killedFirst = killed,
-                message = "已推送，但未找到 $cleanPkg 的可启动入口（请确认已安装且含 Launcher Activity）",
+                message = context.getString(R.string.launch_no_entry, cleanPkg),
             )
         }
 
         return runCatching {
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             context.startActivity(launchIntent)
-            val prefix = if (killed) "已强停并重启" else "已推送并拉起"
+            val prefix = context.getString(if (killed) R.string.launch_prefix_restarted else R.string.launch_prefix_launched)
             LaunchResult(
                 launched = true,
                 killedFirst = killed,
@@ -67,7 +68,7 @@ object TargetAppLauncher {
             LaunchResult(
                 launched = false,
                 killedFirst = killed,
-                message = "拉起 $cleanPkg 失败: ${err.message ?: err.javaClass.simpleName}",
+                message = context.getString(R.string.launch_failed, cleanPkg, err.message ?: err.javaClass.simpleName),
             )
         }
     }

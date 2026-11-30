@@ -1,5 +1,9 @@
 package com.kulipai.splyra.project
 
+import android.content.Context
+import androidx.annotation.StringRes
+import com.kulipai.splyra.R
+
 import java.io.File
 
 data class SplyraProject(
@@ -16,13 +20,17 @@ data class SplyraProject(
 
 enum class ProjectTemplate(
     val id: String,
-    val title: String,
-    val summary: String,
+    @StringRes val titleRes: Int,
+    @StringRes val summaryRes: Int,
 ) {
-    BASIC("basic", "基础模板", "标准 onNativeInit + onPackageReady 起手结构"),
-    UI("ui", "悬浮窗模板", "内置 Ui.Overlay / Ui.Tab / Ui.LogView / Ui.ReplBox"),
-    DEX("dex", "DexKit 模板", "内置 Dex.cached 方法签名缓存扫描示例"),
-    IL2CPP("il2cpp", "IL2CPP 模板", "Unity 游戏 Il2Cpp.perform 程序集枚举示例"),
+    BASIC("basic", R.string.template_basic_title, R.string.template_basic_summary),
+    UI("ui", R.string.template_ui_title, R.string.template_ui_summary),
+    DEX("dex", R.string.template_dex_title, R.string.template_dex_summary),
+    IL2CPP("il2cpp", R.string.template_il2cpp_title, R.string.template_il2cpp_summary),
+    ;
+
+    fun title(context: Context): String = context.getString(titleRes)
+    fun summary(context: Context): String = context.getString(summaryRes)
 }
 
 data class ProjectFileNode(

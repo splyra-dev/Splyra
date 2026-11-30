@@ -1,0 +1,12 @@
+{
+  "_howto": "Add non-code contributors (QA testers, bug reporters, translators, designers, community helpers) into the 'contributors' array below, then run `python3 scripts/sync_contributors.py --git-fallback` or `./gradlew :app:refreshContributors`. Entries here are preserved across GitHub syncs.",
+  "_example": {
+    "login": "tester_github_id",
+    "name": "Tester Name",
+    "profileUrl": "https://github.com/tester_github_id",
+    "avatarUrl": "https://github.com/tester_github_id.png?size=240",
+    "summary": "Early beta testing and bug reports.",
+    "roleKeys": ["tester", "bug_report"]
+  },
+  "contributors": []
+}

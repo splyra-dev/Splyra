@@ -24,6 +24,27 @@
   - 三级推送自动切换：`LSPosed RemoteFile`（首选）➔ `Android/media`（免 Root 回退）➔ `/data/local/tmp`。
 - **免 Gradle 秒级打包独立模块 (`splyra build`)**：
   - 基于 `:stub` 壳快速改写包名 / 标签 / 图标 / 描述 / 作用域与 `.XposedService` authority，自动按需裁剪 `libdexkit.so`，支持 `--launcher-icon` 桌面图标开关与 `--page` / `--no-page`。
+- **内置项目管理与 Lua IDE（手机端 App）**：
+  - 多项目工作台：新建 / 导入 / 模板（基础、悬浮窗、DexKit、IL2CPP）起手，一键推送并拉起目标应用。
+  - **Sora Editor** 驱动的代码编辑器（TextMate 语法高亮、内置文件树），可在手机上直接编写与调试 Lua 脚本。
+  - 日志工作区：按应用 / 会话浏览持久化日志，实时跟随与搜索。
+  - 设置、备份与开源许可（AboutLibraries 自动汇总）页面。
+
+---
+
+## 客户端界面
+
+Splyra 主 APK 不只是一个模块容器，同时是一个完整的 Lua 开发环境：
+
+| 页面 | 职责 |
+| :--- | :--- |
+| 首页 | 模块激活状态、LSPosed 作用域、目标应用快捷启动 |
+| 项目 | `splyra.json` 项目管理、模板创建、文件树浏览、推送 |
+| 编辑器 | TextMate 高亮的 Lua IDE（Sora Editor），代码编辑与快速调试 |
+| 日志 | 持久化会话日志浏览、实时跟随、按关键字过滤 |
+| 设置 / 关于 / 许可 | 偏好设置、数据备份、第三方库许可清单 |
+
+界面基于 **Jetpack Compose + Miuix**（MIUI 风格组件）、**Kyant Backdrop / Shapes**（液态玻璃效果）构建，编辑器由 **Sora Editor** 提供。
 
 ---
 
@@ -57,7 +78,7 @@
 
 | 路径 | 说明 |
 | :--- | :--- |
-| `app/` | Splyra 主模块 Android 工程与 Zig + LuaJIT 原生引擎 (`app/src/main/native/`) |
+| `app/` | Splyra 主模块 Android 工程：Compose 客户端界面 (`app/src/main/java/.../ui/`) + Zig & LuaJIT 原生引擎 (`app/src/main/native/`) |
 | `stub/` | 供 `./splyra build` 封装独立模块 APK 使用的极简壳工程 |
 | `splyra` | 单文件 Python CLI（项目打包、推送、REPL、eval、独立 APK 重打包与签名） |
 | `lua-stubs/` | 面向 LuaLS（VS Code / Neovim / IDEA）的完整类型存根配置 |
@@ -95,7 +116,7 @@ python3 tests/test_splyra_cli.py
 - **引擎核心与模块应用（`app/`、`stub/`）**：基于 **GNU GPL-3.0** 开源（见 [LICENSE](LICENSE)）。
 - **脚本与独立打包豁免（GPL-3.0 Section 7 Exception）**：使用 Splyra 编写的**用户 Lua 脚本、`.luac` 字节码、`.sly` 项目包，以及未修改核心引擎源码而通过 `splyra build` 封装的独立模块 APK**，均**不受 GPL 传染限制**，作者可自由闭源或选择任意协议分发（完整条款见 [LICENSE-EXCEPTION.md](LICENSE-EXCEPTION.md)）。
 - **工具链与示例（`splyra` CLI、`lua-stubs/`、`examples/`）**：基于宽松的 **MIT** 协议授权。
-- **第三方依赖声明**：LibXposed (`Apache-2.0`)、LuaJIT (`MIT`)、DexKit (`LGPL-3.0`) 等归属详见 [NOTICE](NOTICE)。
+- **第三方依赖声明**：LibXposed (`Apache-2.0`)、LuaJIT (`MIT`)、DexKit (`LGPL-3.0`)、Miuix / Kyant / AboutLibraries (`Apache-2.0`)、AndroidX & Compose (`Apache-2.0`)、Sora Editor (`LGPL-2.1`) 等归属详见 [NOTICE](NOTICE)。
 
 ---
 

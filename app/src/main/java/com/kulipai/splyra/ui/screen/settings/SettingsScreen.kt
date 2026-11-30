@@ -43,12 +43,14 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kulipai.splyra.BuildConfig
+import com.kulipai.splyra.R
 import com.kulipai.splyra.logs.LogRepository
 import com.kulipai.splyra.runtime.RootAppController
 import com.kulipai.splyra.settings.AppLanguage
@@ -61,7 +63,8 @@ import com.kulipai.splyra.ui.SplyraAdaptiveTopBar
 import com.kulipai.splyra.ui.components.GlassMenuItem
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
 import com.kulipai.splyra.ui.components.rememberGlassMenuState
-import com.kulipai.splyra.ui.theme.SplyraUiStyle
+// Temporarily disabled: UI style switching will be revisited later
+// import com.kulipai.splyra.ui.theme.SplyraUiStyle
 import com.kyant.backdrop.backdrops.layerBackdrop as kyantLayerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop as rememberKyantLayerBackdrop
 import kotlinx.coroutines.Dispatchers
@@ -128,9 +131,17 @@ fun SettingsScreen(
                     runCatching { BackupManager.exportBackupToUri(context, uri) }
                 }
                 res.onSuccess { summary ->
-                    statusBanner = "已备份 ${summary.projectCount} 个项目、${summary.fileCount} 个文件，共 ${LogRepository.formatSize(summary.totalBytes)}"
+                    statusBanner = context.getString(
+                        R.string.settings_backup_done,
+                        summary.projectCount,
+                        summary.fileCount,
+                        LogRepository.formatSize(summary.totalBytes),
+                    )
                 }.onFailure { err ->
-                    statusBanner = "备份失败：${err.message ?: err.javaClass.simpleName}"
+                    statusBanner = context.getString(
+                        R.string.settings_backup_failed,
+                        err.message ?: err.javaClass.simpleName,
+                    )
                 }
             }
         }
@@ -147,10 +158,13 @@ fun SettingsScreen(
                 res.onSuccess { summary ->
                     RootAppController.syncPrivilegeController(context)
                     onBackupRestored()
-                    val cfg = if (summary.restoredSettings) "与设置" else ""
-                    statusBanner = "已恢复 ${summary.projectCount} 个项目$cfg"
+                    val cfg = if (summary.restoredSettings) context.getString(R.string.settings_restore_done_with_settings) else ""
+                    statusBanner = context.getString(R.string.settings_restore_done, summary.projectCount, cfg)
                 }.onFailure { err ->
-                    statusBanner = "恢复失败：${err.message ?: err.javaClass.simpleName}"
+                    statusBanner = context.getString(
+                        R.string.settings_restore_failed,
+                        err.message ?: err.javaClass.simpleName,
+                    )
                 }
             }
         }
@@ -160,7 +174,7 @@ fun SettingsScreen(
         if (isProbingRoot) return
         isProbingRoot = true
         scope.launch {
-            val res = withContext(Dispatchers.IO) { RootAppController.probeRoot() }
+            val res = withContext(Dispatchers.IO) { RootAppController.probeRoot(context) }
             SplyraSettings.setRootStatus(context, res.granted, res.detail)
             if (res.granted && autoSwitchMode) {
                 SplyraSettings.setPrivilegeMode(context, PrivilegeMode.ROOT)
@@ -169,7 +183,7 @@ fun SettingsScreen(
             }
             RootAppController.syncPrivilegeController(context)
             statusBanner = if (res.granted) {
-                "Root 权限已授予：${res.detail}"
+                context.getString(R.string.settings_root_granted_banner, res.detail)
             } else {
                 res.detail
             }
@@ -199,8 +213,8 @@ fun SettingsScreen(
             containerColor = surfaceColor,
             topBar = {
                 SplyraAdaptiveTopBar(
-                    title = "设置",
-                    subtitle = "外观、存储通道、权限与关于",
+                    title = stringResource(R.string.settings_title),
+                    subtitle = stringResource(R.string.settings_subtitle),
                     scrollBehavior = scrollBehavior,
                     isContentScrolled = isContentScrolled,
                     backdrop = topBarBackdrop,
@@ -228,13 +242,14 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     item(key = "sec_appearance") {
-                        SmallTitle(text = "外观与语言")
+                        SmallTitle(text = stringResource(R.string.settings_section_appearance))
                     }
 
                     item(key = "card_appearance") {
                         val dynamicSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
                         var langBounds by remember { mutableStateOf(Rect.Zero) }
-                        var styleBounds by remember { mutableStateOf(Rect.Zero) }
+                        // Temporarily disabled: UI style switching will be revisited later
+                        // var styleBounds by remember { mutableStateOf(Rect.Zero) }
                         var themeBounds by remember { mutableStateOf(Rect.Zero) }
 
                         Card(
@@ -245,20 +260,24 @@ fun SettingsScreen(
                         ) {
                             Box(modifier = Modifier.onGloballyPositioned { langBounds = it.boundsInWindow() }) {
                                 BasicComponent(
-                                    title = "应用语言",
-                                    summary = settings.language.label,
+                                    title = stringResource(R.string.settings_app_language),
+                                    summary = stringResource(settings.language.labelRes),
                                     onClick = {
                                         menuState.open(
                                             anchorBounds = langBounds,
                                             horizontalAlignment = Alignment.End,
                                             items = AppLanguage.entries.map { lang ->
+                                                val localizedLabel = lang.displayLabel(context)
                                                 GlassMenuItem(
                                                     id = "lang_${lang.name}",
-                                                    label = lang.label,
+                                                    label = localizedLabel,
                                                     selected = settings.language == lang,
                                                     onClick = {
                                                         SplyraSettings.setLanguage(context, lang)
-                                                        statusBanner = "已切换语言为「${lang.label}」"
+                                                        statusBanner = context.getString(
+                                                            R.string.settings_language_switched,
+                                                            localizedLabel,
+                                                        )
                                                         context.findActivity()?.recreate()
                                                     },
                                                 )
@@ -269,9 +288,11 @@ fun SettingsScreen(
                             }
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
 
+                            /*
+                            // Temporarily disabled: UI style switching will be revisited later
                             Box(modifier = Modifier.onGloballyPositioned { styleBounds = it.boundsInWindow() }) {
                                 BasicComponent(
-                                    title = "界面风格",
+                                    title = stringResource(R.string.settings_ui_style_title),
                                     summary = uiStyleLabel(settings.uiStyle),
                                     onClick = {
                                         menuState.open(
@@ -285,7 +306,7 @@ fun SettingsScreen(
                                                     selected = settings.uiStyle == style,
                                                     onClick = {
                                                         SplyraSettings.setUiStyle(context, style)
-                                                        statusBanner = "已切换风格：${uiStyleLabel(style)}"
+                                                        statusBanner = context.getString(R.string.settings_ui_style_switched, uiStyleLabel(style))
                                                     },
                                                 )
                                             },
@@ -294,11 +315,12 @@ fun SettingsScreen(
                                 )
                             }
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                            */
 
                             Box(modifier = Modifier.onGloballyPositioned { themeBounds = it.boundsInWindow() }) {
                                 BasicComponent(
-                                    title = "主题模式",
-                                    summary = settings.themeMode.label,
+                                    title = stringResource(R.string.settings_theme_title),
+                                    summary = settings.themeMode.displayLabel(context),
                                     onClick = {
                                         menuState.open(
                                             anchorBounds = themeBounds,
@@ -306,7 +328,7 @@ fun SettingsScreen(
                                             items = AppThemeMode.entries.map { mode ->
                                                 GlassMenuItem(
                                                     id = "theme_${mode.name}",
-                                                    label = mode.label,
+                                                    label = mode.displayLabel(context),
                                                     selected = settings.themeMode == mode,
                                                     onClick = {
                                                         SplyraSettings.setThemeMode(context, mode)
@@ -320,11 +342,11 @@ fun SettingsScreen(
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
 
                             BasicComponent(
-                                title = "动态取色",
+                                title = stringResource(R.string.settings_dynamic_color_title),
                                 summary = if (dynamicSupported) {
-                                    "跟随系统壁纸取色，关闭后使用默认粉色主题"
+                                    stringResource(R.string.settings_dynamic_color_summary)
                                 } else {
-                                    "系统版本不支持，使用默认粉色主题"
+                                    stringResource(R.string.settings_dynamic_color_unsupported)
                                 },
                                 endActions = {
                                     Switch(
@@ -345,7 +367,7 @@ fun SettingsScreen(
                     }
 
                     item(key = "sec_storage") {
-                        SmallTitle(text = "目录与存储")
+                        SmallTitle(text = stringResource(R.string.settings_section_storage))
                     }
 
                     item(key = "card_storage") {
@@ -358,8 +380,8 @@ fun SettingsScreen(
                         ) {
                             Box(modifier = Modifier.onGloballyPositioned { channelBounds = it.boundsInWindow() }) {
                                 BasicComponent(
-                                    title = "脚本推送通道",
-                                    summary = "${settings.storageChannel.label} · ${settings.storageChannel.summary}",
+                                    title = stringResource(R.string.settings_push_channel_title),
+                                    summary = "${settings.storageChannel.displayLabel(context)} · ${settings.storageChannel.displaySummary(context)}",
                                     onClick = {
                                         menuState.open(
                                             anchorBounds = channelBounds,
@@ -367,12 +389,12 @@ fun SettingsScreen(
                                             items = StorageChannelMode.entries.map { mode ->
                                                 GlassMenuItem(
                                                     id = "chan_${mode.name}",
-                                                    label = mode.label,
-                                                    summary = mode.summary,
+                                                    label = mode.displayLabel(context),
+                                                    summary = mode.displaySummary(context),
                                                     selected = settings.storageChannel == mode,
                                                     onClick = {
                                                         SplyraSettings.setStorageChannel(context, mode)
-                                                        statusBanner = "推送通道已切换为「${mode.label}」"
+                                                        statusBanner = context.getString(R.string.settings_push_channel_switched, mode.displayLabel(context))
                                                     },
                                                 )
                                             },
@@ -383,16 +405,19 @@ fun SettingsScreen(
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
 
                             BasicComponent(
-                                title = "Android/media 授权",
+                                title = stringResource(R.string.settings_media_auth_title),
                                 summary = if (mediaTreeUri != null) {
-                                    "已授权：$mediaTreeUri"
+                                    stringResource(R.string.settings_media_auth_granted, mediaTreeUri.toString())
                                 } else {
-                                    "未授权，免 Root 写入脚本与读取会话日志依赖此目录"
+                                    stringResource(R.string.settings_media_auth_missing)
                                 },
                                 bottomAction = {
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         TextButton(
-                                            text = if (mediaTreeUri == null) "授权目录" else "重新授权",
+                                            text = stringResource(
+                                                if (mediaTreeUri == null) R.string.settings_media_auth_grant
+                                                else R.string.settings_media_auth_regrant,
+                                            ),
                                             onClick = onAuthorizeMedia,
                                             colors = ButtonDefaults.textButtonColorsPrimary(),
                                             minHeight = 36.dp,
@@ -400,7 +425,7 @@ fun SettingsScreen(
                                         )
                                         if (mediaTreeUri != null) {
                                             TextButton(
-                                                text = "清除授权",
+                                                text = stringResource(R.string.settings_media_auth_clear),
                                                 onClick = onClearMediaAuth,
                                                 minHeight = 36.dp,
                                                 insideMargin = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
@@ -411,14 +436,14 @@ fun SettingsScreen(
                             )
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                             BasicComponent(
-                                title = "本地项目目录",
+                                title = stringResource(R.string.settings_project_dir_title),
                                 summary = "${context.filesDir.absolutePath}/projects",
                             )
                         }
                     }
 
                     item(key = "sec_priv") {
-                        SmallTitle(text = "权限管理")
+                        SmallTitle(text = stringResource(R.string.settings_section_privilege))
                     }
 
                     item(key = "card_priv") {
@@ -431,8 +456,11 @@ fun SettingsScreen(
                         ) {
                             Box(modifier = Modifier.onGloballyPositioned { privBounds = it.boundsInWindow() }) {
                                 BasicComponent(
-                                    title = "运行模式",
-                                    summary = "${settings.privilegeMode.label} · 控制目标应用强停与重启行为",
+                                    title = stringResource(R.string.settings_privilege_title),
+                                    summary = stringResource(
+                                        R.string.settings_privilege_summary,
+                                        settings.privilegeMode.displayLabel(context),
+                                    ),
                                     onClick = {
                                         menuState.open(
                                             anchorBounds = privBounds,
@@ -440,7 +468,7 @@ fun SettingsScreen(
                                             items = PrivilegeMode.entries.map { mode ->
                                                 GlassMenuItem(
                                                     id = "priv_${mode.name}",
-                                                    label = mode.label,
+                                                    label = mode.displayLabel(context),
                                                     selected = settings.privilegeMode == mode,
                                                     onClick = {
                                                         if (mode == PrivilegeMode.ROOT && !settings.rootGranted) {
@@ -448,7 +476,7 @@ fun SettingsScreen(
                                                         } else {
                                                             SplyraSettings.setPrivilegeMode(context, mode)
                                                             RootAppController.syncPrivilegeController(context)
-                                                            statusBanner = "已切换为「${mode.label}」"
+                                                            statusBanner = context.getString(R.string.settings_privilege_switched, mode.displayLabel(context))
                                                         }
                                                     },
                                                 )
@@ -460,25 +488,27 @@ fun SettingsScreen(
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
 
                             BasicComponent(
-                                title = if (isProbingRoot) "正在检测 su 权限…" else "Root 权限检测",
+                                title = stringResource(
+                                    if (isProbingRoot) R.string.settings_root_probing else R.string.settings_root_title,
+                                ),
                                 summary = if (settings.rootGranted) {
-                                    "已授予：${settings.rootDetail}"
+                                    stringResource(R.string.settings_root_granted, settings.rootDetail)
                                 } else {
-                                    settings.rootDetail.ifBlank { "点击触发 su 权限授权探测，解锁强停目标应用与系统重启" }
+                                    settings.rootDetail.ifBlank { stringResource(R.string.settings_root_hint) }
                                 },
                                 onClick = { probeAndUpdateRoot(autoSwitchMode = true) },
                             )
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
 
                             BasicComponent(
-                                title = "Shizuku 支持",
-                                summary = "即将接入，免 Root 强停目标应用",
+                                title = stringResource(R.string.settings_shizuku_title),
+                                summary = stringResource(R.string.settings_shizuku_summary),
                             )
                         }
                     }
 
                     item(key = "sec_backup") {
-                        SmallTitle(text = "备份与恢复")
+                        SmallTitle(text = stringResource(R.string.settings_section_backup))
                     }
 
                     item(key = "card_backup") {
@@ -489,8 +519,8 @@ fun SettingsScreen(
                             cornerRadius = 18.dp,
                         ) {
                             BasicComponent(
-                                title = "备份数据",
-                                summary = "将本地项目与偏好设置导出为压缩包",
+                                title = stringResource(R.string.settings_backup_title),
+                                summary = stringResource(R.string.settings_backup_summary),
                                 onClick = {
                                     val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                                     backupLauncher.launch("splyra-backup-$stamp.zip")
@@ -498,8 +528,8 @@ fun SettingsScreen(
                             )
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                             BasicComponent(
-                                title = "恢复数据",
-                                summary = "从历史备份压缩包导入项目与设置",
+                                title = stringResource(R.string.settings_restore_title),
+                                summary = stringResource(R.string.settings_restore_summary),
                                 onClick = {
                                     restoreLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
                                 },
@@ -508,7 +538,7 @@ fun SettingsScreen(
                     }
 
                     item(key = "sec_other") {
-                        SmallTitle(text = "其他")
+                        SmallTitle(text = stringResource(R.string.settings_section_other))
                     }
 
                     item(key = "card_about_entry") {
@@ -519,7 +549,7 @@ fun SettingsScreen(
                             cornerRadius = 18.dp,
                         ) {
                             BasicComponent(
-                                title = "关于 Splyra",
+                                title = stringResource(R.string.settings_about_title),
                                 summary = "v${BuildConfig.VERSION_NAME}",
                                 onClick = onOpenAbout,
                             )
@@ -561,7 +591,7 @@ fun SettingsScreen(
                         )
                         Icon(
                             imageVector = MiuixIcons.Basic.Close,
-                            contentDescription = "关闭",
+                            contentDescription = stringResource(R.string.action_close),
                             modifier = Modifier.size(16.dp),
                             tint = colors.onPrimaryContainer,
                         )
@@ -577,17 +607,20 @@ fun SettingsScreen(
     }
 }
 
+/*
+// Temporarily disabled: UI style switching will be revisited later
 private fun uiStyleLabel(style: SplyraUiStyle): String = when (style) {
-    SplyraUiStyle.FUSION -> "融合液态玻璃"
-    SplyraUiStyle.MIUIX -> "Miuix 极简"
+    SplyraUiStyle.FUSION -> context.getString(R.string.ui_style_fusion_label)
+    SplyraUiStyle.MIUIX -> context.getString(R.string.ui_style_miux_label)
     SplyraUiStyle.MATERIAL3 -> "Material You"
 }
 
 private fun uiStyleSummary(style: SplyraUiStyle): String = when (style) {
-    SplyraUiStyle.FUSION -> "液态玻璃底栏与悬浮菜单"
-    SplyraUiStyle.MIUIX -> "紧凑清晰原生澎湃观感"
-    SplyraUiStyle.MATERIAL3 -> "标准 Material 3 色彩层次"
+    SplyraUiStyle.FUSION -> context.getString(R.string.ui_style_fusion_summary)
+    SplyraUiStyle.MIUIX -> context.getString(R.string.ui_style_miux_summary)
+    SplyraUiStyle.MATERIAL3 -> context.getString(R.string.ui_style_material3_summary)
 }
+*/
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this

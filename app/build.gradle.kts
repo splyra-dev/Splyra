@@ -271,9 +271,44 @@ val syncLuaStubsAssets = tasks.register<Sync>("syncLuaStubsAssets") {
     into(layout.buildDirectory.dir("generated/luaStubsAssets/lua-stubs"))
 }
 
+// ==================== GitHub 贡献者自动同步 ====================
+val contributorsRepoProp = providers.gradleProperty("splyra.contributors.repo")
+    .orElse("splyra-dev/Splyra")
+val contributorsTokenProp = providers.gradleProperty("splyra.githubToken")
+    .orElse(providers.environmentVariable("GITHUB_TOKEN"))
+    .orElse(providers.environmentVariable("GH_TOKEN"))
+val contributorsStrictProp = providers.gradleProperty("splyra.contributors.strict")
+    .orElse("false")
+val contributorsRefreshOnBuild = providers.gradleProperty("splyra.contributors.refresh")
+    .map { it.equals("true", ignoreCase = true) }
+    .orElse(false)
+
+val refreshContributors = tasks.register<Exec>("refreshContributors") {
+    group = "build"
+    description = "Fetch GitHub contributors stats & avatars into app/src/main/assets/splyra_contributors.json"
+    workingDir = rootProject.projectDir
+    val scriptPath = rootProject.file("scripts/sync_contributors.py").absolutePath
+    val repoSlug = contributorsRepoProp.get()
+    val strictMode = contributorsStrictProp.get().equals("true", ignoreCase = true)
+    val cmd = mutableListOf("python3", scriptPath, "--repo", repoSlug)
+    if (strictMode) {
+        cmd += "--strict"
+    } else {
+        cmd += "--git-fallback"
+    }
+    commandLine(cmd)
+    val tok = contributorsTokenProp.orNull
+    if (!tok.isNullOrBlank()) {
+        environment("GITHUB_TOKEN", tok)
+    }
+}
+
 // 【自动联动】每次打包 / Run APK 时，先自动检查是否需要重新编译 Zig 与同步 lua-stubs assets
 tasks.matching { it.name == "preBuild" || it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
     dependsOn(buildZigNative, syncLuaStubsAssets)
+    if (contributorsRefreshOnBuild.get()) {
+        dependsOn(refreshContributors)
+    }
 }
 
 // ==================== 发布前校验 ====================

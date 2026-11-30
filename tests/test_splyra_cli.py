@@ -1081,6 +1081,140 @@ class SplyraCliTests(unittest.TestCase):
                         inner_mf = json.loads(czf_np.read("splyra.json").decode("utf-8"))
                         self.assertNotIn("page", inner_mf)
 
+    def test_sync_contributors_parsing_sorting_and_metadata_merge(self):
+        sync_path = os.path.join(os.path.dirname(SPLYRA_PATH), "scripts", "sync_contributors.py")
+        mod_loader = importlib.machinery.SourceFileLoader("sync_contributors_mod", sync_path)
+        mod_spec = importlib.util.spec_from_loader("sync_contributors_mod", mod_loader)
+        sync_mod = importlib.util.module_from_spec(mod_spec)
+        mod_loader.exec_module(sync_mod)
+
+        stats_payload = json.dumps([
+            {
+                "total": 5,
+                "weeks": [{"w": 1, "a": 100, "d": 20}],
+                "author": {"login": "alice", "html_url": "https://github.com/alice", "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4", "type": "User"},
+            },
+            {
+                "total": 99,
+                "weeks": [{"w": 1, "a": 900, "d": 0}],
+                "author": {"login": "dependabot[bot]", "html_url": "https://github.com/apps/dependabot", "type": "Bot"},
+            },
+            {
+                "total": 5,
+                "weeks": [{"w": 1, "a": 400, "d": 100}],
+                "author": {"login": "bob", "html_url": "https://github.com/bob", "avatar_url": "https://avatars.githubusercontent.com/u/2", "type": "User"},
+            },
+            {
+                "total": 12,
+                "weeks": [{"w": 1, "a": 50, "d": 10}],
+                "author": {"login": "KuLiPai", "html_url": "https://github.com/KuLiPai", "avatar_url": "https://avatars.githubusercontent.com/u/3?s=40", "type": "User"},
+            },
+        ])
+        parsed = sync_mod.parse_stats_contributors(stats_payload)
+        self.assertEqual([p["login"] for p in parsed], ["KuLiPai", "bob", "alice"])
+        self.assertEqual(parsed[0]["avatarUrl"], "https://avatars.githubusercontent.com/u/3?s=240")
+        self.assertEqual(parsed[1]["codeVolume"], 500)
+
+        existing = [
+            {
+                "login": "kulipai",
+                "name": "KuLiPai",
+                "summaryKey": "contributor_summary_kulipai",
+                "roleKeys": ["zig", "lua"],
+            }
+        ]
+        manual_items = [
+            {
+                "login": "kulipai",
+                "roleKeys": ["xposed"],
+            },
+            {
+                "login": "qa_tester_local",
+                "name": "AliceQA",
+                "profileUrl": "",
+                "summary": "Tested LSPatch and Zygisk beta builds.",
+                "roleKeys": ["tester", "bug_report"],
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmpd:
+            manual_file = os.path.join(tmpd, "manual.json")
+            with open(manual_file, "w", encoding="utf-8") as mf:
+                json.dump({"contributors": manual_items}, mf)
+            loaded_manual = sync_mod.load_manual_contributors(pathlib.Path(manual_file))
+            merged = sync_mod.merge_contributors(parsed, existing, manual_items=loaded_manual)
+
+        self.assertEqual([m["login"] for m in merged], ["KuLiPai", "bob", "alice", "qa_tester_local"])
+        self.assertEqual(merged[0]["summaryKey"], "contributor_summary_kulipai")
+        self.assertEqual(merged[0]["roleKeys"], ["zig", "lua", "xposed"])
+        self.assertEqual(merged[0]["contributions"], 12)
+        qa = merged[-1]
+        self.assertTrue(qa["manual"])
+        self.assertEqual(qa["contributions"], 0)
+        self.assertEqual(qa["profileUrl"], "")
+        self.assertEqual(qa["roleKeys"], ["tester", "bug_report"])
+
+    def test_scripts_deployment_summary_pause_resume_and_cleanup(self):
+        remote_files = [
+            {"name": "splyra_code_com.demo.app.sly", "size": 1200},
+            {"name": "splyra_res_com.demo.app.sly", "size": 3400},
+            {"name": "splyra_disabled_com.demo.app", "size": 2},
+            {"name": "splyra_com.other.lua", "size": 128},
+        ]
+        media_deps = [
+            {
+                "package": "com.media.app",
+                "paused": False,
+                "files": [{"name": "code.sly", "size": 800}],
+                "total_bytes": 800,
+            }
+        ]
+        summary = splyra.build_deployment_summary(remote_files, media_deps)
+        by_pkg = {item["package"]: item for item in summary}
+        self.assertTrue(by_pkg["com.demo.app"]["paused"])
+        self.assertEqual(by_pkg["com.demo.app"]["channels"], ["RemoteFile"])
+        self.assertEqual(by_pkg["com.demo.app"]["total_bytes"], 4600)
+        self.assertFalse(by_pkg["com.other"]["paused"])
+        self.assertFalse(by_pkg["com.media.app"]["paused"])
+        self.assertEqual(by_pkg["com.media.app"]["channels"], ["Android/media"])
+
+        # cmd_scripts list --json
+        buf = io.StringIO()
+        with patch.object(splyra, "list_remote_scripts", return_value=(remote_files, None)), \
+             patch.object(splyra, "list_media_deployments", return_value=(media_deps, None)), \
+             redirect_stdout(buf):
+            splyra.cmd_scripts(argparse.Namespace(scripts_action="list", package=None, json=True, media=False, all=False))
+        list_out = json.loads(buf.getvalue())
+        self.assertTrue(list_out["ok"])
+        self.assertEqual(len(list_out["deployments"]), 3)
+
+        # cmd_scripts pause & resume sync both RemoteFile and Android/media when present
+        buf_pause = io.StringIO()
+        with patch.object(splyra, "pause_remote_script", return_value=(True, "OK: paused")) as p_rf, \
+             patch.object(splyra, "list_media_deployments", return_value=(media_deps, None)), \
+             patch.object(splyra, "set_media_paused", return_value=(True, ".disabled")) as p_m, \
+             redirect_stdout(buf_pause):
+            splyra.cmd_scripts(argparse.Namespace(scripts_action="pause", package="com.media.app", json=True, media=False, all=False))
+        p_rf.assert_called_once_with("com.media.app")
+        p_m.assert_called_once_with("com.media.app", True)
+        self.assertTrue(json.loads(buf_pause.getvalue())["paused"])
+
+        buf_resume = io.StringIO()
+        with patch.object(splyra, "resume_remote_script", return_value=(True, "OK: resumed")) as r_rf, \
+             patch.object(splyra, "list_media_deployments", return_value=(media_deps, None)), \
+             patch.object(splyra, "set_media_paused", return_value=(True, ".disabled")) as r_m, \
+             redirect_stdout(buf_resume):
+            splyra.cmd_scripts(argparse.Namespace(scripts_action="enable", package="com.media.app", json=True, media=False, all=False))
+        r_rf.assert_called_once_with("com.media.app")
+        r_m.assert_called_once_with("com.media.app", False)
+        self.assertFalse(json.loads(buf_resume.getvalue())["paused"])
+
+        # clear_media_pkg_dir also removes .disabled
+        calls = []
+        with patch.object(splyra, "adb_shell_argv", side_effect=lambda *a, **k: (calls.append(a), ("", ""))[1]), \
+             patch.object(splyra, "adb_shell_script", return_value=("", "")):
+            splyra.clear_media_pkg_dir("com.media.app")
+        self.assertTrue(any(".disabled" in arg for c in calls for arg in c))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

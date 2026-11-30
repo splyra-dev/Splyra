@@ -3,6 +3,10 @@ package com.kulipai.splyra.settings
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.res.Configuration
+import android.content.res.Resources
+import android.os.LocaleList
+import androidx.annotation.StringRes
+import com.kulipai.splyra.R
 import com.kulipai.splyra.ui.theme.SplyraUiStyle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -10,11 +14,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.util.Locale
 
-enum class AppLanguage(val label: String, val tag: String) {
-    FOLLOW_SYSTEM("跟随系统", ""),
-    ZH_CN("简体中文", "zh-CN"),
-    EN("English", "en"),
+enum class AppLanguage(
+    val label: String,
+    val tag: String,
+    @StringRes val labelRes: Int,
+) {
+    FOLLOW_SYSTEM("跟随系统", "", R.string.lang_follow_system),
+    ZH_CN("简体中文", "zh-CN", R.string.lang_zh_cn),
+    EN("English", "en", R.string.lang_en),
     ;
+
+    fun displayLabel(context: Context): String = context.getString(labelRes)
 
     companion object {
         fun fromName(raw: String?): AppLanguage =
@@ -22,11 +32,13 @@ enum class AppLanguage(val label: String, val tag: String) {
     }
 }
 
-enum class AppThemeMode(val label: String) {
-    FOLLOW_SYSTEM("跟随系统"),
-    LIGHT("浅色模式"),
-    DARK("深色模式"),
+enum class AppThemeMode(@StringRes val labelRes: Int) {
+    FOLLOW_SYSTEM(R.string.theme_follow_system),
+    LIGHT(R.string.theme_light),
+    DARK(R.string.theme_dark),
     ;
+
+    fun displayLabel(context: Context): String = context.getString(labelRes)
 
     companion object {
         fun fromName(raw: String?): AppThemeMode =
@@ -34,11 +46,17 @@ enum class AppThemeMode(val label: String) {
     }
 }
 
-enum class StorageChannelMode(val label: String, val summary: String) {
-    AUTO("自动优先", "优先使用 RemoteFile，不可用时回退 Android/media"),
-    REMOTE_ONLY("仅 RemoteFile", "始终通过 LibXposed RemoteFile 传输"),
-    MEDIA_SAF_ONLY("仅 Android/media", "始终写入 Android/media 目录，免 Root 通用"),
+enum class StorageChannelMode(
+    @StringRes val labelRes: Int,
+    @StringRes val summaryRes: Int,
+) {
+    AUTO(R.string.storage_auto_label, R.string.storage_auto_summary),
+    REMOTE_ONLY(R.string.storage_remote_only_label, R.string.storage_remote_only_summary),
+    MEDIA_SAF_ONLY(R.string.storage_media_saf_label, R.string.storage_media_saf_summary),
     ;
+
+    fun displayLabel(context: Context): String = context.getString(labelRes)
+    fun displaySummary(context: Context): String = context.getString(summaryRes)
 
     companion object {
         fun fromName(raw: String?): StorageChannelMode =
@@ -46,10 +64,12 @@ enum class StorageChannelMode(val label: String, val summary: String) {
     }
 }
 
-enum class PrivilegeMode(val label: String) {
-    ROOTLESS("免 Root 模式"),
-    ROOT("Root 提权模式"),
+enum class PrivilegeMode(@StringRes val labelRes: Int) {
+    ROOTLESS(R.string.privilege_rootless),
+    ROOT(R.string.privilege_root),
     ;
+
+    fun displayLabel(context: Context): String = context.getString(labelRes)
 
     companion object {
         fun fromName(raw: String?): PrivilegeMode =
@@ -117,11 +137,15 @@ object SplyraSettings {
         return _state.value
     }
 
-    private fun update(context: Context, transform: (SplyraSettingsState) -> SplyraSettingsState) {
+    private fun update(
+        context: Context,
+        synchronous: Boolean = false,
+        transform: (SplyraSettingsState) -> SplyraSettingsState,
+    ) {
         init(context)
         val next = transform(_state.value)
         _state.value = next
-        prefs(context).edit()
+        val editor = prefs(context).edit()
             .putString(KEY_LANGUAGE, next.language.name)
             .putString(KEY_UI_STYLE, next.uiStyle.name)
             .putString(KEY_THEME_MODE, next.themeMode.name)
@@ -130,11 +154,15 @@ object SplyraSettings {
             .putString(KEY_PRIVILEGE_MODE, next.privilegeMode.name)
             .putBoolean(KEY_ROOT_GRANTED, next.rootGranted)
             .putString(KEY_ROOT_DETAIL, next.rootDetail)
-            .apply()
+        if (synchronous) {
+            editor.commit()
+        } else {
+            editor.apply()
+        }
     }
 
     fun setLanguage(context: Context, language: AppLanguage) {
-        update(context) { it.copy(language = language) }
+        update(context, synchronous = true) { it.copy(language = language) }
     }
 
     fun setUiStyle(context: Context, style: SplyraUiStyle) {
@@ -202,11 +230,16 @@ object SplyraSettings {
             val langName = base.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getString(KEY_LANGUAGE, null)
             val lang = AppLanguage.fromName(langName)
-            if (lang == AppLanguage.FOLLOW_SYSTEM) return base
-            val locale = Locale.forLanguageTag(lang.tag)
+            val locale = if (lang == AppLanguage.FOLLOW_SYSTEM) {
+                val systemLocales = Resources.getSystem().configuration.locales
+                if (!systemLocales.isEmpty) systemLocales.get(0) else Locale.getDefault()
+            } else {
+                Locale.forLanguageTag(lang.tag)
+            }
             Locale.setDefault(locale)
             val config = Configuration(base.resources.configuration)
-            config.setLocale(locale)
+            config.setLocales(LocaleList(locale))
+            config.setLayoutDirection(locale)
             base.createConfigurationContext(config)
         }.getOrDefault(base)
     }

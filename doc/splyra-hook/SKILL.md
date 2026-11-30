@@ -304,7 +304,7 @@ adb logcat -d -s Splyra | grep "\[mytest\]"
 ./splyra logs show -p <pkg> -n 100    # 查看最新一次会话日志末尾 100 行（支持 -g 过滤）
 ./splyra logs pull -p <pkg> --all     # 拉取全部会话日志到本地
 ./splyra logs clean -p <pkg> --keep 3 # 仅保留最新 3 份，清理旧日志
-./splyra scripts                      # 查看 LSPosed RemoteFile 托管脚本 (rm/clear)
+./splyra scripts                      # 查看持久化脚本 (RemoteFile + Android/media，支持 pause/resume/rm/clear)
 ./splyra -p <pkg> -s my_test.lua -r   # 触发 API 102 模块热重载（仅适用于更新模块 APK 后；热运行脚本请用 eval -f）
 ./splyra -p <pkg> -s my_test.lua -b   # 编译成 .luac 再推（默认 RemoteFile，失败自动回退 Android/media，或加 --tmp 走 /data/local/tmp）
 ./splyra repl -p <pkg>                # 交互式 Lua 终端，可边试边调
@@ -449,15 +449,17 @@ sleep 8
 > - `test_m3_and_suggestions.lua` 大部分用例与包无关，个别 xref/hook 用例只在 0x5 上启用，其它包自动跳过。
 > - 脚本头部出现的 `com.ad2001.frida0x5` 只是作者自测靶场，跑自己的目标时换成你的 `<pkg>`。
 
-> **测完必须清理残留脚本，否则会污染后续测试。** `-s` 推送的脚本会在**下次启动进程时自动执行**，有两个存放位置，都要清：
+> **测完务必暂停或清理残留脚本，否则会污染后续测试。** `-s` / `-P` 推送的脚本会在**下次启动进程时自动执行**，建议优先用 `scripts` 统一管理：
 >
 > ```bash
-> # ① RemoteFile（优先级最高，-s 默认走这里，adb shell rm 清不掉！）
-> ./splyra scripts                              # 列出托管脚本
-> ./splyra scripts rm splyra_<pkg>.lua          # 逐个删除
-> ./splyra scripts clear                        # 或全部清空
+> # ① 统一查看 / 暂停 / 清除 RemoteFile 与 Android/media 持久化脚本
+> ./splyra scripts                              # 列出所有持久化目标与运行/暂停状态
+> ./splyra scripts pause -p <pkg>               # 软暂停该包名自动注入（保留脚本与 res.sly 缓存）
+> ./splyra scripts resume -p <pkg>              # 恢复自动注入（重新推送也会自动恢复）
+> ./splyra scripts rm -p <pkg>                  # 彻底移除该包名 RemoteFile 与 Android/media 脚本
+> ./splyra scripts clear --all                  # 清空全部 RemoteFile 与 Android/media 持久化脚本
 >
-> # ② /data/local/tmp 兜底路径（--tmp 模式或 RemoteFile 不可用时）
+> # ② /data/local/tmp 兜底路径（--tmp 模式或 RemoteFile/media 不可用时）
 > adb shell rm -f /data/local/tmp/splyra_<pkg>.lua /data/local/tmp/splyra_<pkg>.luac
 > ```
 >

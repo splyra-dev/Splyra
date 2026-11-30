@@ -1,11 +1,15 @@
 package com.kulipai.splyra.ui.screen.projects
 
 import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,12 +43,17 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kulipai.splyra.R
+import com.kulipai.splyra.logs.LogRepository
+import com.kulipai.splyra.project.DeployedScriptItem
+import com.kulipai.splyra.project.DeploymentRepository
 import com.kulipai.splyra.project.ProjectRepository
 import com.kulipai.splyra.project.ProjectTemplate
 import com.kulipai.splyra.project.SplyraProject
@@ -59,6 +68,7 @@ import com.kyant.backdrop.backdrops.rememberLayerBackdrop as rememberKyantLayerB
 import com.kyant.shapes.Capsule
 import io.github.libxposed.service.XposedService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -69,6 +79,7 @@ import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
@@ -77,6 +88,7 @@ import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.basic.Close
 import top.yukonga.miuix.kmp.icon.extended.Add
+import top.yukonga.miuix.kmp.icon.extended.Close2
 import top.yukonga.miuix.kmp.icon.extended.Delete
 import top.yukonga.miuix.kmp.icon.extended.Download
 import top.yukonga.miuix.kmp.icon.extended.Edit
@@ -84,6 +96,7 @@ import top.yukonga.miuix.kmp.icon.extended.Folder
 import top.yukonga.miuix.kmp.icon.extended.Import
 import top.yukonga.miuix.kmp.icon.extended.More
 import top.yukonga.miuix.kmp.icon.extended.Play
+import top.yukonga.miuix.kmp.icon.extended.Refresh
 import top.yukonga.miuix.kmp.icon.extended.SelectAll
 import top.yukonga.miuix.kmp.icon.extended.Share
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
@@ -95,9 +108,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private enum class ProjectsTabMode {
+    LOCAL,
+    DEPLOYED,
+}
+
 @Composable
 fun ProjectsScreen(
     lsposedService: XposedService?,
+    mediaTreeUri: Uri?,
     bottomBarClearance: Dp,
     refreshTick: Int,
     isPageActive: Boolean = true,
@@ -106,13 +125,17 @@ fun ProjectsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    var activeTab by rememberSaveable { mutableStateOf(ProjectsTabMode.LOCAL) }
     var projects by remember { mutableStateOf<List<SplyraProject>>(emptyList()) }
+    var deployments by remember { mutableStateOf<List<DeployedScriptItem>>(emptyList()) }
     var selectionMode by rememberSaveable { mutableStateOf(false) }
     var selectedIds by rememberSaveable { mutableStateOf(emptySet<String>()) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
     var showCreateDialog by remember { mutableStateOf(false) }
     var pendingDeleteProjects by remember { mutableStateOf<List<SplyraProject>?>(null) }
+    var pendingRemoveDeployment by remember { mutableStateOf<DeployedScriptItem?>(null) }
+    var confirmClearAllDeployments by remember { mutableStateOf(false) }
     val menuState = rememberGlassMenuState()
 
     fun reloadProjects() {
@@ -121,8 +144,57 @@ fun ProjectsScreen(
         if (selectedIds.isEmpty()) selectionMode = false
     }
 
-    LaunchedEffect(refreshTick) {
+    fun reloadDeployments() {
+        scope.launch {
+            deployments = withContext(Dispatchers.IO) {
+                DeploymentRepository.listDeployments(context, lsposedService)
+            }
+        }
+    }
+
+    val toggleJobs = remember { mutableMapOf<String, Job>() }
+
+    fun toggleDeploymentPause(item: DeployedScriptItem, nextPaused: Boolean) {
+        deployments = deployments.map { current ->
+            if (current.packageName == item.packageName && current.isGlobalDefault == item.isGlobalDefault) {
+                current.copy(isPaused = nextPaused)
+            } else {
+                current
+            }
+        }
+        toggleJobs[item.packageName]?.cancel()
+        toggleJobs[item.packageName] = scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                DeploymentRepository.setPaused(context, lsposedService, item, nextPaused)
+            }
+            if (!ok) {
+                deployments = deployments.map { current ->
+                    if (current.packageName == item.packageName && current.isGlobalDefault == item.isGlobalDefault) {
+                        current.copy(isPaused = !nextPaused)
+                    } else {
+                        current
+                    }
+                }
+                statusBanner = context.getString(R.string.projects_toggle_pause_failed)
+            } else {
+                statusBanner = if (nextPaused) {
+                    context.getString(R.string.projects_paused_hint, item.appLabel)
+                } else {
+                    context.getString(R.string.projects_resumed_hint, item.appLabel)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(refreshTick, lsposedService, mediaTreeUri) {
         reloadProjects()
+        deployments = withContext(Dispatchers.IO) {
+            DeploymentRepository.listDeployments(context, lsposedService)
+        }
+    }
+
+    val deploymentsByPkg = remember(deployments) {
+        deployments.filter { !it.isGlobalDefault }.associateBy { it.packageName }
     }
 
     BackHandler(enabled = isPageActive && (selectionMode || menuState.visible)) {
@@ -144,9 +216,9 @@ fun ProjectsScreen(
                 }
                 res.onSuccess { imported ->
                     reloadProjects()
-                    statusBanner = "已导入项目「${imported.name}」"
+                    statusBanner = context.getString(R.string.projects_import_done, imported.name)
                 }.onFailure { err ->
-                    statusBanner = "导入失败: ${err.message ?: err.javaClass.simpleName}"
+                    statusBanner = context.getString(R.string.projects_import_failed, err.message ?: err.javaClass.simpleName)
                 }
             }
         }
@@ -165,9 +237,9 @@ fun ProjectsScreen(
                     putExtra(Intent.EXTRA_STREAM, uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                context.startActivity(Intent.createChooser(intent, "导出分享项目"))
+                context.startActivity(Intent.createChooser(intent, context.getString(R.string.projects_export_chooser)))
             }.onFailure { err ->
-                statusBanner = "导出失败: ${err.message}"
+                statusBanner = context.getString(R.string.projects_export_failed, err.message ?: "")
             }
         }
     }
@@ -196,9 +268,17 @@ fun ProjectsScreen(
             },
             containerColor = surfaceColor,
             topBar = {
+                val activeCount = deployments.count { !it.isPaused }
                 SplyraAdaptiveTopBar(
-                    title = if (selectionMode) "已选 ${selectedIds.size} 项" else "项目",
-                    subtitle = if (selectionMode) "点击卡片切换勾选" else "${projects.size} 个本地 LuaJIT 项目",
+                    title = when {
+                        selectionMode -> context.getString(R.string.projects_selected_count, selectedIds.size)
+                        else -> context.getString(R.string.projects_title)
+                    },
+                    subtitle = when {
+                        selectionMode -> context.getString(R.string.projects_selection_hint)
+                        activeTab == ProjectsTabMode.LOCAL -> context.getString(R.string.projects_count_local, projects.size, deployments.size)
+                        else -> context.getString(R.string.projects_count_deployed, deployments.size, activeCount)
+                    },
                     scrollBehavior = scrollBehavior,
                     isContentScrolled = isContentScrolled,
                     backdrop = topBarBackdrop,
@@ -206,7 +286,7 @@ fun ProjectsScreen(
                         if (selectionMode) {
                             SplyraTopBarActionButton(
                                 icon = MiuixIcons.Basic.Close,
-                                contentDescription = "退出多选",
+                                contentDescription = stringResource(R.string.projects_exit_selection),
                                 backdrop = topBarKyantBackdrop,
                                 onClick = {
                                     selectionMode = false
@@ -220,7 +300,7 @@ fun ProjectsScreen(
                         if (selectionMode) {
                             SplyraTopBarActionButton(
                                 icon = MiuixIcons.SelectAll,
-                                contentDescription = "全选/反选",
+                                contentDescription = stringResource(R.string.projects_select_toggle),
                                 backdrop = topBarKyantBackdrop,
                                 onClick = {
                                     selectedIds = if (selectedIds.size == projects.size) {
@@ -233,7 +313,7 @@ fun ProjectsScreen(
                             Spacer(modifier = Modifier.width(6.dp))
                             SplyraTopBarActionButton(
                                 icon = MiuixIcons.Share,
-                                contentDescription = "批量分享",
+                                contentDescription = stringResource(R.string.projects_batch_share),
                                 backdrop = topBarKyantBackdrop,
                                 onClick = {
                                     val targets = projects.filter { it.id in selectedIds }
@@ -243,7 +323,7 @@ fun ProjectsScreen(
                             Spacer(modifier = Modifier.width(6.dp))
                             SplyraTopBarActionButton(
                                 icon = MiuixIcons.Delete,
-                                contentDescription = "批量删除",
+                                contentDescription = stringResource(R.string.projects_batch_delete),
                                 backdrop = topBarKyantBackdrop,
                                 onClick = {
                                     val targets = projects.filter { it.id in selectedIds }
@@ -253,10 +333,31 @@ fun ProjectsScreen(
                                 },
                                 modifier = Modifier.padding(end = 12.dp),
                             )
+                        } else if (activeTab == ProjectsTabMode.DEPLOYED) {
+                            SplyraTopBarActionButton(
+                                icon = MiuixIcons.Refresh,
+                                contentDescription = stringResource(R.string.projects_refresh_deployed),
+                                backdrop = topBarKyantBackdrop,
+                                onClick = {
+                                    reloadDeployments()
+                                    statusBanner = context.getString(R.string.projects_refreshed)
+                                },
+                                modifier = if (deployments.isEmpty()) Modifier.padding(end = 12.dp) else Modifier,
+                            )
+                            if (deployments.isNotEmpty()) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                SplyraTopBarActionButton(
+                                    icon = MiuixIcons.Delete,
+                                    contentDescription = stringResource(R.string.projects_clear_all),
+                                    backdrop = topBarKyantBackdrop,
+                                    onClick = { confirmClearAllDeployments = true },
+                                    modifier = Modifier.padding(end = 12.dp),
+                                )
+                            }
                         } else {
                             SplyraTopBarActionButton(
                                 icon = MiuixIcons.Import,
-                                contentDescription = "导入 .sly",
+                                contentDescription = stringResource(R.string.projects_import_sly),
                                 backdrop = topBarKyantBackdrop,
                                 onClick = {
                                     importLauncher.launch(arrayOf("*/*"))
@@ -265,7 +366,7 @@ fun ProjectsScreen(
                             Spacer(modifier = Modifier.width(6.dp))
                             SplyraTopBarActionButton(
                                 icon = MiuixIcons.Add,
-                                contentDescription = "新建项目",
+                                contentDescription = stringResource(R.string.projects_new),
                                 backdrop = topBarKyantBackdrop,
                                 onClick = { showCreateDialog = true },
                                 modifier = Modifier.padding(end = 12.dp),
@@ -312,94 +413,221 @@ fun ProjectsScreen(
                         }
                     }
 
-                    if (projects.isEmpty()) {
-                        item(key = "empty_state") {
-                            EmptyProjectsCard(
-                                onCreateClick = { showCreateDialog = true },
-                                onImportClick = { importLauncher.launch(arrayOf("*/*")) },
+                    if (!selectionMode) {
+                        item(key = "projects_tab_switcher") {
+                            ProjectsSegmentedSwitcher(
+                                activeTab = activeTab,
+                                localCount = projects.size,
+                                deployedCount = deployments.size,
+                                onSelectTab = { next ->
+                                    activeTab = next
+                                    if (next == ProjectsTabMode.DEPLOYED) {
+                                        reloadDeployments()
+                                    }
+                                },
                                 modifier = Modifier.padding(horizontal = 16.dp),
                             )
                         }
+                    }
+
+                    if (activeTab == ProjectsTabMode.LOCAL) {
+                        if (projects.isEmpty()) {
+                            item(key = "empty_state") {
+                                EmptyProjectsCard(
+                                    onCreateClick = { showCreateDialog = true },
+                                    onImportClick = { importLauncher.launch(arrayOf("*/*")) },
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
+                            }
+                        } else {
+                            items(projects, key = { it.id }) { project ->
+                                val isSelected = project.id in selectedIds
+                                val deployedItem = if (project.targetPackage.isNotEmpty()) {
+                                    deploymentsByPkg[project.targetPackage]
+                                } else {
+                                    null
+                                }
+                                ProjectItemCard(
+                                    project = project,
+                                    deployedItem = deployedItem,
+                                    selectionMode = selectionMode,
+                                    selected = isSelected,
+                                    onClick = {
+                                        if (selectionMode) {
+                                            selectedIds = if (isSelected) selectedIds - project.id else selectedIds + project.id
+                                            if (selectedIds.isEmpty()) selectionMode = false
+                                        } else {
+                                            onOpenProject(project)
+                                        }
+                                    },
+                                    onLongPress = {
+                                        if (!selectionMode) {
+                                            selectionMode = true
+                                            selectedIds = setOf(project.id)
+                                        } else {
+                                            selectedIds = if (isSelected) selectedIds - project.id else selectedIds + project.id
+                                            if (selectedIds.isEmpty()) selectionMode = false
+                                        }
+                                    },
+                                    onMoreClick = { anchorBounds ->
+                                        val items = buildList {
+                                            add(
+                                                GlassMenuItem(
+                                                    id = "edit",
+                                                    label = context.getString(R.string.projects_menu_edit),
+                                                    icon = MiuixIcons.Edit,
+                                                    onClick = { onOpenProject(project) },
+                                                ),
+                                            )
+                                            add(
+                                                GlassMenuItem(
+                                                    id = "push",
+                                                    label = context.getString(R.string.projects_menu_push),
+                                                    icon = MiuixIcons.Play,
+                                                    onClick = {
+                                                        scope.launch {
+                                                            val pushRes = withContext(Dispatchers.IO) {
+                                                                ProjectRepository.pushProjectToTarget(context, project, lsposedService)
+                                                            }
+                                                            reloadDeployments()
+                                                            statusBanner = if (!pushRes.success || project.targetPackage.isEmpty()) {
+                                                                pushRes.message
+                                                            } else {
+                                                                val launchRes = TargetAppLauncher.restartAndLaunch(context, project.targetPackage)
+                                                                context.getString(R.string.projects_push_ok, pushRes.channel, launchRes.message)
+                                                            }
+                                                        }
+                                                    },
+                                                ),
+                                            )
+                                            if (deployedItem != null) {
+                                                val nextPaused = !deployedItem.isPaused
+                                                add(
+                                                    GlassMenuItem(
+                                                        id = "toggle_pause_deployed",
+                                                        label = context.getString(if (nextPaused) R.string.projects_menu_pause else R.string.projects_menu_resume),
+                                                        icon = if (nextPaused) MiuixIcons.Close2 else MiuixIcons.Play,
+                                                        onClick = { toggleDeploymentPause(deployedItem, nextPaused) },
+                                                    ),
+                                                )
+                                                add(
+                                                    GlassMenuItem(
+                                                        id = "remove_deployed",
+                                                        label = context.getString(R.string.projects_menu_clear_deployed),
+                                                        icon = MiuixIcons.Delete,
+                                                        onClick = { pendingRemoveDeployment = deployedItem },
+                                                    ),
+                                                )
+                                            }
+                                            add(
+                                                GlassMenuItem(
+                                                    id = "build_apk",
+                                                    label = context.getString(R.string.projects_menu_build_apk),
+                                                    summary = context.getString(R.string.projects_coming_soon),
+                                                    icon = MiuixIcons.Download,
+                                                    enabled = false,
+                                                    onClick = {},
+                                                ),
+                                            )
+                                            add(
+                                                GlassMenuItem(
+                                                    id = "export",
+                                                    label = context.getString(R.string.projects_menu_export),
+                                                    icon = MiuixIcons.Share,
+                                                    onClick = { shareProjects(listOf(project)) },
+                                                ),
+                                            )
+                                            add(
+                                                GlassMenuItem(
+                                                    id = "delete",
+                                                    label = context.getString(R.string.projects_menu_delete),
+                                                    icon = MiuixIcons.Delete,
+                                                    destructive = true,
+                                                    showDividerBefore = true,
+                                                    onClick = { pendingDeleteProjects = listOf(project) },
+                                                ),
+                                            )
+                                        }
+                                        menuState.open(
+                                            anchorBounds = anchorBounds,
+                                            horizontalAlignment = Alignment.End,
+                                            items = items,
+                                        )
+                                    },
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
+                            }
+                        }
                     } else {
-                        items(projects, key = { it.id }) { project ->
-                            val isSelected = project.id in selectedIds
-                            ProjectItemCard(
-                                project = project,
-                                selectionMode = selectionMode,
-                                selected = isSelected,
-                                onClick = {
-                                    if (selectionMode) {
-                                        selectedIds = if (isSelected) selectedIds - project.id else selectedIds + project.id
-                                        if (selectedIds.isEmpty()) selectionMode = false
-                                    } else {
-                                        onOpenProject(project)
-                                    }
-                                },
-                                onLongPress = {
-                                    if (!selectionMode) {
-                                        selectionMode = true
-                                        selectedIds = setOf(project.id)
-                                    } else {
-                                        selectedIds = if (isSelected) selectedIds - project.id else selectedIds + project.id
-                                        if (selectedIds.isEmpty()) selectionMode = false
-                                    }
-                                },
-                                onMoreClick = { anchorBounds ->
-                                    menuState.open(
-                                        anchorBounds = anchorBounds,
-                                        horizontalAlignment = Alignment.End,
-                                        items = listOf(
-                                            GlassMenuItem(
-                                                id = "edit",
-                                                label = "进入代码编辑",
-                                                icon = MiuixIcons.Edit,
-                                                onClick = { onOpenProject(project) },
-                                            ),
-                                            GlassMenuItem(
-                                                id = "push",
-                                                label = "推送并运行",
-                                                icon = MiuixIcons.Play,
-                                                onClick = {
-                                                    scope.launch {
-                                                        val pushRes = withContext(Dispatchers.IO) {
-                                                            ProjectRepository.pushProjectToTarget(context, project, lsposedService)
-                                                        }
-                                                        statusBanner = if (!pushRes.success || project.targetPackage.isEmpty()) {
-                                                            pushRes.message
-                                                        } else {
-                                                            val launchRes = TargetAppLauncher.restartAndLaunch(context, project.targetPackage)
-                                                            "${pushRes.channel} 推送成功 · ${launchRes.message}"
-                                                        }
-                                                    }
-                                                },
-                                            ),
-                                            GlassMenuItem(
-                                                id = "build_apk",
-                                                label = "打包独立 APK",
-                                                summary = "即将支持",
-                                                icon = MiuixIcons.Download,
-                                                enabled = false,
-                                                onClick = {},
-                                            ),
-                                            GlassMenuItem(
-                                                id = "export",
-                                                label = "导出分享 (.sly)",
-                                                icon = MiuixIcons.Share,
-                                                onClick = { shareProjects(listOf(project)) },
-                                            ),
-                                            GlassMenuItem(
-                                                id = "delete",
-                                                label = "删除项目",
-                                                icon = MiuixIcons.Delete,
-                                                destructive = true,
-                                                showDividerBefore = true,
-                                                onClick = { pendingDeleteProjects = listOf(project) },
-                                            ),
-                                        ),
-                                    )
-                                },
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                            )
+                        if (deployments.isEmpty()) {
+                            item(key = "empty_deployed") {
+                                EmptyDeploymentsCard(
+                                    onBackToProjects = { activeTab = ProjectsTabMode.LOCAL },
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
+                            }
+                        } else {
+                            items(
+                                deployments,
+                                key = { "dep_${if (it.isGlobalDefault) "__global__" else it.packageName}" },
+                            ) { item ->
+                                DeployedScriptCard(
+                                    item = item,
+                                    onTogglePause = { nextPaused ->
+                                        toggleDeploymentPause(item, nextPaused)
+                                    },
+                                    onMoreClick = { anchorBounds ->
+                                        val menuItems = buildList {
+                                            if (!item.isGlobalDefault) {
+                                                add(
+                                                    GlassMenuItem(
+                                                        id = "restart_target",
+                                                        label = context.getString(R.string.projects_menu_restart_target),
+                                                        icon = MiuixIcons.Play,
+                                                        onClick = {
+                                                            scope.launch {
+                                                                val res = TargetAppLauncher.restartAndLaunch(context, item.packageName)
+                                                                statusBanner = res.message
+                                                            }
+                                                        },
+                                                    ),
+                                                )
+                                            }
+                                            val matchedProject = item.matchedLocalProjectId?.let { id ->
+                                                projects.firstOrNull { it.id == id }
+                                            }
+                                            if (matchedProject != null) {
+                                                add(
+                                                    GlassMenuItem(
+                                                        id = "open_local_project",
+                                                        label = context.getString(R.string.projects_menu_open_project, matchedProject.name),
+                                                        icon = MiuixIcons.Edit,
+                                                        onClick = { onOpenProject(matchedProject) },
+                                                    ),
+                                                )
+                                            }
+                                            add(
+                                                GlassMenuItem(
+                                                    id = "remove_deployment",
+                                                    label = context.getString(R.string.projects_menu_purge),
+                                                    icon = MiuixIcons.Delete,
+                                                    destructive = true,
+                                                    showDividerBefore = isNotEmpty(),
+                                                    onClick = { pendingRemoveDeployment = item },
+                                                ),
+                                            )
+                                        }
+                                        menuState.open(
+                                            anchorBounds = anchorBounds,
+                                            horizontalAlignment = Alignment.End,
+                                            items = menuItems,
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .animateItem()
+                                        .padding(horizontal = 16.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -421,7 +649,7 @@ fun ProjectsScreen(
             val created = ProjectRepository.createProject(context, name, pkg, desc, template)
             showCreateDialog = false
             reloadProjects()
-            statusBanner = "已创建项目「${created.name}」"
+            statusBanner = context.getString(R.string.projects_created, created.name)
             onOpenProject(created)
         },
     )
@@ -436,9 +664,92 @@ fun ProjectsScreen(
                 selectionMode = false
                 selectedIds = emptySet()
                 reloadProjects()
-                statusBanner = "已永久删除 $count 个项目"
+                statusBanner = context.getString(R.string.projects_deleted_count, count)
             },
         )
+    }
+
+    pendingRemoveDeployment?.let { target ->
+        val colors = MiuixTheme.colorScheme
+        WindowDialog(
+            show = true,
+            title = stringResource(R.string.projects_purge_title),
+            summary = stringResource(
+                R.string.projects_purge_summary,
+                target.channels.joinToString(" / ") { it.label },
+                target.appLabel,
+                target.packageName,
+            ),
+            onDismissRequest = { pendingRemoveDeployment = null },
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TextButton(
+                    text = stringResource(R.string.action_cancel),
+                    onClick = { pendingRemoveDeployment = null },
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    text = stringResource(R.string.projects_purge_confirm),
+                    onClick = {
+                        pendingRemoveDeployment = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                DeploymentRepository.removeDeployment(context, lsposedService, target)
+                            }
+                            reloadDeployments()
+                            statusBanner = context.getString(R.string.projects_purged, target.appLabel)
+                        }
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        color = colors.error,
+                        textColor = colors.onError,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+
+    if (confirmClearAllDeployments) {
+        val colors = MiuixTheme.colorScheme
+        WindowDialog(
+            show = true,
+            title = stringResource(R.string.projects_clear_all_title),
+            summary = stringResource(R.string.projects_clear_all_summary, deployments.size),
+            onDismissRequest = { confirmClearAllDeployments = false },
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TextButton(
+                    text = stringResource(R.string.action_cancel),
+                    onClick = { confirmClearAllDeployments = false },
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    text = stringResource(R.string.projects_clear_all_confirm),
+                    onClick = {
+                        confirmClearAllDeployments = false
+                        scope.launch {
+                            val cleared = withContext(Dispatchers.IO) {
+                                DeploymentRepository.clearAllDeployments(context, lsposedService)
+                            }
+                            reloadDeployments()
+                            statusBanner = context.getString(R.string.projects_cleared_count, cleared)
+                        }
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        color = colors.error,
+                        textColor = colors.onError,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
     }
 }
 
@@ -472,7 +783,7 @@ private fun StatusBannerCard(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = "关闭",
+                text = stringResource(R.string.action_close),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.onPrimaryContainer.copy(alpha = 0.8f),
@@ -505,27 +816,27 @@ private fun EmptyProjectsCard(
                 tint = colors.primary,
             )
             Text(
-                text = "暂无本地项目",
+                text = stringResource(R.string.projects_empty_title),
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
                 color = colors.onSurfaceContainer,
             )
             Text(
-                text = "新建一个标准 LuaJIT Hook 工程，或从文件管理器导入已有 .sly 分享包",
+                text = stringResource(R.string.projects_empty_desc),
                 fontSize = 13.sp,
                 color = colors.onSurfaceVariantSummary,
             )
             Spacer(modifier = Modifier.height(4.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 TextButton(
-                    text = "新建项目",
+                    text = stringResource(R.string.projects_new),
                     onClick = onCreateClick,
                     colors = ButtonDefaults.textButtonColorsPrimary(),
                     minHeight = 38.dp,
                     insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 )
                 TextButton(
-                    text = "导入 .sly",
+                    text = stringResource(R.string.projects_import_sly),
                     onClick = onImportClick,
                     minHeight = 38.dp,
                     insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
@@ -536,8 +847,250 @@ private fun EmptyProjectsCard(
 }
 
 @Composable
+private fun ProjectsSegmentedSwitcher(
+    activeTab: ProjectsTabMode,
+    localCount: Int,
+    deployedCount: Int,
+    onSelectTab: (ProjectsTabMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MiuixTheme.colorScheme
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(Capsule())
+            .background(colors.surfaceContainerHighest.copy(alpha = 0.72f))
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        listOf(
+            ProjectsTabMode.LOCAL to stringResource(R.string.projects_tab_local, localCount),
+            ProjectsTabMode.DEPLOYED to stringResource(R.string.projects_tab_deployed, deployedCount),
+        ).forEach { (tab, label) ->
+            val selected = tab == activeTab
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(Capsule())
+                    .background(if (selected) colors.surface else colors.surface.copy(alpha = 0f))
+                    .clickable { onSelectTab(tab) }
+                    .padding(vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (selected) colors.primary else colors.onSurfaceVariantSummary,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyDeploymentsCard(
+    onBackToProjects: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MiuixTheme.colorScheme
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        cornerRadius = 20.dp,
+        insideMargin = PaddingValues(24.dp),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = MiuixIcons.Play,
+                contentDescription = null,
+                modifier = Modifier.size(38.dp),
+                tint = colors.primary,
+            )
+            Text(
+                text = stringResource(R.string.projects_deployed_empty_title),
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = colors.onSurfaceContainer,
+            )
+            Text(
+                text = stringResource(R.string.projects_deployed_empty_desc),
+                fontSize = 13.sp,
+                color = colors.onSurfaceVariantSummary,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            TextButton(
+                text = stringResource(R.string.projects_view_local),
+                onClick = onBackToProjects,
+                colors = ButtonDefaults.textButtonColorsPrimary(),
+                minHeight = 38.dp,
+                insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DeployedScriptCard(
+    item: DeployedScriptItem,
+    onTogglePause: (Boolean) -> Unit,
+    onMoreClick: (Rect) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MiuixTheme.colorScheme
+    var moreBtnBounds by remember { mutableStateOf(Rect.Zero) }
+    val sizeText = remember(item.totalBytes) { LogRepository.formatSize(item.totalBytes) }
+    val payloadLabel = when {
+        item.isBundle && item.hasResBundle -> "Bundle (code + res)"
+        item.isBundle -> "Bundle (code)"
+        else -> stringResource(R.string.projects_single_script)
+    }
+
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        cornerRadius = 18.dp,
+        insideMargin = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = item.appLabel,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.onSurfaceContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(Capsule())
+                                .background(
+                                    if (item.isPaused) {
+                                        colors.surfaceContainerHighest
+                                    } else {
+                                        colors.primaryContainer
+                                    },
+                                )
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = stringResource(if (item.isPaused) R.string.projects_state_paused else R.string.projects_state_running),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (item.isPaused) colors.onSurfaceVariantSummary else colors.onPrimaryContainer,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+
+                    if (!item.isGlobalDefault) {
+                        Text(
+                            text = item.packageName,
+                            fontSize = 12.sp,
+                            color = colors.onSurfaceVariantSummary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                if (!item.isGlobalDefault) {
+                    Switch(
+                        checked = !item.isPaused,
+                        onCheckedChange = { enabled -> onTogglePause(!enabled) },
+                    )
+                }
+
+                IconButton(
+                    onClick = { onMoreClick(moreBtnBounds) },
+                    minHeight = 34.dp,
+                    minWidth = 34.dp,
+                    modifier = Modifier.onGloballyPositioned { moreBtnBounds = it.boundsInWindow() },
+                ) {
+                    Icon(
+                        imageVector = MiuixIcons.More,
+                        contentDescription = stringResource(R.string.projects_deploy_actions),
+                        modifier = Modifier.size(19.dp),
+                        tint = colors.onSurfaceVariantSummary,
+                    )
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                item.channels.forEach { channel ->
+                    Box(
+                        modifier = Modifier
+                            .clip(Capsule())
+                            .background(colors.primary.copy(alpha = 0.12f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = channel.label,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.primary,
+                        )
+                    }
+                }
+                if (!item.projectName.isNullOrBlank()) {
+                    val verSuffix = item.projectVersion?.let { " v$it" }.orEmpty()
+                    Box(
+                        modifier = Modifier
+                            .clip(Capsule())
+                            .background(colors.surfaceContainerHighest)
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = "${stringResource(R.string.projects_item_project)}: ${item.projectName}$verSuffix",
+                            fontSize = 11.sp,
+                            color = colors.onSurfaceVariantSummary,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(Capsule())
+                        .background(colors.surfaceContainerHighest)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = "$payloadLabel · $sizeText",
+                        fontSize = 11.sp,
+                        color = colors.onSurfaceVariantSummary,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ProjectItemCard(
     project: SplyraProject,
+    deployedItem: DeployedScriptItem?,
     selectionMode: Boolean,
     selected: Boolean,
     onClick: () -> Unit,
@@ -612,13 +1165,39 @@ private fun ProjectItemCard(
                             maxLines = 1,
                         )
                     }
+                    if (deployedItem != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(Capsule())
+                                .background(
+                                    if (deployedItem.isPaused) {
+                                        colors.surfaceContainerHighest
+                                    } else {
+                                        colors.primaryContainer
+                                    },
+                                )
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = stringResource(if (deployedItem.isPaused) R.string.projects_state_paused else R.string.projects_state_running),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (deployedItem.isPaused) {
+                                    colors.onSurfaceVariantSummary
+                                } else {
+                                    colors.onPrimaryContainer
+                                },
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
 
                 Text(
                     text = if (project.targetPackage.isNotEmpty()) {
-                        "目标: ${project.targetPackage}"
+                        "${stringResource(R.string.projects_item_target)}: ${project.targetPackage}"
                     } else {
-                        "未绑定目标包名（可在 splyra.json 设置）"
+                        stringResource(R.string.projects_no_target_pkg)
                     },
                     fontSize = 13.sp,
                     color = secondaryTextColor,
@@ -637,7 +1216,7 @@ private fun ProjectItemCard(
                 }
 
                 Text(
-                    text = "${project.entry} · ${project.fileCount} 个文件 · 更新于 $timeText",
+                    text = stringResource(R.string.projects_item_meta, project.entry, project.fileCount, timeText),
                     fontSize = 11.sp,
                     color = secondaryTextColor.copy(alpha = 0.85f),
                     maxLines = 1,
@@ -653,7 +1232,7 @@ private fun ProjectItemCard(
                 ) {
                     Icon(
                         imageVector = MiuixIcons.More,
-                        contentDescription = "项目操作",
+                        contentDescription = stringResource(R.string.projects_item_actions),
                         modifier = Modifier.size(20.dp),
                         tint = secondaryTextColor,
                     )
@@ -675,25 +1254,26 @@ private fun CreateProjectDialog(
     var description by remember(show) { mutableStateOf("") }
     var template by remember(show) { mutableStateOf(ProjectTemplate.BASIC) }
 
+    val context = LocalContext.current
     val colors = MiuixTheme.colorScheme
 
     WindowDialog(
         show = show,
-        title = "新建 Splyra 项目",
-        summary = "生成标准化多文件目录（src/、assets/、dex/、libs/、splyra.json）",
+        title = stringResource(R.string.projects_new_title),
+        summary = stringResource(R.string.projects_new_summary),
         onDismissRequest = onDismiss,
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             TextField(
                 value = name,
                 onValueChange = { name = it },
-                label = "项目名称（例如 MyHook）",
+                label = stringResource(R.string.projects_field_name),
                 modifier = Modifier.fillMaxWidth(),
             )
             TextField(
                 value = targetPkg,
                 onValueChange = { targetPkg = it },
-                label = "目标应用包名（可留空）",
+                label = stringResource(R.string.projects_field_package),
                 modifier = Modifier.fillMaxWidth(),
             )
             if (scopedPackages.isNotEmpty()) {
@@ -718,11 +1298,11 @@ private fun CreateProjectDialog(
             TextField(
                 value = description,
                 onValueChange = { description = it },
-                label = "模块简介（可选）",
+                label = stringResource(R.string.projects_field_desc),
                 modifier = Modifier.fillMaxWidth(),
             )
             Text(
-                text = "起手模板",
+                text = stringResource(R.string.projects_field_template),
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.onSurfaceVariantSummary,
@@ -736,7 +1316,7 @@ private fun CreateProjectDialog(
                 ProjectTemplate.entries.forEach { t ->
                     val selected = t == template
                     TextButton(
-                        text = t.title,
+                        text = t.title(context),
                         onClick = { template = t },
                         colors = if (selected) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors(),
                         minHeight = 34.dp,
@@ -745,7 +1325,7 @@ private fun CreateProjectDialog(
                 }
             }
             Text(
-                text = template.summary,
+                text = template.summary(context),
                 fontSize = 12.sp,
                 color = colors.onSurfaceVariantSummary,
             )
@@ -755,12 +1335,12 @@ private fun CreateProjectDialog(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 TextButton(
-                    text = "取消",
+                    text = stringResource(R.string.action_cancel),
                     onClick = onDismiss,
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(
-                    text = "创建并打开",
+                    text = stringResource(R.string.projects_create_open),
                     onClick = { onCreate(name, targetPkg, description, template) },
                     colors = ButtonDefaults.textButtonColorsPrimary(),
                     modifier = Modifier.weight(1f),
@@ -777,14 +1357,19 @@ private fun DeleteConfirmationDialog(
     onConfirmDelete: () -> Unit,
 ) {
     val colors = MiuixTheme.colorScheme
+    val joiner = stringResource(R.string.projects_delete_joiner)
     val summary = if (projects.size == 1) {
-        "确定要永久删除项目「${projects.first().name}」及其全部源码与资源文件吗？此操作不可撤销。"
+        stringResource(R.string.projects_delete_one_summary, projects.first().name)
     } else {
-        "确定要永久删除选中的 ${projects.size} 个项目（${projects.joinToString("、") { it.name }}）吗？此操作不可撤销。"
+        stringResource(
+            R.string.projects_delete_many_summary,
+            projects.size,
+            projects.joinToString(joiner) { it.name },
+        )
     }
     WindowDialog(
         show = true,
-        title = "确认删除",
+        title = stringResource(R.string.projects_delete_title),
         summary = summary,
         onDismissRequest = onDismiss,
     ) {
@@ -793,12 +1378,12 @@ private fun DeleteConfirmationDialog(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             TextButton(
-                text = "取消",
+                text = stringResource(R.string.action_cancel),
                 onClick = onDismiss,
                 modifier = Modifier.weight(1f),
             )
             TextButton(
-                text = "确认删除",
+                text = stringResource(R.string.projects_delete_confirm),
                 onClick = onConfirmDelete,
                 colors = ButtonDefaults.textButtonColors(
                     color = colors.error,

@@ -62,6 +62,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
@@ -72,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.core.content.getSystemService
+import com.kulipai.splyra.R
 import com.kulipai.splyra.logs.LogContentResult
 import com.kulipai.splyra.logs.LogLevel
 import com.kulipai.splyra.logs.LogRepository
@@ -235,10 +237,10 @@ fun LogViewerScreen(
         LogViewerTarget.AppLogcat -> "Splyra Logcat"
     }
     val subtitleText = when {
-        lineSelectionMode -> "已选 ${selectedLineNumbers.size} 行 · 点击加选，底部可切正文/含时间"
+        lineSelectionMode -> context.getString(R.string.viewer_selected_lines, selectedLineNumbers.size)
         target is LogViewerTarget.SessionFile ->
-            "${target.entry.fileName} · ${LogRepository.formatSize(target.entry.sizeBytes)} · ${contentResult.lines.size} 行"
-        else -> "最近 ${contentResult.lines.size} 行诊断输出"
+            context.getString(R.string.viewer_file_summary, target.entry.fileName, LogRepository.formatSize(target.entry.sizeBytes), contentResult.lines.size)
+        else -> context.getString(R.string.viewer_recent_lines, contentResult.lines.size)
     }
 
     fun formatLinesForCopy(lines: List<ParsedLogLine>, includeMeta: Boolean): String {
@@ -280,9 +282,9 @@ fun LogViewerScreen(
                     putExtra(Intent.EXTRA_STREAM, uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                context.startActivity(Intent.createChooser(intent, "分享日志"))
+                context.startActivity(Intent.createChooser(intent, context.getString(R.string.viewer_share_chooser)))
             }.onFailure { err ->
-                statusBanner = "分享失败: ${err.message ?: err.javaClass.simpleName}"
+                statusBanner = context.getString(R.string.viewer_share_failed, err.message ?: err.javaClass.simpleName)
             }
         }
     }
@@ -336,7 +338,7 @@ fun LogViewerScreen(
                     ) {
                         Icon(
                             imageVector = if (lineSelectionMode) MiuixIcons.Basic.Close else MiuixIcons.Back,
-                            contentDescription = if (lineSelectionMode) "退出行选择" else "返回日志列表",
+                            contentDescription = stringResource(if (lineSelectionMode) R.string.viewer_exit_line_select else R.string.viewer_back_to_list),
                             modifier = Modifier.size(19.dp),
                             tint = colors.onSurfaceContainer,
                         )
@@ -373,7 +375,7 @@ fun LogViewerScreen(
                     ) {
                         Icon(
                             imageVector = MiuixIcons.Search,
-                            contentDescription = "搜索日志行",
+                            contentDescription = stringResource(R.string.viewer_search_lines),
                             modifier = Modifier.size(19.dp),
                             tint = if (showSearchBar) colors.primary else colors.onSurfaceContainer,
                         )
@@ -388,7 +390,7 @@ fun LogViewerScreen(
                     ) {
                         Icon(
                             imageVector = MiuixIcons.Refresh,
-                            contentDescription = "重载日志",
+                            contentDescription = stringResource(R.string.viewer_reload),
                             modifier = Modifier.size(19.dp),
                             tint = colors.onSurfaceContainer,
                         )
@@ -404,7 +406,7 @@ fun LogViewerScreen(
                                         add(
                                             GlassMenuItem(
                                                 id = "multi_select",
-                                                label = if (lineSelectionMode) "退出多选复制" else "多选行复制",
+                                                label = context.getString(if (lineSelectionMode) R.string.viewer_exit_copy_select else R.string.viewer_copy_select),
                                                 icon = MiuixIcons.SelectAll,
                                                 selected = lineSelectionMode,
                                                 enabled = filteredLines.isNotEmpty(),
@@ -421,7 +423,7 @@ fun LogViewerScreen(
                                         add(
                                             GlassMenuItem(
                                                 id = "word_wrap",
-                                                label = "自动换行",
+                                                label = context.getString(R.string.viewer_word_wrap),
                                                 icon = MiuixIcons.Edit,
                                                 selected = wordWrap,
                                                 onClick = { wordWrap = !wordWrap },
@@ -430,7 +432,7 @@ fun LogViewerScreen(
                                         add(
                                             GlassMenuItem(
                                                 id = "scroll_top",
-                                                label = "跳至顶部",
+                                                label = context.getString(R.string.viewer_jump_top),
                                                 icon = MiuixIcons.ExpandLess,
                                                 enabled = filteredLines.isNotEmpty(),
                                                 onClick = {
@@ -441,7 +443,7 @@ fun LogViewerScreen(
                                         add(
                                             GlassMenuItem(
                                                 id = "scroll_bottom",
-                                                label = "跳至底部 (最新)",
+                                                label = context.getString(R.string.viewer_jump_bottom),
                                                 icon = MiuixIcons.ExpandMore,
                                                 enabled = filteredLines.isNotEmpty(),
                                                 onClick = {
@@ -456,8 +458,8 @@ fun LogViewerScreen(
                                         add(
                                             GlassMenuItem(
                                                 id = "copy_body",
-                                                label = "复制正文 (不含时间)",
-                                                summary = "${filteredLines.size} 行",
+                                                label = context.getString(R.string.viewer_copy_body),
+                                                summary = context.getString(R.string.viewer_line_count, filteredLines.size),
                                                 icon = MiuixIcons.Edit,
                                                 showDividerBefore = true,
                                                 enabled = filteredLines.isNotEmpty(),
@@ -465,7 +467,7 @@ fun LogViewerScreen(
                                                     copyText(
                                                         "splyra_log_body",
                                                         formatLinesForCopy(filteredLines, includeMeta = false),
-                                                        "已复制 ${filteredLines.size} 行正文（不含时间）",
+                                                        context.getString(R.string.viewer_copied_body, filteredLines.size),
                                                     )
                                                 },
                                             ),
@@ -473,15 +475,15 @@ fun LogViewerScreen(
                                         add(
                                             GlassMenuItem(
                                                 id = "copy_full",
-                                                label = "复制完整行 (含时间)",
-                                                summary = "${filteredLines.size} 行",
+                                                label = context.getString(R.string.viewer_copy_full),
+                                                summary = context.getString(R.string.viewer_line_count, filteredLines.size),
                                                 icon = MiuixIcons.Edit,
                                                 enabled = filteredLines.isNotEmpty(),
                                                 onClick = {
                                                     copyText(
                                                         "splyra_log_full",
                                                         formatLinesForCopy(filteredLines, includeMeta = true),
-                                                        "已复制 ${filteredLines.size} 行完整日志",
+                                                        context.getString(R.string.viewer_copied_full, filteredLines.size),
                                                     )
                                                 },
                                             ),
@@ -489,7 +491,7 @@ fun LogViewerScreen(
                                         add(
                                             GlassMenuItem(
                                                 id = "share",
-                                                label = "分享日志文件",
+                                                label = context.getString(R.string.viewer_share_file),
                                                 icon = MiuixIcons.Share,
                                                 onClick = { shareCurrentLog() },
                                             ),
@@ -498,7 +500,7 @@ fun LogViewerScreen(
                                             add(
                                                 GlassMenuItem(
                                                     id = "delete",
-                                                    label = "删除此日志",
+                                                    label = context.getString(R.string.viewer_delete_log),
                                                     icon = MiuixIcons.Delete,
                                                     destructive = true,
                                                     showDividerBefore = true,
@@ -516,7 +518,7 @@ fun LogViewerScreen(
                         ) {
                             Icon(
                                 imageVector = MiuixIcons.More,
-                                contentDescription = "更多选项",
+                                contentDescription = stringResource(R.string.viewer_more_options),
                                 modifier = Modifier.size(19.dp),
                                 tint = colors.onSurfaceContainer,
                             )
@@ -534,7 +536,7 @@ fun LogViewerScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     LevelFilterChip(
-                        label = "全部 (${contentResult.lines.size})",
+                        label = stringResource(R.string.logs_filter_all, contentResult.lines.size),
                         selected = selectedLevel == null,
                         tint = colors.primary,
                         onClick = { selectedLevel = null },
@@ -573,7 +575,7 @@ fun LogViewerScreen(
                         TextField(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
-                            label = "搜索关键字 (${filteredLines.size} 条匹配)",
+                            label = stringResource(R.string.viewer_search_matches, filteredLines.size),
                             singleLine = true,
                             modifier = Modifier
                                 .weight(1f)
@@ -583,7 +585,7 @@ fun LogViewerScreen(
                                     IconButton(onClick = { searchQuery = "" }) {
                                         Icon(
                                             imageVector = MiuixIcons.Basic.Close,
-                                            contentDescription = "清除",
+                                            contentDescription = stringResource(R.string.viewer_clear),
                                             modifier = Modifier.size(16.dp),
                                         )
                                     }
@@ -606,13 +608,13 @@ fun LogViewerScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "文件较大，当前仅加载末尾 512 KB",
+                        text = stringResource(R.string.viewer_large_file_hint),
                         fontSize = 12.sp,
                         color = colors.onTertiaryContainer,
                         modifier = Modifier.weight(1f),
                     )
                     Text(
-                        text = "加载完整日志",
+                        text = stringResource(R.string.viewer_load_full),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = colors.primary,
@@ -638,7 +640,7 @@ fun LogViewerScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "正在解析日志…",
+                            text = stringResource(R.string.viewer_parsing),
                             fontSize = 13.sp,
                             color = colors.onSurfaceVariantSummary,
                         )
@@ -649,7 +651,7 @@ fun LogViewerScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "没有可显示的日志内容",
+                            text = stringResource(R.string.viewer_empty),
                             fontSize = 13.sp,
                             color = colors.onSurfaceVariantSummary,
                         )
@@ -754,8 +756,8 @@ fun LogViewerScreen(
                             val chosen = selectedOrderedLines()
                             if (chosen.isNotEmpty()) {
                                 val text = formatLinesForCopy(chosen, includeTimestampOnCopy)
-                                val modeTag = if (includeTimestampOnCopy) "含时间" else "仅正文"
-                                copyText("splyra_log_selection", text, "已复制 ${chosen.size} 行（$modeTag）")
+                                val modeTag = context.getString(if (includeTimestampOnCopy) R.string.viewer_mode_with_time else R.string.viewer_mode_body_only)
+                                copyText("splyra_log_selection", text, context.getString(R.string.viewer_copied_selection, chosen.size, modeTag))
                                 lineSelectionMode = false
                                 selectedLineNumbers = emptySet()
                             }
@@ -794,7 +796,7 @@ fun LogViewerScreen(
                         )
                         Icon(
                             imageVector = MiuixIcons.Basic.Close,
-                            contentDescription = "关闭",
+                            contentDescription = stringResource(R.string.action_close),
                             modifier = Modifier.size(16.dp),
                             tint = colors.onPrimaryContainer,
                         )
@@ -812,8 +814,8 @@ fun LogViewerScreen(
     freeSelectDialogText?.let { selectableText ->
         WindowDialog(
             show = true,
-            title = "自由选词复制",
-            summary = if (includeTimestampOnCopy) "当前格式：含时间与标签" else "当前格式：仅日志正文",
+            title = stringResource(R.string.viewer_free_select_title),
+            summary = stringResource(if (includeTimestampOnCopy) R.string.viewer_free_select_fmt_time else R.string.viewer_free_select_fmt_body),
             onDismissRequest = { freeSelectDialogText = null },
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -842,14 +844,14 @@ fun LogViewerScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     TextButton(
-                        text = "关闭",
+                        text = stringResource(R.string.action_close),
                         onClick = { freeSelectDialogText = null },
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(
-                        text = "全部复制",
+                        text = stringResource(R.string.viewer_copy_all),
                         onClick = {
-                            copyText("splyra_log_free", selectableText, "已复制全部所选内容")
+                            copyText("splyra_log_free", selectableText, context.getString(R.string.viewer_copied_free))
                             freeSelectDialogText = null
                             lineSelectionMode = false
                             selectedLineNumbers = emptySet()
@@ -865,8 +867,8 @@ fun LogViewerScreen(
     if (showDeleteConfirm && target is LogViewerTarget.SessionFile) {
         WindowDialog(
             show = true,
-            title = "删除日志",
-            summary = "确定要永久删除「${target.entry.fileName}」吗？",
+            title = stringResource(R.string.viewer_delete_title),
+            summary = stringResource(R.string.viewer_delete_summary, target.entry.fileName),
             onDismissRequest = { showDeleteConfirm = false },
         ) {
             Row(
@@ -874,12 +876,12 @@ fun LogViewerScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 TextButton(
-                    text = "取消",
+                    text = stringResource(R.string.action_cancel),
                     onClick = { showDeleteConfirm = false },
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(
-                    text = "删除",
+                    text = stringResource(R.string.logs_delete_confirm),
                     onClick = {
                         showDeleteConfirm = false
                         scope.launch {
@@ -935,24 +937,24 @@ private fun SelectionCopyBar(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "已选 $selectedCount 行",
+                text = stringResource(R.string.viewer_selected_lines_short, selectedCount),
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.onSurfaceContainer,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 SmallBarChip(
-                    label = "连选区间",
+                    label = stringResource(R.string.viewer_range_select),
                     enabled = canSelectRange,
                     onClick = onSelectRange,
                 )
                 SmallBarChip(
-                    label = "全选",
+                    label = stringResource(R.string.viewer_select_all),
                     enabled = true,
                     onClick = onSelectAll,
                 )
                 SmallBarChip(
-                    label = "取消",
+                    label = stringResource(R.string.action_cancel),
                     enabled = true,
                     onClick = onCancel,
                 )
@@ -973,12 +975,12 @@ private fun SelectionCopyBar(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 SmallBarChip(
-                    label = "仅正文",
+                    label = stringResource(R.string.viewer_mode_body_only),
                     selected = !includeTimestamp,
                     onClick = { onToggleTimestamp(false) },
                 )
                 SmallBarChip(
-                    label = "含时间",
+                    label = stringResource(R.string.viewer_mode_with_time),
                     selected = includeTimestamp,
                     onClick = { onToggleTimestamp(true) },
                 )
@@ -987,7 +989,7 @@ private fun SelectionCopyBar(
             Spacer(modifier = Modifier.weight(1f))
 
             SmallBarChip(
-                label = "自由选词",
+                label = stringResource(R.string.viewer_free_select),
                 enabled = selectedCount > 0,
                 onClick = onFreeSelect,
             )
@@ -1000,7 +1002,7 @@ private fun SelectionCopyBar(
                     .padding(horizontal = 14.dp, vertical = 7.dp),
             ) {
                 Text(
-                    text = "复制",
+                    text = stringResource(R.string.viewer_copy),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = colors.onPrimary,
@@ -1227,7 +1229,7 @@ private fun SelectionIndicatorDot(
         if (isSelected) {
             Icon(
                 imageVector = MiuixIcons.Basic.Check,
-                contentDescription = "已选",
+                contentDescription = stringResource(R.string.viewer_selected_mark),
                 modifier = Modifier.size(10.dp),
                 tint = colors.onPrimary,
             )

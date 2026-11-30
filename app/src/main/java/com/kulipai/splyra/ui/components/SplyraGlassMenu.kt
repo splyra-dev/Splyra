@@ -38,6 +38,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -61,6 +62,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastRoundToInt
+import com.kulipai.splyra.R
 import com.kulipai.splyra.ui.components.liquid.InteractiveHighlight
 import com.kulipai.splyra.ui.theme.LocalSplyraDarkTheme
 import com.kyant.backdrop.Backdrop
@@ -421,7 +423,7 @@ private fun GlassPopupMenuRow(
             Spacer(modifier = Modifier.width(8.dp))
             Icon(
                 imageVector = MiuixIcons.Basic.Check,
-                contentDescription = "已启用",
+                contentDescription = stringResource(R.string.menu_enabled),
                 modifier = Modifier.size(16.dp),
                 tint = contentColor,
             )

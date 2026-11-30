@@ -68,6 +68,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -81,6 +82,7 @@ import androidx.core.content.getSystemService
 import com.kulipai.splyra.BuildConfig
 import com.kulipai.splyra.R
 import com.kulipai.splyra.ui.components.MiuixOverlaySlideContainer
+import com.kulipai.splyra.ui.components.contributors.ContributorsCard
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
 import com.kulipai.splyra.ui.theme.LocalSplyraDarkTheme
 import com.kulipai.splyra.ui.theme.SplyraLogoPink
@@ -249,13 +251,13 @@ private fun AboutMainContent(
                 ) {
                     Icon(
                         imageVector = MiuixIcons.Back,
-                        contentDescription = "返回设置",
+                        contentDescription = stringResource(R.string.about_back),
                         modifier = Modifier.size(19.dp),
                         tint = colors.onSurfaceContainer,
                     )
                 }
                 Text(
-                    text = "关于",
+                    text = stringResource(R.string.about_title),
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = colors.onSurfaceContainer,
@@ -438,7 +440,7 @@ private fun AboutMainContent(
                                             .padding(horizontal = 12.dp, vertical = 4.dp),
                                     ) {
                                         Text(
-                                            text = "退出超频",
+                                            text = stringResource(R.string.about_exit_overclock),
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             color = colors.onPrimary,
@@ -470,26 +472,35 @@ private fun AboutMainContent(
                         val versionInfo = "${BuildConfig.VERSION_NAME} / ${BuildConfig.VERSION_CODE}"
                         val deviceInfo = "${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT}"
                         BasicComponent(
-                            title = "版本",
+                            title = stringResource(R.string.about_row_version),
                             summary = versionInfo,
                             onClick = {
                                 val cb = context.getSystemService<ClipboardManager>()
                                 val diag = "Splyra $versionInfo\n$nativeBanner\n$deviceInfo"
                                 cb?.setPrimaryClip(ClipData.newPlainText("splyra_version", diag))
-                                statusBanner = "已复制版本与设备环境信息"
+                                statusBanner = context.getString(R.string.about_version_copied)
                             },
                         )
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         BasicComponent(
-                            title = "原生引擎",
+                            title = stringResource(R.string.about_row_native),
                             summary = nativeBanner,
                         )
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         BasicComponent(
-                            title = "设备环境",
+                            title = stringResource(R.string.about_row_device),
                             summary = deviceInfo,
                         )
                     }
+                }
+
+                item(key = "card_contributors") {
+                    ContributorsCard(
+                        onOpenUrl = { context.openUrl(it) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                    )
                 }
 
                 item(key = "card_links_licenses") {
@@ -500,26 +511,26 @@ private fun AboutMainContent(
                         cornerRadius = 18.dp,
                     ) {
                         BasicComponent(
-                            title = "官方网站",
+                            title = stringResource(R.string.about_row_website),
                             summary = "https://splyra.kulipai.top",
                             onClick = { context.openUrl("https://splyra.kulipai.top") },
                         )
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         BasicComponent(
-                            title = "Telegram 频道",
+                            title = stringResource(R.string.about_row_telegram),
                             summary = "https://t.me/Splyra",
                             onClick = { context.openUrl("https://t.me/Splyra") },
                         )
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         BasicComponent(
-                            title = "GitHub 仓库",
+                            title = stringResource(R.string.about_row_github),
                             summary = "https://github.com/splyra-dev/Splyra",
                             onClick = { context.openUrl("https://github.com/splyra-dev/Splyra") },
                         )
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         BasicComponent(
-                            title = "开源许可",
-                            summary = "查看全部第三方开源组件许可证",
+                            title = stringResource(R.string.about_row_licenses),
+                            summary = stringResource(R.string.about_licenses_summary),
                             onClick = onOpenLicenses,
                         )
                     }
@@ -557,7 +568,7 @@ private fun AboutMainContent(
                 )
                 Icon(
                     imageVector = MiuixIcons.Basic.Close,
-                    contentDescription = "关闭",
+                    contentDescription = stringResource(R.string.action_close),
                     modifier = Modifier.size(16.dp),
                     tint = colors.onPrimaryContainer,
                 )

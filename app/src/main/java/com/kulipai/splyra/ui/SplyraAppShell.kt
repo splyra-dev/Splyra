@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.kulipai.splyra.R
 import com.kulipai.splyra.app.App
 import com.kulipai.splyra.storage.MediaSafStorage
 import com.kulipai.splyra.ui.components.MiuixOverlaySlideContainer
@@ -120,13 +121,13 @@ fun SplyraAppShell(
             val uri = result.data?.data
             if (uri != null && MediaSafStorage.saveGrantedTree(context, uri)) {
                 mediaTreeUri = MediaSafStorage.getAuthorizedTreeUri(context)
-                safMessage = "已保存 Android/media 持久化读写授权"
+                safMessage = context.getString(R.string.shell_saf_saved)
                 logsRefreshTick++
             } else {
-                safMessage = "保存 SAF 持久化授权失败，请重试"
+                safMessage = context.getString(R.string.shell_saf_save_failed)
             }
         } else {
-            safMessage = "已取消文件夹授权"
+            safMessage = context.getString(R.string.shell_saf_cancelled)
         }
     }
 
@@ -190,13 +191,14 @@ fun SplyraAppShell(
                                 onClearMediaAuth = {
                                     MediaSafStorage.clearAuthorization(context)
                                     mediaTreeUri = null
-                                    safMessage = "已清除 SAF 授权"
+                                    safMessage = context.getString(R.string.shell_saf_cleared)
                                     logsRefreshTick++
                                 },
                             )
 
                             SplyraTab.PROJECTS -> ProjectsScreen(
                                 lsposedService = lsposedService,
+                                mediaTreeUri = mediaTreeUri,
                                 bottomBarClearance = bottomBarClearance,
                                 refreshTick = projectsRefreshTick,
                                 isPageActive = isPageActive,
@@ -233,7 +235,7 @@ fun SplyraAppShell(
                                 onClearMediaAuth = {
                                     MediaSafStorage.clearAuthorization(context)
                                     mediaTreeUri = null
-                                    safMessage = "已清除 SAF 授权"
+                                    safMessage = context.getString(R.string.shell_saf_cleared)
                                     logsRefreshTick++
                                 },
                                 onBackupRestored = {

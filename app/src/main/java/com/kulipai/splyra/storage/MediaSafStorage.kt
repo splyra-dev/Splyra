@@ -5,6 +5,8 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.util.Log
+import org.json.JSONObject
+import java.util.zip.ZipInputStream
 
 /**
  * 免 Root SAF 存储管理器：一次性授权 `primary:Android/media` 目录树，
@@ -170,6 +172,236 @@ object MediaSafStorage {
         val sizeBytes: Long,
         val lastModified: Long,
     )
+
+    data class SafDeployedFile(
+        val name: String,
+        val uri: Uri,
+        val sizeBytes: Long,
+        val lastModified: Long,
+    )
+
+    data class SafDeployedPackage(
+        val packageName: String,
+        val files: List<SafDeployedFile>,
+        val disabled: Boolean,
+        val totalBytes: Long,
+        val lastModified: Long,
+        val manifestName: String?,
+        val manifestVersion: String?,
+    )
+
+    private val DEPLOYED_PAYLOAD_FILES = setOf(
+        "code.sly",
+        "res.sly",
+        "res.sha256",
+        "script.lua",
+        "script.luac",
+    )
+
+    fun listDeployedPackages(context: Context): List<SafDeployedPackage> {
+        val treeUri = getAuthorizedTreeUri(context) ?: return emptyList()
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return emptyList()
+        val results = ArrayList<SafDeployedPackage>()
+        val seenPackages = HashSet<String>()
+
+        fun inspectSplyraDir(pkgName: String, splyraDirUri: Uri) {
+            if (!seenPackages.add(pkgName)) return
+            val dirDocId = runCatching { DocumentsContract.getDocumentId(splyraDirUri) }.getOrNull() ?: return
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+            )
+            val payloadFiles = ArrayList<SafDeployedFile>()
+            var disabled = false
+            var codeSlyUri: Uri? = null
+            runCatching {
+                context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val mtimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    while (cursor.moveToNext()) {
+                        val docId = if (idIdx >= 0) cursor.getString(idIdx) else null
+                        val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                        val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
+                        if (docId.isNullOrBlank() || name.isNullOrBlank()) continue
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                        if (name == ".disabled") {
+                            disabled = true
+                            continue
+                        }
+                        if (name !in DEPLOYED_PAYLOAD_FILES) continue
+                        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                        val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+                        val mtime = if (mtimeIdx >= 0 && !cursor.isNull(mtimeIdx)) cursor.getLong(mtimeIdx) else 0L
+                        payloadFiles.add(
+                            SafDeployedFile(
+                                name = name,
+                                uri = uri,
+                                sizeBytes = size.coerceAtLeast(0L),
+                                lastModified = mtime.coerceAtLeast(0L),
+                            ),
+                        )
+                        if (name == "code.sly") {
+                            codeSlyUri = uri
+                        }
+                    }
+                }
+            }.onFailure {
+                Log.w(TAG, "Failed querying SAF .splyra for $pkgName", it)
+            }
+
+            if (payloadFiles.isEmpty()) return
+            val (manifestName, manifestVersion) = codeSlyUri?.let { readManifestFromZipUri(context, it) }
+                ?: (null to null)
+            results.add(
+                SafDeployedPackage(
+                    packageName = pkgName,
+                    files = payloadFiles.sortedBy { it.name },
+                    disabled = disabled,
+                    totalBytes = payloadFiles.sumOf { it.sizeBytes },
+                    lastModified = payloadFiles.maxOfOrNull { it.lastModified } ?: 0L,
+                    manifestName = manifestName,
+                    manifestVersion = manifestVersion,
+                ),
+            )
+        }
+
+        // Case A: User authorized a specific package folder directly (contains .splyra)
+        findChildDocument(context, treeUri, rootDocId, ".splyra")?.let { directUri ->
+            val pkgName = rootDocId.substringAfterLast('/').ifBlank { context.packageName }
+            inspectSplyraDir(pkgName, directUri)
+        }
+
+        // Case B: Standard Android/media root (<pkg>/.splyra/)
+        val rootChildrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId)
+        val rootProjection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        runCatching {
+            context.contentResolver.query(rootChildrenUri, rootProjection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                while (cursor.moveToNext()) {
+                    val docId = if (idIdx >= 0) cursor.getString(idIdx) else null
+                    val dirName = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
+                    if (docId.isNullOrBlank() || dirName.isNullOrBlank()) continue
+                    if (mime != DocumentsContract.Document.MIME_TYPE_DIR || dirName == ".splyra" || dirName == "splyra_logs") {
+                        continue
+                    }
+                    val splyraDirUri = findChildDocument(context, treeUri, docId, ".splyra") ?: continue
+                    inspectSplyraDir(dirName, splyraDirUri)
+                }
+            }
+        }.onFailure {
+            Log.w(TAG, "Failed enumerating SAF Android/media deployments", it)
+        }
+
+        return results.sortedBy { it.packageName.lowercase() }
+    }
+
+    fun setPackageDisabled(context: Context, pkg: String, disabled: Boolean): Boolean {
+        if (pkg.isBlank()) return false
+        if (disabled) {
+            return writePackageFile(context, pkg, ".disabled", "1\n".toByteArray(Charsets.UTF_8))
+        }
+        val (_, splyraDirUri) = resolveSplyraDirUri(context, pkg) ?: return true
+        val splyraDocId = runCatching { DocumentsContract.getDocumentId(splyraDirUri) }.getOrNull() ?: return false
+        val treeUri = getAuthorizedTreeUri(context) ?: return false
+        val markerUri = findChildDocument(context, treeUri, splyraDocId, ".disabled") ?: return true
+        return deleteDocument(context, markerUri)
+    }
+
+    fun deletePackageDeployment(context: Context, pkg: String): Boolean {
+        if (pkg.isBlank()) return false
+        val treeUri = getAuthorizedTreeUri(context) ?: return false
+        val (_, splyraDirUri) = resolveSplyraDirUri(context, pkg) ?: return false
+        val splyraDocId = runCatching { DocumentsContract.getDocumentId(splyraDirUri) }.getOrNull() ?: return false
+        val targetNames = DEPLOYED_PAYLOAD_FILES + ".disabled"
+        var deletedAny = false
+        for (name in targetNames) {
+            val childUri = findChildDocument(context, treeUri, splyraDocId, name) ?: continue
+            if (deleteDocument(context, childUri)) {
+                deletedAny = true
+            }
+        }
+        // 仅当 .splyra 目录内再无其他用户文件时顺带清理 .nomedia 和空 .splyra 目录
+        val remaining = listChildNames(context, treeUri, splyraDocId)
+        val nonNomedia = remaining.filter { it != ".nomedia" }
+        if (nonNomedia.isEmpty()) {
+            if (".nomedia" in remaining) {
+                findChildDocument(context, treeUri, splyraDocId, ".nomedia")?.let {
+                    deleteDocument(context, it)
+                }
+            }
+            deleteDocument(context, splyraDirUri)
+        }
+        return deletedAny
+    }
+
+    private fun resolveSplyraDirUri(context: Context, pkg: String): Pair<Uri, Uri>? {
+        val treeUri = getAuthorizedTreeUri(context) ?: return null
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return null
+        val pkgDir = findChildDocument(context, treeUri, rootDocId, pkg)
+        if (pkgDir != null) {
+            val pkgDocId = runCatching { DocumentsContract.getDocumentId(pkgDir) }.getOrNull() ?: return null
+            val splyraDir = findChildDocument(context, treeUri, pkgDocId, ".splyra") ?: return null
+            return pkgDir to splyraDir
+        }
+        val directPkg = rootDocId.substringAfterLast('/')
+        if (directPkg == pkg) {
+            val splyraDir = findChildDocument(context, treeUri, rootDocId, ".splyra") ?: return null
+            val parentRoot = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+            return parentRoot to splyraDir
+        }
+        return null
+    }
+
+    private fun listChildNames(context: Context, treeUri: Uri, dirDocId: String): List<String> {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+        val projection = arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+        val names = ArrayList<String>()
+        runCatching {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                while (cursor.moveToNext()) {
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                    if (!name.isNullOrBlank()) names.add(name)
+                }
+            }
+        }
+        return names
+    }
+
+    private fun readManifestFromZipUri(context: Context, zipUri: Uri): Pair<String?, String?> {
+        return runCatching {
+            context.contentResolver.openInputStream(zipUri)?.use { raw ->
+                ZipInputStream(raw).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (entry.name == "splyra.json") {
+                            val json = JSONObject(zis.readBytes().toString(Charsets.UTF_8))
+                            val name = json.optString("name", "").trim().ifBlank { null }
+                            val ver = json.optString("version", "").trim().ifBlank { null }
+                            return name to ver
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+            }
+            null to null
+        }.getOrDefault(null to null)
+    }
 
     fun listAllSessionLogs(context: Context): List<SafLogFile> {
         val treeUri = getAuthorizedTreeUri(context) ?: return emptyList()

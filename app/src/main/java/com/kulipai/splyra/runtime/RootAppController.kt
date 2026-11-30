@@ -1,6 +1,7 @@
 package com.kulipai.splyra.runtime
 
 import android.content.Context
+import com.kulipai.splyra.R
 import com.kulipai.splyra.settings.PrivilegeMode
 import com.kulipai.splyra.settings.SplyraSettings
 
@@ -17,7 +18,7 @@ object RootAppController : PrivilegedAppController {
     @Volatile
     private var lastKnownGranted: Boolean = false
 
-    fun probeRoot(): RootProbeResult {
+    fun probeRoot(context: Context): RootProbeResult {
         return runCatching {
             val idProc = ProcessBuilder("su", "-c", "id")
                 .redirectErrorStream(true)
@@ -36,13 +37,13 @@ object RootAppController : PrivilegedAppController {
                 RootProbeResult(granted = true, detail = summary)
             } else {
                 val err = idOutput.ifBlank { "exit=$exitCode" }
-                RootProbeResult(granted = false, detail = "Root 未授权或不可用 ($err)")
+                RootProbeResult(granted = false, detail = context.getString(R.string.root_not_granted, err))
             }
         }.getOrElse { err ->
             lastKnownGranted = false
             RootProbeResult(
                 granted = false,
-                detail = "未检测到 su 二进制 (${err.message ?: err.javaClass.simpleName})",
+                detail = context.getString(R.string.root_no_su, err.message ?: err.javaClass.simpleName),
             )
         }
     }

@@ -27,7 +27,9 @@
 ./splyra logs show -p <pkg> -n 100              # 会话日志末尾 100 行（完整原文）
 ./splyra logs pull -p <pkg> --all               # 拉取全部会话日志
 ./splyra logs clean -p <pkg> --keep 3           # 仅保留最近 3 份
-./splyra scripts                                # 查看 RemoteFile 托管脚本
+./splyra scripts                                # 查看 RemoteFile + Android/media 持久化脚本
+./splyra scripts pause -p <pkg> / resume -p <pkg> # 软暂停/恢复自动注入
+./splyra scripts rm -p <pkg> / clear --all      # 清理指定包或全部持久化脚本
 ./splyra log -t Splyra,MyTag                    # 跟踪多 tag
 ```
 

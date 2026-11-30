@@ -19,3 +19,24 @@ This project incorporates or dynamically links the following open-source compone
 4. AndroidX & Jetpack Compose Libraries
    License: Apache License, Version 2.0
    Source:  https://developer.android.com/jetpack/androidx
+
+5. Miuix (top.yukonga.miuix.kmp:miuix-ui / miuix-preference / miuix-icons / miuix-blur / miuix-glass)
+   License: Apache License, Version 2.0
+   Usage:   MIUI 风格 Compose 组件库（客户端界面）
+   Source:  https://github.com/compose-miuix-ui/miuix
+
+6. Kyant Backdrop & Shapes (io.github.kyant0:backdrop, io.github.kyant0:shapes)
+   License: Apache License, Version 2.0
+   Usage:   液态玻璃 / 背景模糊与形状组件（客户端界面）
+   Source:  https://github.com/Kyant0/kmp-backdrop
+
+7. Sora Editor (io.github.rosemoe:editor, language-textmate)
+   License: GNU Lesser General Public License v2.1 (LGPL-2.1)
+   Usage:   客户端内置 Lua 代码编辑器；以未修改的库形式静态链接，源码可自
+            https://github.com/Rosemoe/sora-editor 获取
+   Source:  https://github.com/Rosemoe/sora-editor
+
+8. AboutLibraries (com.mikepenz:aboutlibraries-core, aboutlibraries-compose-m3)
+   License: Apache License, Version 2.0
+   Usage:   客户端「开源许可」页面自动汇总第三方依赖清单
+   Source:  https://github.com/mikepenz/AboutLibraries

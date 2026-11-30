@@ -2,6 +2,7 @@ package com.kulipai.splyra.settings
 
 import android.content.Context
 import android.net.Uri
+import com.kulipai.splyra.R
 import com.kulipai.splyra.project.ProjectRepository
 import org.json.JSONObject
 import java.io.BufferedOutputStream
@@ -32,7 +33,7 @@ object BackupManager {
         var totalBytes = 0L
 
         val outStream = context.contentResolver.openOutputStream(uri)
-            ?: throw IllegalStateException("无法打开备份写入位置")
+            ?: throw IllegalStateException(context.getString(R.string.backup_cannot_open_write))
 
         ZipOutputStream(BufferedOutputStream(outStream)).use { zos ->
             val settingsBytes = SplyraSettings.exportJson(context).toByteArray(Charsets.UTF_8)
@@ -78,7 +79,7 @@ object BackupManager {
         var restoredSettings = false
 
         val inStream = context.contentResolver.openInputStream(uri)
-            ?: throw IllegalStateException("无法读取所选备份文件")
+            ?: throw IllegalStateException(context.getString(R.string.backup_cannot_read))
 
         ZipInputStream(inStream.buffered()).use { zis ->
             var entry = zis.nextEntry

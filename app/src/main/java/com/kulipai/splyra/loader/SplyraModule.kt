@@ -90,6 +90,24 @@ class SplyraModule : XposedModule() {
         flags: Int,
     ): Boolean
 
+    private fun hasRemoteMarker(name: String): Boolean {
+        if (remoteUnsupported) return false
+        return try {
+            openRemoteFile(name).use { it.statSize > 0L }
+        } catch (_: java.io.FileNotFoundException) {
+            false
+        } catch (e: UnsupportedOperationException) {
+            if (!remoteUnsupported) {
+                remoteUnsupported = true
+                Log.w(TAG, "RemoteFile unsupported by framework: ${e.message}")
+            }
+            false
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to check RemoteFile marker '$name': $e")
+            false
+        }
+    }
+
     private fun openRemoteFd(name: String): Int {
         if (remoteUnsupported) return -1
         return try {
@@ -239,6 +257,14 @@ class SplyraModule : XposedModule() {
 
             val mainPkg = param.processName.substringBefore(":")
             val mediaDir = "/storage/emulated/0/Android/media/$mainPkg/.splyra"
+
+            // 0.5 软暂停检查：用户关闭持久化运行开关时跳过自动注入，保留部署文件与资源缓存
+            val pausedByRemote = hasRemoteMarker("splyra_disabled_$mainPkg")
+            val pausedByMedia = File("$mediaDir/.disabled").exists()
+            if (pausedByRemote || pausedByMedia) {
+                Log.i(TAG, "Auto-run paused for $mainPkg (remote=$pausedByRemote, media=$pausedByMedia); skipping script load")
+                return
+            }
 
             // 1. Tier 1: LSPosed RemoteFile (per-package bundle / script)
             if (tryStartRemoteBundle("splyra_code_$mainPkg.sly", "splyra_res_$mainPkg.sly", param.processName)) {

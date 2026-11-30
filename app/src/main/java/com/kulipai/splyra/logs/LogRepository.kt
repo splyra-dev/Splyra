@@ -3,6 +3,7 @@ package com.kulipai.splyra.logs
 import android.content.Context
 import android.net.Uri
 import androidx.core.content.FileProvider
+import com.kulipai.splyra.R
 import com.kulipai.splyra.storage.MediaSafStorage
 import java.io.File
 import java.io.FileInputStream
@@ -88,7 +89,7 @@ object LogRepository {
 
         // 1. SAF Android/media (primary no-root log discovery across target packages)
         for (saf in MediaSafStorage.listAllSessionLogs(context)) {
-            val parsed = parseFilenameMeta(saf.name, saf.lastModified, timeFormatter)
+            val parsed = parseFilenameMeta(context, saf.name, saf.lastModified, timeFormatter)
             registerEntry(
                 SessionLogEntry(
                     id = "saf:${saf.packageName}/${saf.name}",
@@ -132,7 +133,7 @@ object LogRepository {
             if (!dir.isDirectory || !dir.canRead()) continue
             val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".log", ignoreCase = true) } ?: continue
             for (f in files) {
-                val parsed = parseFilenameMeta(f.name, f.lastModified(), timeFormatter)
+                val parsed = parseFilenameMeta(context, f.name, f.lastModified(), timeFormatter)
                 registerEntry(
                     SessionLogEntry(
                         id = "file:${f.absolutePath}",
@@ -367,6 +368,7 @@ object LogRepository {
     )
 
     private fun parseFilenameMeta(
+        context: Context,
         fileName: String,
         lastModified: Long,
         fallbackFormat: SimpleDateFormat,
@@ -381,7 +383,7 @@ object LogRepository {
                 "${t.substring(0, 2)}:${t.substring(2, 4)}:${t.substring(4, 6)}"
             return FilenameMeta(pid = pid, subProcess = sub, formattedTime = formatted)
         }
-        val formatted = if (lastModified > 0L) fallbackFormat.format(Date(lastModified)) else "未知时间"
+        val formatted = if (lastModified > 0L) fallbackFormat.format(Date(lastModified)) else context.getString(R.string.logs_unknown_time)
         return FilenameMeta(pid = null, subProcess = null, formattedTime = formatted)
     }
 }

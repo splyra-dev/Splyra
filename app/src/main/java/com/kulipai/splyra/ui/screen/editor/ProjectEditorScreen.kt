@@ -58,12 +58,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.kulipai.splyra.R
 import com.kulipai.splyra.project.ProjectFileNode
 import com.kulipai.splyra.project.ProjectRepository
 import com.kulipai.splyra.project.SplyraProject
@@ -254,7 +256,7 @@ fun ProjectEditorScreen(
         if (!file.isFile) return
         if (!ProjectRepository.isEditableTextFile(file)) {
             val kb = (file.length() / 1024f).coerceAtLeast(0.1f)
-            statusMessage = "${file.name} (${String.format("%.1f", kb)} KB) 为二进制/资源文件，可通过打包自动打入 res.sly"
+            statusMessage = context.getString(R.string.editor_binary_hint, file.name, String.format("%.1f", kb))
             return
         }
         val rel = file.relativeTo(p.dir).invariantSeparatorsPath
@@ -275,7 +277,7 @@ fun ProjectEditorScreen(
             tab.isDirty = false
             true
         }.onFailure { err ->
-            statusMessage = "保存 ${tab.file.name} 失败: ${err.message}"
+            statusMessage = context.getString(R.string.editor_save_failed, tab.file.name, err.message ?: "")
         }.getOrDefault(false)
     }
 
@@ -288,7 +290,7 @@ fun ProjectEditorScreen(
         }
         if (saved > 0) refreshTree()
         if (showFeedback) {
-            statusMessage = if (saved > 0) "已保存 $saved 个文件" else "所有文件均已是最新"
+            statusMessage = if (saved > 0) context.getString(R.string.editor_saved_count, saved) else context.getString(R.string.editor_all_up_to_date)
         }
         return saved
     }
@@ -354,9 +356,9 @@ fun ProjectEditorScreen(
                     if (ProjectRepository.isEditableTextFile(imported)) {
                         openFileInTab(imported)
                     }
-                    statusMessage = "已导入 ${imported.name} 到 ${importTargetDir.name}/"
+                    statusMessage = context.getString(R.string.editor_imported, imported.name, importTargetDir.name)
                 }.onFailure { err ->
-                    statusMessage = "导入资源失败: ${err.message}"
+                    statusMessage = context.getString(R.string.editor_import_failed, err.message ?: "")
                 }
             }
         }
@@ -454,7 +456,7 @@ fun ProjectEditorScreen(
                                         add(
                                             GlassMenuItem(
                                                 id = "new_file",
-                                                label = "在此新建文件",
+                                                label = context.getString(R.string.editor_new_file_here),
                                                 icon = MiuixIcons.Add,
                                                 onClick = { showCreateFileParent = node.relativePath },
                                             ),
@@ -462,7 +464,7 @@ fun ProjectEditorScreen(
                                         add(
                                             GlassMenuItem(
                                                 id = "new_folder",
-                                                label = "在此新建子目录",
+                                                label = context.getString(R.string.editor_new_dir_here),
                                                 icon = MiuixIcons.AddFolder,
                                                 onClick = { showCreateFolderParent = node.relativePath },
                                             ),
@@ -470,7 +472,7 @@ fun ProjectEditorScreen(
                                         add(
                                             GlassMenuItem(
                                                 id = "import_here",
-                                                label = "导入外部文件",
+                                                label = context.getString(R.string.editor_import_file),
                                                 icon = MiuixIcons.Import,
                                                 onClick = {
                                                     importTargetDir = node.file
@@ -482,7 +484,7 @@ fun ProjectEditorScreen(
                                     add(
                                         GlassMenuItem(
                                             id = "rename",
-                                            label = "重命名",
+                                            label = context.getString(R.string.editor_rename),
                                             icon = MiuixIcons.Rename,
                                             showDividerBefore = node.isDirectory,
                                             onClick = { renameTargetNode = node },
@@ -491,7 +493,7 @@ fun ProjectEditorScreen(
                                     add(
                                         GlassMenuItem(
                                             id = "delete",
-                                            label = "删除",
+                                            label = context.getString(R.string.editor_delete),
                                             icon = MiuixIcons.Delete,
                                             destructive = true,
                                             showDividerBefore = true,
@@ -526,7 +528,7 @@ fun ProjectEditorScreen(
                     // 1. Top Toolbar
                     EditorTopToolbar(
                         projectName = activeProject.name,
-                        subtitle = activeTab?.relativePath ?: activeProject.targetPackage.ifEmpty { "未选择文件" },
+                        subtitle = activeTab?.relativePath ?: activeProject.targetPackage.ifEmpty { stringResource(R.string.editor_no_file_selected) },
                         canUndo = canUndo,
                         canRedo = canRedo,
                         anyDirty = anyDirty,
@@ -561,7 +563,7 @@ fun ProjectEditorScreen(
                                     statusMessage = pushRes.message
                                 } else {
                                     val launchRes = TargetAppLauncher.restartAndLaunch(context, targetProject.targetPackage)
-                                    statusMessage = "${pushRes.channel} 推送成功 · ${launchRes.message}"
+                                    statusMessage = context.getString(R.string.projects_push_ok, pushRes.channel, launchRes.message)
                                 }
                             }
                         },
@@ -572,7 +574,7 @@ fun ProjectEditorScreen(
                                 items = listOf(
                                     GlassMenuItem(
                                         id = "search",
-                                        label = if (showSearchBar) "隐藏搜索与替换" else "搜索与替换",
+                                        label = context.getString(if (showSearchBar) R.string.editor_hide_search else R.string.editor_show_search),
                                         icon = MiuixIcons.Search,
                                         selected = showSearchBar,
                                         onClick = {
@@ -582,7 +584,7 @@ fun ProjectEditorScreen(
                                     ),
                                     GlassMenuItem(
                                         id = "format",
-                                        label = "格式化代码",
+                                        label = context.getString(R.string.editor_format),
                                         icon = MiuixIcons.Edit,
                                         onClick = {
                                             val tab = activeTab
@@ -593,46 +595,46 @@ fun ProjectEditorScreen(
                                                         if (formatted != ed.text.toString()) {
                                                             ed.setText(formatted)
                                                             tab.isDirty = true
-                                                            statusMessage = "已格式化 ${tab.file.name}"
+                                                            statusMessage = context.getString(R.string.editor_formatted, tab.file.name)
                                                         } else {
-                                                            statusMessage = "代码格式已整洁"
+                                                            statusMessage = context.getString(R.string.editor_format_ok)
                                                         }
                                                     }
                                                     .onFailure { err ->
-                                                        statusMessage = err.message ?: "格式化失败"
+                                                        statusMessage = err.message ?: context.getString(R.string.editor_format_failed)
                                                     }
                                             }
                                         },
                                     ),
                                     GlassMenuItem(
                                         id = "wordwrap",
-                                        label = "自动换行",
-                                        summary = if (wordWrap) "已开启" else "已关闭",
+                                        label = context.getString(R.string.editor_word_wrap),
+                                        summary = context.getString(if (wordWrap) R.string.editor_on else R.string.editor_off),
                                         selected = wordWrap,
                                         onClick = { wordWrap = !wordWrap },
                                     ),
                                     GlassMenuItem(
                                         id = "font_up",
-                                        label = "增大字号 (${editorFontSize.toInt()}sp)",
+                                        label = context.getString(R.string.editor_font_inc, editorFontSize.toInt()),
                                         enabled = editorFontSize < 24f,
                                         onClick = { editorFontSize = (editorFontSize + 1f).coerceAtMost(24f) },
                                     ),
                                     GlassMenuItem(
                                         id = "font_down",
-                                        label = "减小字号 (${editorFontSize.toInt()}sp)",
+                                        label = context.getString(R.string.editor_font_dec, editorFontSize.toInt()),
                                         enabled = editorFontSize > 10f,
                                         onClick = { editorFontSize = (editorFontSize - 1f).coerceAtLeast(10f) },
                                     ),
                                     GlassMenuItem(
                                         id = "save_all",
-                                        label = "保存全部文件",
+                                        label = context.getString(R.string.editor_save_all),
                                         icon = SplyraEditorIcons.Save,
                                         showDividerBefore = true,
                                         onClick = { saveAllDirtyTabs(showFeedback = true) },
                                     ),
                                     GlassMenuItem(
                                         id = "export_sly",
-                                        label = "导出分享 (.sly)",
+                                        label = context.getString(R.string.projects_menu_export),
                                         icon = MiuixIcons.Share,
                                         onClick = {
                                             saveAllDirtyTabs(showFeedback = false)
@@ -646,16 +648,16 @@ fun ProjectEditorScreen(
                                                         putExtra(Intent.EXTRA_STREAM, uri)
                                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                                     }
-                                                    context.startActivity(Intent.createChooser(shareIntent, "分享 ${activeProject.name}.sly"))
+                                                    context.startActivity(Intent.createChooser(shareIntent, context.getString(R.string.editor_share_chooser, activeProject.name)))
                                                 }.onFailure { err ->
-                                                    statusMessage = "导出失败: ${err.message}"
+                                                    statusMessage = context.getString(R.string.projects_export_failed, err.message ?: "")
                                                 }
                                             }
                                         },
                                     ),
                                     GlassMenuItem(
                                         id = "exit_editor",
-                                        label = "返回项目列表",
+                                        label = context.getString(R.string.editor_back_to_list),
                                         icon = MiuixIcons.Back,
                                         showDividerBefore = true,
                                         onClick = {
@@ -684,31 +686,31 @@ fun ProjectEditorScreen(
                                     items = listOf(
                                         GlassMenuItem(
                                             id = "close_current",
-                                            label = "关闭「${targetTab.file.name}」",
+                                            label = context.getString(R.string.editor_close_tab, targetTab.file.name),
                                             icon = MiuixIcons.Basic.Close,
                                             onClick = { closeTabsByIndices(listOf(idx)) },
                                         ),
                                         GlassMenuItem(
                                             id = "close_others",
-                                            label = "关闭其他标签",
+                                            label = context.getString(R.string.editor_close_others),
                                             enabled = openTabs.size > 1,
                                             onClick = { closeTabsByIndices(openTabs.indices.filter { it != idx }) },
                                         ),
                                         GlassMenuItem(
                                             id = "close_left",
-                                            label = "关闭左侧标签",
+                                            label = context.getString(R.string.editor_close_left),
                                             enabled = idx > 0,
                                             onClick = { closeTabsByIndices((0 until idx).toList()) },
                                         ),
                                         GlassMenuItem(
                                             id = "close_right",
-                                            label = "关闭右侧标签",
+                                            label = context.getString(R.string.editor_close_right),
                                             enabled = idx < openTabs.lastIndex,
                                             onClick = { closeTabsByIndices(((idx + 1)..openTabs.lastIndex).toList()) },
                                         ),
                                         GlassMenuItem(
                                             id = "close_all",
-                                            label = "关闭全部标签",
+                                            label = context.getString(R.string.editor_close_all),
                                             icon = MiuixIcons.Delete,
                                             destructive = true,
                                             showDividerBefore = true,
@@ -765,20 +767,20 @@ fun ProjectEditorScreen(
                                 verticalArrangement = Arrangement.Center,
                             ) {
                                 Text(
-                                    text = "尚未打开文件",
+                                    text = stringResource(R.string.editor_no_open_file),
                                     fontSize = 17.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = colors.onSurface,
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = "从左侧边缘右滑，或点击左上角目录按钮打开文件树",
+                                    text = stringResource(R.string.editor_no_open_file_desc),
                                     fontSize = 13.sp,
                                     color = colors.onSurfaceVariantSummary,
                                 )
                                 Spacer(modifier = Modifier.height(14.dp))
                                 TextButton(
-                                    text = "打开文件树",
+                                    text = stringResource(R.string.editor_open_tree),
                                     onClick = { scope.launch { drawerState.open() } },
                                     colors = ButtonDefaults.textButtonColorsPrimary(),
                                 )
@@ -891,7 +893,7 @@ fun ProjectEditorScreen(
                                 )
                                 Icon(
                                     imageVector = MiuixIcons.Basic.Close,
-                                    contentDescription = "关闭提示",
+                                    contentDescription = stringResource(R.string.action_close),
                                     modifier = Modifier.size(16.dp),
                                     tint = colors.onPrimaryContainer,
                                 )
@@ -925,14 +927,14 @@ fun ProjectEditorScreen(
     // Create File Dialog (text input requires modal dialog)
     showCreateFileParent?.let { parentRel ->
         NameInputDialog(
-            title = "新建文件",
-            summary = if (parentRel.isEmpty()) "位于项目根目录" else "位于 $parentRel/",
-            label = "文件名（如 hook.lua / config.json）",
+            title = stringResource(R.string.editor_new_file_title),
+            summary = stringResource(if (parentRel.isEmpty()) R.string.editor_at_root else R.string.editor_at_dir, parentRel),
+            label = stringResource(R.string.editor_file_name_hint),
             initialValue = "",
-            confirmText = "创建",
+            confirmText = stringResource(R.string.editor_create),
             onDismiss = { showCreateFileParent = null },
             onConfirm = { inputName ->
-                ProjectRepository.createFile(activeProject.dir, parentRel, inputName)
+                ProjectRepository.createFile(context, activeProject.dir, parentRel, inputName)
                     .onSuccess { created ->
                         if (parentRel.isNotEmpty()) expandedDirs = expandedDirs + parentRel
                         refreshTree()
@@ -941,7 +943,7 @@ fun ProjectEditorScreen(
                         scope.launch { drawerState.close() }
                     }
                     .onFailure { err ->
-                        statusMessage = err.message ?: "创建文件失败"
+                        statusMessage = err.message ?: context.getString(R.string.editor_create_file_failed)
                         showCreateFileParent = null
                     }
             },
@@ -951,14 +953,14 @@ fun ProjectEditorScreen(
     // Create Folder Dialog
     showCreateFolderParent?.let { parentRel ->
         NameInputDialog(
-            title = "新建目录",
-            summary = if (parentRel.isEmpty()) "位于项目根目录" else "位于 $parentRel/",
-            label = "目录名",
+            title = stringResource(R.string.editor_new_dir_title),
+            summary = stringResource(if (parentRel.isEmpty()) R.string.editor_at_root else R.string.editor_at_dir, parentRel),
+            label = stringResource(R.string.editor_dir_name),
             initialValue = "",
-            confirmText = "创建",
+            confirmText = stringResource(R.string.editor_create),
             onDismiss = { showCreateFolderParent = null },
             onConfirm = { inputName ->
-                ProjectRepository.createFolder(activeProject.dir, parentRel, inputName)
+                ProjectRepository.createFolder(context, activeProject.dir, parentRel, inputName)
                     .onSuccess { created ->
                         val createdRel = created.relativeTo(activeProject.dir).invariantSeparatorsPath
                         expandedDirs = expandedDirs + createdRel
@@ -967,7 +969,7 @@ fun ProjectEditorScreen(
                         showCreateFolderParent = null
                     }
                     .onFailure { err ->
-                        statusMessage = err.message ?: "创建目录失败"
+                        statusMessage = err.message ?: context.getString(R.string.editor_create_dir_failed)
                         showCreateFolderParent = null
                     }
             },
@@ -977,14 +979,14 @@ fun ProjectEditorScreen(
     // Rename Dialog
     renameTargetNode?.let { node ->
         NameInputDialog(
-            title = "重命名",
+            title = stringResource(R.string.editor_rename),
             summary = node.relativePath,
-            label = "新名称",
+            label = stringResource(R.string.editor_new_name),
             initialValue = node.name,
-            confirmText = "重命名",
+            confirmText = stringResource(R.string.editor_rename),
             onDismiss = { renameTargetNode = null },
             onConfirm = { newName ->
-                ProjectRepository.renameFile(activeProject.dir, node.file, newName)
+                ProjectRepository.renameFile(context, activeProject.dir, node.file, newName)
                     .onSuccess {
                         val closedIndex = openTabs.indexOfFirst { it.file.absolutePath == node.file.absolutePath }
                         if (closedIndex >= 0) closeTabsByIndices(listOf(closedIndex))
@@ -992,7 +994,7 @@ fun ProjectEditorScreen(
                         renameTargetNode = null
                     }
                     .onFailure { err ->
-                        statusMessage = err.message ?: "重命名失败"
+                        statusMessage = err.message ?: context.getString(R.string.editor_rename_failed)
                         renameTargetNode = null
                     }
             },
@@ -1003,11 +1005,11 @@ fun ProjectEditorScreen(
     deleteConfirmNode?.let { node ->
         WindowDialog(
             show = true,
-            title = "确认删除",
+            title = stringResource(R.string.projects_delete_title),
             summary = if (node.isDirectory) {
-                "确定要删除目录「${node.relativePath}」及其全部子文件吗？"
+                stringResource(R.string.editor_delete_dir_summary, node.relativePath)
             } else {
-                "确定要删除文件「${node.relativePath}」吗？"
+                stringResource(R.string.editor_delete_file_summary, node.relativePath)
             },
             onDismissRequest = { deleteConfirmNode = null },
         ) {
@@ -1016,12 +1018,12 @@ fun ProjectEditorScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 TextButton(
-                    text = "取消",
+                    text = stringResource(R.string.action_cancel),
                     onClick = { deleteConfirmNode = null },
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(
-                    text = "确认删除",
+                    text = stringResource(R.string.projects_delete_confirm),
                     onClick = {
                         val targetPath = node.file.absolutePath
                         val tabIdx = openTabs.indexOfFirst { it.file.absolutePath == targetPath }
@@ -1085,7 +1087,7 @@ private fun EditorTopToolbar(
         ) {
             Icon(
                 imageVector = MiuixIcons.Basic.Sidebar,
-                contentDescription = "文件管理",
+                contentDescription = stringResource(R.string.editor_file_manager),
                 modifier = Modifier.size(20.dp),
                 tint = colors.onSurface,
             )
@@ -1122,7 +1124,7 @@ private fun EditorTopToolbar(
         ) {
             Icon(
                 imageVector = MiuixIcons.Undo,
-                contentDescription = "撤销",
+                contentDescription = stringResource(R.string.editor_undo),
                 modifier = Modifier.size(18.dp),
                 tint = colors.onSurface,
             )
@@ -1137,7 +1139,7 @@ private fun EditorTopToolbar(
         ) {
             Icon(
                 imageVector = MiuixIcons.Redo,
-                contentDescription = "重做",
+                contentDescription = stringResource(R.string.editor_redo),
                 modifier = Modifier.size(18.dp),
                 tint = colors.onSurface,
             )
@@ -1151,7 +1153,7 @@ private fun EditorTopToolbar(
         ) {
             Icon(
                 imageVector = SplyraEditorIcons.Save,
-                contentDescription = "保存",
+                contentDescription = stringResource(R.string.editor_save),
                 modifier = Modifier.size(18.dp),
                 tint = if (anyDirty) colors.primary else colors.onSurface,
             )
@@ -1165,7 +1167,7 @@ private fun EditorTopToolbar(
         ) {
             Icon(
                 imageVector = MiuixIcons.Play,
-                contentDescription = "推送运行",
+                contentDescription = stringResource(R.string.editor_push_run),
                 modifier = Modifier.size(18.dp),
                 tint = colors.primary,
             )
@@ -1180,7 +1182,7 @@ private fun EditorTopToolbar(
         ) {
             Icon(
                 imageVector = MiuixIcons.More,
-                contentDescription = "更多选项",
+                contentDescription = stringResource(R.string.viewer_more_options),
                 modifier = Modifier.size(18.dp),
                 tint = colors.onSurface,
             )
@@ -1246,7 +1248,7 @@ private fun EditorFileTabBar(
                 )
                 Icon(
                     imageVector = MiuixIcons.Basic.Close,
-                    contentDescription = "关闭标签",
+                    contentDescription = stringResource(R.string.editor_close_tab_short),
                     modifier = Modifier
                         .size(14.dp)
                         .clickable { onCloseTab(index) },
@@ -1285,14 +1287,14 @@ private fun EditorSearchReplaceBar(
             TextField(
                 value = query,
                 onValueChange = onQueryChange,
-                label = "查找",
+                label = stringResource(R.string.editor_find),
                 useLabelAsPlaceholder = true,
                 modifier = Modifier.weight(1f),
             )
             IconButton(onClick = onPrev, minWidth = 34.dp, minHeight = 34.dp) {
                 Icon(
                     imageVector = MiuixIcons.ExpandLess,
-                    contentDescription = "上一个",
+                    contentDescription = stringResource(R.string.editor_prev),
                     modifier = Modifier.size(18.dp),
                     tint = colors.onSurface,
                 )
@@ -1300,7 +1302,7 @@ private fun EditorSearchReplaceBar(
             IconButton(onClick = onNext, minWidth = 34.dp, minHeight = 34.dp) {
                 Icon(
                     imageVector = MiuixIcons.ExpandMore,
-                    contentDescription = "下一个",
+                    contentDescription = stringResource(R.string.editor_next),
                     modifier = Modifier.size(18.dp),
                     tint = colors.onSurface,
                 )
@@ -1308,7 +1310,7 @@ private fun EditorSearchReplaceBar(
             IconButton(onClick = onClose, minWidth = 34.dp, minHeight = 34.dp) {
                 Icon(
                     imageVector = MiuixIcons.Basic.Close,
-                    contentDescription = "关闭搜索",
+                    contentDescription = stringResource(R.string.editor_close_search),
                     modifier = Modifier.size(18.dp),
                     tint = colors.onSurfaceVariantSummary,
                 )
@@ -1322,18 +1324,18 @@ private fun EditorSearchReplaceBar(
             TextField(
                 value = replacement,
                 onValueChange = onReplacementChange,
-                label = "替换为",
+                label = stringResource(R.string.editor_replace_with),
                 useLabelAsPlaceholder = true,
                 modifier = Modifier.weight(1f),
             )
             TextButton(
-                text = "替换",
+                text = stringResource(R.string.editor_replace),
                 onClick = onReplace,
                 minHeight = 34.dp,
                 insideMargin = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
             )
             TextButton(
-                text = "全部",
+                text = stringResource(R.string.editor_replace_all),
                 onClick = onReplaceAll,
                 colors = ButtonDefaults.textButtonColorsPrimary(),
                 minHeight = 34.dp,
@@ -1440,7 +1442,7 @@ private fun EditorFileDrawerContent(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = project.targetPackage.ifEmpty { "未绑定目标包名" },
+                text = project.targetPackage.ifEmpty { stringResource(R.string.editor_no_target_pkg) },
                 fontSize = 12.sp,
                 color = colors.onSurfaceVariantSummary,
                 maxLines = 1,
@@ -1449,7 +1451,7 @@ private fun EditorFileDrawerContent(
             TextField(
                 value = searchQuery,
                 onValueChange = onSearchQueryChange,
-                label = "搜索文件名或路径",
+                label = stringResource(R.string.editor_search_files),
                 useLabelAsPlaceholder = true,
                 leadingIcon = {
                     Icon(
@@ -1464,7 +1466,7 @@ private fun EditorFileDrawerContent(
                         IconButton(onClick = { onSearchQueryChange("") }, minWidth = 28.dp, minHeight = 28.dp) {
                             Icon(
                                 imageVector = MiuixIcons.Basic.Close,
-                                contentDescription = "清除搜索",
+                                contentDescription = stringResource(R.string.viewer_clear),
                                 modifier = Modifier.size(14.dp),
                                 tint = colors.onSurfaceVariantSummary,
                             )
@@ -1481,26 +1483,26 @@ private fun EditorFileDrawerContent(
             ) {
                 DrawerHeaderAction(
                     icon = MiuixIcons.Add,
-                    label = "文件",
+                    label = stringResource(R.string.editor_tab_files),
                     onClick = onCreateFileRoot,
                     modifier = Modifier.weight(1f),
                 )
                 DrawerHeaderAction(
                     icon = MiuixIcons.AddFolder,
-                    label = "目录",
+                    label = stringResource(R.string.editor_tab_dirs),
                     onClick = onCreateFolderRoot,
                     modifier = Modifier.weight(1f),
                 )
                 DrawerHeaderAction(
                     icon = MiuixIcons.Import,
-                    label = "导入",
+                    label = stringResource(R.string.editor_tab_import),
                     onClick = onImportAsset,
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(onClick = onRefreshTree, minWidth = 34.dp, minHeight = 34.dp) {
                     Icon(
                         imageVector = MiuixIcons.Refresh,
-                        contentDescription = "刷新",
+                        contentDescription = stringResource(R.string.logs_refresh),
                         modifier = Modifier.size(18.dp),
                         tint = colors.onSurfaceContainer,
                     )
@@ -1576,7 +1578,7 @@ private fun EditorFileDrawerContent(
                     }
                     Icon(
                         imageVector = MiuixIcons.More,
-                        contentDescription = "文件操作",
+                        contentDescription = stringResource(R.string.editor_file_actions),
                         modifier = Modifier
                             .size(18.dp)
                             .onGloballyPositioned { moreBounds = it.boundsInWindow() }
@@ -1653,7 +1655,7 @@ private fun NameInputDialog(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 TextButton(
-                    text = "取消",
+                    text = stringResource(R.string.action_cancel),
                     onClick = onDismiss,
                     modifier = Modifier.weight(1f),
                 )

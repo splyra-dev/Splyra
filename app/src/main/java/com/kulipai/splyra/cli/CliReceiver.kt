@@ -12,6 +12,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import android.system.Os
+import android.system.OsConstants
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -298,6 +300,54 @@ class CliReceiver : BroadcastReceiver() {
                 }
                 setResultCode(0)
                 setResultData("OK: deleted $deleted")
+            }
+
+            "pause", "disable" -> {
+                val pkg = intent.getStringExtra("package")?.trim()
+                val marker = if (!pkg.isNullOrEmpty()) "splyra_disabled_$pkg" else null
+                if (!isValidRemoteName(marker)) {
+                    setResultCode(1)
+                    setResultData("ERROR: Invalid or missing package for pause")
+                    return
+                }
+                try {
+                    val data = "1\n".toByteArray(Charsets.UTF_8)
+                    service.openRemoteFile(marker!!).use { pfd ->
+                        Os.ftruncate(pfd.fileDescriptor, 0L)
+                        Os.lseek(pfd.fileDescriptor, 0L, OsConstants.SEEK_SET)
+                        FileOutputStream(pfd.fileDescriptor).use { fos ->
+                            fos.write(data)
+                            fos.flush()
+                        }
+                    }
+                    Log.i(TAG, "[CLI] RemoteFile paused: $pkg")
+                    setResultCode(0)
+                    setResultData("OK: paused $pkg")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "[CLI] RemoteFile pause failed for $pkg", t)
+                    setResultCode(1)
+                    setResultData("ERROR: ${t.javaClass.simpleName}: ${t.message}")
+                }
+            }
+
+            "resume", "enable" -> {
+                val pkg = intent.getStringExtra("package")?.trim()
+                val marker = if (!pkg.isNullOrEmpty()) "splyra_disabled_$pkg" else null
+                if (!isValidRemoteName(marker)) {
+                    setResultCode(1)
+                    setResultData("ERROR: Invalid or missing package for resume")
+                    return
+                }
+                try {
+                    val deleted = runCatching { service.deleteRemoteFile(marker!!) }.getOrDefault(false)
+                    Log.i(TAG, "[CLI] RemoteFile resumed: $pkg (markerDeleted=$deleted)")
+                    setResultCode(0)
+                    setResultData("OK: resumed $pkg")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "[CLI] RemoteFile resume failed for $pkg", t)
+                    setResultCode(1)
+                    setResultData("ERROR: ${t.javaClass.simpleName}: ${t.message}")
+                }
             }
 
             "clear" -> {

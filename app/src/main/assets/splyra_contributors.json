@@ -1,0 +1,18 @@
+[
+  {
+    "login": "KuLiPai",
+    "name": "KuLiPai",
+    "profileUrl": "https://github.com/KuLiPai",
+    "contributions": 53,
+    "avatarAssetPath": "splyra_contributors/avatars/kulipai.png",
+    "summaryKey": "contributor_summary_kulipai",
+    "summary": "Creator & core maintainer of Splyra (Zig/LuaJIT engine, Xposed loader & UI).",
+    "roleKeys": [
+      "zig",
+      "lua",
+      "kotlin",
+      "ui",
+      "xposed"
+    ]
+  }
+]

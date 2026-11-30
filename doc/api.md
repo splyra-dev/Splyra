@@ -120,7 +120,7 @@ end
 | `./splyra --version` | 打印 CLI 版本号（如 `splyra 1.0.0`） |
 | `./splyra doctor [-p <pkg>]` | 环境自检：宿主机 adb/luajit、设备连接、su、模块安装、LSPosed 激活、作用域；带 `-p` 时额外检查目标 ABI、IPC 套接字与已部署脚本 |
 | `./splyra logs list/show/pull/clean -p <pkg>` | 持久化会话日志管理：列出 / 查看末尾若干行 / 拉取到本地 / 按保留份数清理 |
-| `./splyra scripts` | 查看 LSPosed RemoteFile 托管的脚本，可 `rm` 或 `clear` |
+| `./splyra scripts` | 查看并管理持久化托管脚本（覆盖 `RemoteFile` 与 `Android/media`，支持 `list` / `pause` / `resume` / `rm` / `clear`、`--media`、`--all`、`--json`） |
 
 ### 2.1 安全检查与退出码约定
 
@@ -133,6 +133,8 @@ end
 | Tier 3 /data/local/tmp | Tier 1/2 均失败，或显式 `--tmp` / `--dest` | `/data/local/tmp/splyra_<pkg>.lua` 等 | 兜底调试 |
 
 > `--media` 与 `--tmp` 互斥；`--media` 必须指定 `-p`。注意 Tier 2 能否被目标进程读到，取决于模块自身对该外部目录的读取权限——写入成功不等于目标进程可加载，失败时日志会体现为未加载任何启动脚本。
+
+> **持久化与软暂停**：`push` / `-P` 推入 `RemoteFile` 或 `Android/media` 的脚本会在目标应用冷启动时自动加载。如需临时关闭某个包名的自动注入又保留已推送包与 `res.sly` 缓存，可执行 `./splyra scripts pause -p <pkg>`（对应写入 `splyra_disabled_<pkg>` 或 `Android/media/<pkg>/.splyra/.disabled`，在 App「项目 -> 已部署」页也有同步开关）；用 `./splyra scripts resume -p <pkg>` 恢复，或重新推送时自动恢复。
 
 在推送脚本与 `am force-stop` **之前**，CLI 会依次校验：
 

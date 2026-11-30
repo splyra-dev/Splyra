@@ -29,6 +29,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -135,7 +136,7 @@ fun LicensesScreen(
                 ) {
                     Icon(
                         imageVector = MiuixIcons.Back,
-                        contentDescription = "返回关于",
+                        contentDescription = stringResource(R.string.licenses_back),
                         modifier = Modifier.size(19.dp),
                         tint = colors.onSurfaceContainer,
                     )
@@ -147,7 +148,7 @@ fun LicensesScreen(
                         .padding(horizontal = 4.dp),
                 ) {
                     Text(
-                        text = "开源许可",
+                        text = stringResource(R.string.licenses_title),
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = colors.onSurfaceContainer,
@@ -156,9 +157,9 @@ fun LicensesScreen(
                     )
                     Text(
                         text = if (searchQuery.isNotBlank()) {
-                            "匹配 $shownCount / $totalCount 个组件"
+                            stringResource(R.string.licenses_matched, shownCount, totalCount)
                         } else {
-                            "共 $totalCount 个开源依赖组件"
+                            stringResource(R.string.licenses_total, totalCount)
                         },
                         fontSize = 11.sp,
                         color = colors.onSurfaceVariantSummary,
@@ -176,7 +177,7 @@ fun LicensesScreen(
                 ) {
                     Icon(
                         imageVector = MiuixIcons.Search,
-                        contentDescription = "搜索开源组件",
+                        contentDescription = stringResource(R.string.licenses_search),
                         modifier = Modifier.size(19.dp),
                         tint = if (showSearchBar) colors.primary else colors.onSurfaceContainer,
                     )
@@ -196,7 +197,7 @@ fun LicensesScreen(
                     TextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        label = "按组件名称、包坐标或协议检索",
+                        label = stringResource(R.string.licenses_search_hint),
                         singleLine = true,
                         modifier = Modifier.focusRequester(searchFocusRequester),
                         trailingIcon = if (searchQuery.isNotEmpty()) {
@@ -204,7 +205,7 @@ fun LicensesScreen(
                                 IconButton(onClick = { searchQuery = "" }) {
                                     Icon(
                                         imageVector = MiuixIcons.Basic.Close,
-                                        contentDescription = "清除",
+                                        contentDescription = stringResource(R.string.viewer_clear),
                                         modifier = Modifier.size(16.dp),
                                     )
                                 }

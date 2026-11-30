@@ -49,11 +49,13 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kulipai.splyra.R
 import com.kulipai.splyra.BuildConfig
 import com.kulipai.splyra.ui.SplyraAdaptiveTopBar
 import com.kulipai.splyra.ui.components.GlassMenuItem
@@ -212,11 +214,15 @@ fun HomeScreen(
         spinTrigger++
         onRefresh()
         statusBanner = if (snapshot.bound) {
-            "状态已刷新 · ${snapshot.frameworkName} (作用域 ${snapshot.scopeList.size})"
+            context.getString(
+                R.string.home_status_refreshed_bound,
+                snapshot.frameworkName,
+                snapshot.scopeList.size,
+            )
         } else if (mediaTreeUri != null) {
-            "状态已刷新 · 免 Root SAF 通道就绪"
+            context.getString(R.string.home_status_refreshed_saf)
         } else {
-            "状态已刷新 · 等待连接 XposedService"
+            context.getString(R.string.home_status_refreshed_waiting)
         }
     }
 
@@ -246,33 +252,33 @@ fun HomeScreen(
                                     items = listOf(
                                         GlassMenuItem(
                                             id = "refresh",
-                                            label = "刷新运行状态",
-                                            summary = "重新探测服务与 SAF 授权",
+                                            label = context.getString(R.string.home_menu_refresh_label),
+                                            summary = context.getString(R.string.home_menu_refresh_summary),
                                             icon = MiuixIcons.Refresh,
                                             onClick = { triggerStatusRefresh() },
                                         ),
                                         GlassMenuItem(
                                             id = "restart_app",
-                                            label = "重启 Splyra",
-                                            summary = "重建界面并重载模块状态",
+                                            label = context.getString(R.string.home_menu_restart_app_label),
+                                            summary = context.getString(R.string.home_menu_restart_app_summary),
                                             icon = MiuixIcons.Settings,
                                             onClick = {
-                                                statusBanner = "正在重启 Splyra…"
+                                                statusBanner = context.getString(R.string.home_restarting)
                                                 context.findActivity()?.recreate()
                                             },
                                         ),
                                         GlassMenuItem(
                                             id = "soft_reboot",
-                                            label = "软重启 (Zygote)",
-                                            summary = "需要 Root 权限",
+                                            label = context.getString(R.string.home_menu_soft_reboot_label),
+                                            summary = context.getString(R.string.home_requires_root),
                                             icon = MiuixIcons.Unlock,
                                             showDividerBefore = true,
                                             onClick = { pendingRootReboot = PendingRootReboot.SOFT_ZYGOTE },
                                         ),
                                         GlassMenuItem(
                                             id = "reboot_device",
-                                            label = "重启设备",
-                                            summary = "需要 Root 权限",
+                                            label = context.getString(R.string.home_menu_reboot_label),
+                                            summary = context.getString(R.string.home_requires_root),
                                             icon = MiuixIcons.Close2,
                                             destructive = true,
                                             onClick = { pendingRootReboot = PendingRootReboot.DEVICE },
@@ -287,7 +293,7 @@ fun HomeScreen(
                         ) {
                             Icon(
                                 imageVector = MiuixIcons.Refresh,
-                                contentDescription = "重启与状态操作",
+                                contentDescription = stringResource(R.string.home_power_menu_desc),
                                 modifier = Modifier
                                     .size(20.dp)
                                     .graphicsLayer { rotationZ = spinAnim.value },
@@ -343,19 +349,26 @@ fun HomeScreen(
                         ) {
                             MetricCard(
                                 value = snapshot.scopeList.size.toString(),
-                                title = "已启用作用域",
+                                title = stringResource(R.string.home_scope_enabled_title),
                                 subtitle = if (snapshot.bound) {
-                                    "RemoteFile ${if (snapshot.hasRemote) "可用" else "不可用"}"
+                                    stringResource(
+                                    if (snapshot.hasRemote) R.string.home_remote_file_available
+                                    else R.string.home_remote_file_unavailable,
+                                )
                                 } else {
-                                    "点击查看状态"
+                                    stringResource(R.string.home_tap_to_view_status)
                                 },
                                 onClick = { scopeExpanded = !scopeExpanded },
                                 modifier = Modifier.weight(1f),
                             )
                             MetricCard(
-                                value = if (nativeReady) "LuaJIT" else "异常",
+                                value = if (nativeReady) "LuaJIT" else stringResource(R.string.home_value_error),
                                 title = "Zig + LuaJIT",
-                                subtitle = "$primaryAbi · ${if (nativeReady) "引擎就绪" else "加载失败"}",
+                                subtitle = stringResource(
+                                if (nativeReady) R.string.home_engine_ready
+                                else R.string.home_engine_failed,
+                                primaryAbi,
+                            ),
                                 onClick = { triggerStatusRefresh() },
                                 modifier = Modifier.weight(1f),
                             )
@@ -376,7 +389,7 @@ fun HomeScreen(
                     }
 
                     item(key = "transport_title") {
-                        SmallTitle(text = "运行通道")
+                        SmallTitle(text = stringResource(R.string.home_section_channels))
                     }
 
                     item(key = "transport_card") {
@@ -391,7 +404,7 @@ fun HomeScreen(
                     }
 
                     item(key = "env_title") {
-                        SmallTitle(text = "版本与环境")
+                        SmallTitle(text = stringResource(R.string.home_section_version_env))
                     }
 
                     item(key = "env_card") {
@@ -438,7 +451,7 @@ fun HomeScreen(
                         )
                         Icon(
                             imageVector = MiuixIcons.Basic.Close,
-                            contentDescription = "关闭提示",
+                            contentDescription = stringResource(R.string.action_close),
                             modifier = Modifier.size(16.dp),
                             tint = colors.onPrimaryContainer,
                         )
@@ -455,11 +468,13 @@ fun HomeScreen(
 
     pendingRootReboot?.let { mode ->
         val isDevice = mode == PendingRootReboot.DEVICE
-        val title = if (isDevice) "确认重启设备" else "确认软重启 (Zygote)"
+        val title = stringResource(
+                if (isDevice) R.string.home_reboot_device_title else R.string.home_soft_reboot_title,
+            )
         val summary = if (isDevice) {
-            "将通过 `su -c reboot` 立即重启当前设备，未保存的宿主应用状态可能丢失。"
+            stringResource(R.string.home_reboot_device_body)
         } else {
-            "将通过 `su -c setprop ctl.restart zygote` 重启系统服务与模块挂载状态。"
+            stringResource(R.string.home_soft_reboot_body)
         }
         WindowDialog(
             show = true,
@@ -472,21 +487,21 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 TextButton(
-                    text = "取消",
+                    text = stringResource(R.string.action_cancel),
                     onClick = { pendingRootReboot = null },
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(
-                    text = if (isDevice) "重启设备" else "软重启",
+                    text = stringResource(if (isDevice) R.string.home_reboot_device_confirm else R.string.home_soft_reboot_confirm),
                     onClick = {
                         val cmd = if (isDevice) "reboot" else "setprop ctl.restart zygote"
                         pendingRootReboot = null
                         scope.launch {
                             val ok = withContext(Dispatchers.IO) { runRootCommand(cmd) }
                             statusBanner = if (ok) {
-                                "已发送 Root 重启指令"
+                                context.getString(R.string.home_reboot_sent)
                             } else {
-                                "需要 Root 权限（su 不可用或已拒绝）"
+                                context.getString(R.string.home_reboot_need_root)
                             }
                         }
                     },
@@ -541,14 +556,14 @@ private fun HeroActivationCard(
             containerColor = colors.primary
             contentColor = colors.onPrimary
             statusIcon = MiuixIcons.Basic.Check
-            title = "已激活"
+            title = stringResource(R.string.home_badge_active)
             badge = "${snapshot.frameworkName} · API ${snapshot.apiVersion}"
             subtitle = buildString {
                 if (snapshot.frameworkVersion.isNotBlank()) {
                     append(snapshot.frameworkVersion)
                     append(" · ")
                 }
-                append("作用域 ${snapshot.scopeList.size} 个应用")
+                append(stringResource(R.string.home_scope_count, snapshot.scopeList.size))
             }
         }
 
@@ -556,18 +571,18 @@ private fun HeroActivationCard(
             containerColor = colors.tertiaryContainer
             contentColor = colors.onTertiaryContainer
             statusIcon = MiuixIcons.Unlock
-            title = "免 Root 通道就绪"
+            title = stringResource(R.string.home_badge_saf_ready)
             badge = "SAF Tier 2"
-            subtitle = "Android/media 已授权 · 可直接推送脚本与读取日志"
+            subtitle = stringResource(R.string.home_badge_saf_ready_subtitle)
         }
 
         else -> {
             containerColor = colors.errorContainer
             contentColor = colors.onErrorContainer
             statusIcon = MiuixIcons.Close2
-            title = "未激活"
-            badge = "待配置"
-            subtitle = "请在 LSPosed 启用 Splyra 模块，或授权下方 Android/media 通道"
+            title = stringResource(R.string.home_badge_inactive)
+            badge = stringResource(R.string.home_badge_pending)
+            subtitle = stringResource(R.string.home_badge_inactive_subtitle)
         }
     }
 
@@ -715,19 +730,19 @@ private fun ScopeDetailCard(
     ) {
         if (!snapshot.bound) {
             BasicComponent(
-                title = "尚未绑定 XposedService",
-                summary = "在 LSPosed / Vector / NPatch 中勾选 Splyra 后重启即可读取实时作用域",
+                title = stringResource(R.string.home_unbound_title),
+                summary = stringResource(R.string.home_unbound_summary),
             )
         } else if (snapshot.scopeList.isEmpty()) {
             BasicComponent(
-                title = "当前作用域为空",
-                summary = "请在 LSPosed 作用域中勾选至少一个目标应用",
+                title = stringResource(R.string.home_scope_empty_title),
+                summary = stringResource(R.string.home_scope_empty_summary),
             )
         } else {
             snapshot.scopeList.forEachIndexed { index, pkg ->
                 BasicComponent(
                     title = pkg,
-                    summary = "已加入 ${snapshot.frameworkName} 作用域",
+                    summary = stringResource(R.string.home_scope_joined, snapshot.frameworkName),
                 )
                 if (index < snapshot.scopeList.lastIndex) {
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
@@ -760,18 +775,18 @@ private fun TransportCard(
         BasicComponent(
             title = "Tier 1 · LibXposed RemoteFile",
             summary = when {
-                !snapshot.bound -> "未连接 XposedService（需在框架内启用模块）"
-                snapshot.hasRemote -> "受支持（${snapshot.remoteFileCount ?: 0} 个远程文件）"
-                else -> "当前框架不支持 RemoteFile，将自动回退 Android/media"
+                !snapshot.bound -> stringResource(R.string.home_remote_unbound)
+                snapshot.hasRemote -> stringResource(R.string.home_remote_supported, snapshot.remoteFileCount ?: 0)
+                else -> stringResource(R.string.home_remote_unsupported)
             },
         )
         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
         BasicComponent(
-            title = "Tier 2 · Android/media 免 Root (SAF)",
+            title = stringResource(R.string.home_tier2_title),
             summary = if (mediaTreeUri != null) {
-                "已授权: $mediaTreeUri"
+                stringResource(R.string.home_tier2_granted, mediaTreeUri.toString())
             } else {
-                "未授权（一次性授权 Android/media 后即可免 Root 写入脚本与读取日志）"
+                stringResource(R.string.home_tier2_missing)
             },
             bottomAction = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -784,7 +799,10 @@ private fun TransportCard(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         TextButton(
-                            text = if (mediaTreeUri == null) "授权 Android/media" else "重新授权",
+                            text = stringResource(
+                                            if (mediaTreeUri == null) R.string.home_tier2_grant
+                                            else R.string.settings_media_auth_regrant,
+                                        ),
                             onClick = onAuthorizeMedia,
                             colors = ButtonDefaults.textButtonColorsPrimary(),
                             minHeight = 36.dp,
@@ -792,7 +810,7 @@ private fun TransportCard(
                         )
                         if (mediaTreeUri != null) {
                             TextButton(
-                                text = "清除授权",
+                                text = stringResource(R.string.settings_media_auth_clear),
                                 onClick = onClearMediaAuth,
                                 minHeight = 36.dp,
                                 insideMargin = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
@@ -821,17 +839,19 @@ private fun EnvironmentInfoCard(
             append(" (API ").append(snapshot.apiVersion).append(')')
         }
     } else {
-        "未检测到 XposedService"
+        stringResource(R.string.home_no_xposed_service)
     }
 
     val infoRows = listOf(
-        "Splyra 版本" to "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-        "框架与 API" to frameworkDisplay,
-        "Native 引擎探针" to nativeBanner,
-        "Android 系统" to "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
-        "设备型号" to "${Build.MANUFACTURER} ${Build.MODEL}",
-        "设备架构" to Build.SUPPORTED_ABIS.joinToString(", "),
-        "当前主题配色" to if (isDynamicActive) "系统动态取色 (Material You)" else "Splyra 默认粉 (#D99ECA)",
+        stringResource(R.string.home_info_splyra_version) to "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+        stringResource(R.string.home_info_framework) to frameworkDisplay,
+        stringResource(R.string.home_info_native) to nativeBanner,
+        stringResource(R.string.home_info_android) to "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+        stringResource(R.string.home_info_model) to "${Build.MANUFACTURER} ${Build.MODEL}",
+        stringResource(R.string.home_info_abi) to Build.SUPPORTED_ABIS.joinToString(", "),
+        stringResource(R.string.home_info_color) to stringResource(
+            if (isDynamicActive) R.string.home_info_color_dynamic else R.string.home_info_color_default,
+        ),
     )
 
     Card(
