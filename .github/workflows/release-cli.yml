@@ -12,6 +12,8 @@ permissions:
 jobs:
   build-windows-exe:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +31,7 @@ jobs:
           python -m pip install --upgrade pip pyinstaller
           pyinstaller --onefile --clean --name splyra-windows-x64 splyra
           .\dist\splyra-windows-x64.exe --version
+          .\dist\splyra-windows-x64.exe --help | Out-Null
 
       - name: Upload Windows CLI artifact
         uses: actions/upload-artifact@v4

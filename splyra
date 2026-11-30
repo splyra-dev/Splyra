@@ -137,20 +137,30 @@ def _log_stream():
     return sys.stderr if _JSON_MODE else sys.stdout
 
 
+def _safe_print(text, stream=None):
+    target = _log_stream() if stream is None else stream
+    try:
+        print(text, file=target)
+    except UnicodeEncodeError:
+        enc = getattr(target, "encoding", None) or "utf-8"
+        safe_text = str(text).encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe_text, file=target)
+
+
 def log_info(msg):
-    print(f"{Color.CYAN}[*]{Color.RESET} {msg}", file=_log_stream())
+    _safe_print(f"{Color.CYAN}[*]{Color.RESET} {msg}")
 
 
 def log_success(msg):
-    print(f"{Color.GREEN}[+]{Color.RESET} {msg}", file=_log_stream())
+    _safe_print(f"{Color.GREEN}[+]{Color.RESET} {msg}")
 
 
 def log_warn(msg):
-    print(f"{Color.YELLOW}[!]{Color.RESET} {msg}", file=_log_stream())
+    _safe_print(f"{Color.YELLOW}[!]{Color.RESET} {msg}")
 
 
 def log_error(msg):
-    print(f"{Color.RED}[-]{Color.RESET} {msg}", file=_log_stream())
+    _safe_print(f"{Color.RED}[-]{Color.RESET} {msg}")
 
 
 def abort_cli(msg, exit_code=1):
@@ -195,6 +205,9 @@ def _configure_console():
                 os.system("")
             except Exception:
                 pass
+
+
+_configure_console()
 
 
 def run_argv(argv, capture=True, check=True, timeout=None):

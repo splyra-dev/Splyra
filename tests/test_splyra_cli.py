@@ -16,6 +16,14 @@ import zipfile
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
+for _stream in (sys.stdout, sys.stderr):
+    _reconf = getattr(_stream, "reconfigure", None)
+    if callable(_reconf):
+        try:
+            _reconf(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 
 def _resolve_splyra_path():
     env_bin = os.environ.get("SPLYRA_BIN")
