@@ -3,7 +3,7 @@
     "login": "KuLiPai",
     "name": "KuLiPai",
     "profileUrl": "https://github.com/KuLiPai",
-    "contributions": 53,
+    "contributions": 54,
     "avatarAssetPath": "splyra_contributors/avatars/kulipai.png",
     "summaryKey": "contributor_summary_kulipai",
     "summary": "Creator & core maintainer of Splyra (Zig/LuaJIT engine, Xposed loader & UI).",
@@ -14,5 +14,44 @@
       "ui",
       "xposed"
     ]
+  },
+  {
+    "login": "paditianxiu",
+    "name": "Padi",
+    "profileUrl": "https://github.com/paditianxiu",
+    "contributions": 0,
+    "manual": true,
+    "avatarAssetPath": "splyra_contributors/avatars/paditianxiu.png",
+    "summary": "Early beta testing and bug reports.",
+    "roleKeys": [
+      "tester",
+      "bug_report"
+    ]
+  },
+  {
+    "login": "h465855hgg",
+    "name": "rrzt",
+    "profileUrl": "https://github.com/h465855hgg",
+    "contributions": 0,
+    "manual": true,
+    "summary": "Early beta testing and bug reports.",
+    "roleKeys": [
+      "tester",
+      "bug_report"
+    ],
+    "avatarAssetPath": "splyra_contributors/avatars/h465855hgg.png"
+  },
+  {
+    "login": "xingluo233",
+    "name": "xingluo233",
+    "profileUrl": "https://github.com/xingluo233",
+    "contributions": 0,
+    "manual": true,
+    "summary": "Early beta testing and bug reports.",
+    "roleKeys": [
+      "tester",
+      "bug_report"
+    ],
+    "avatarAssetPath": "splyra_contributors/avatars/xingluo233.png"
   }
 ]

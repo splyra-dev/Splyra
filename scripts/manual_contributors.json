@@ -6,7 +6,44 @@
     "profileUrl": "https://github.com/tester_github_id",
     "avatarUrl": "https://github.com/tester_github_id.png?size=240",
     "summary": "Early beta testing and bug reports.",
-    "roleKeys": ["tester", "bug_report"]
+    "roleKeys": [
+      "tester",
+      "bug_report"
+    ]
   },
-  "contributors": []
+  "contributors": [
+    {
+      "login": "paditianxiu",
+      "name": "Padi",
+      "profileUrl": "https://github.com/paditianxiu",
+      "avatarUrl": "https://github.com/paditianxiu.png?size=240",
+      "summary": "Early beta testing and bug reports.",
+      "roleKeys": [
+        "tester",
+        "bug_report"
+      ]
+    },
+    {
+      "login": "h465855hgg",
+      "name": "rrzt",
+      "profileUrl": "https://github.com/h465855hgg",
+      "avatarUrl": "https://github.com/h465855hgg.png?size=240",
+      "summary": "Early beta testing and bug reports.",
+      "roleKeys": [
+        "tester",
+        "bug_report"
+      ]
+    },
+    {
+      "login": "xingluo233",
+      "name": "xingluo233",
+      "profileUrl": "https://github.com/xingluo233",
+      "avatarUrl": "https://github.com/xingluo233.png?size=240",
+      "summary": "Early beta testing and bug reports.",
+      "roleKeys": [
+        "tester",
+        "bug_report"
+      ]
+    }
+  ]
 }
