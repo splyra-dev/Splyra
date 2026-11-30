@@ -1,125 +1,151 @@
+<div align="center">
+
 # Splyra
 
-**Zig + LuaJIT + LibXposed API 102** 高性能 Android 动态插桩、交互式逆向调试与独立 Xposed 模块打包框架。
+**High-performance Android dynamic instrumentation, interactive reverse engineering & standalone Xposed module packaging framework powered by Zig + LuaJIT + LibXposed API 102**
 
-一份 Lua 代码库，同时覆盖 **交互式 REPL / 热注入调试** 与 **免 Gradle 秒级打包为独立 Xposed 模块 APK**。
+One Lua codebase for both **Frida-like interactive REPL / hot injection** and **zero-Gradle instant packaging into standalone Xposed APKs**.
 
-> GitHub Organization: [`splyra-dev`](https://github.com/splyra-dev) · 完整参考手册: [doc/api.md](doc/api.md) · 一页速查: [doc/splyra-hook/references/cheatsheet.md](doc/splyra-hook/references/cheatsheet.md)
+**English** · [简体中文](README_zh.md)
 
----
+[![License: GPL-3.0 + Exception](https://img.shields.io/badge/Engine%20License-GPL--3.0%20%2B%20Exception-blue.svg)](LICENSE-EXCEPTION.md)
+[![CLI License: MIT](https://img.shields.io/badge/CLI%20%26%20Stubs-MIT-green.svg)](LICENSE)
+[![Android](https://img.shields.io/badge/Android-8.0%20--%2016%20(API%2026--37)-3DDC84.svg)](app/build.gradle.kts)
+[![LibXposed](https://img.shields.io/badge/LibXposed-API%20101%2F102-8A2BE2.svg)](https://github.com/libxposed)
+[![Website](https://img.shields.io/badge/Website-splyra.kulipai.top-ff6b9d.svg)](https://splyra.kulipai.top)
+[![Telegram](https://img.shields.io/badge/Telegram-%40Splyra-26A5E4.svg)](https://t.me/Splyra)
 
-## 核心特性
+[API Reference](doc/api.md) · [One-Page Cheatsheet](doc/splyra-hook/references/cheatsheet.md) · [AI Agent Skill](doc/splyra-hook/SKILL.md) · [Release Guide](doc/RELEASING.md)
 
-- **双核零开销运行时**：纯 Zig 编写的原生引擎（`libsplyra.so`）+ 内嵌 **LuaJIT**，支持 Android 8.0–16（API 26–37）与 Android 15/16 **16KB 页对齐**。
-- **Native / Java / IL2CPP / DexKit 四位一体**：
-  - `Native`：ELF/符号解析、Inline Hook、寄存器级 `Native.attach`、GOT Hook、内存扫描与 Patch、`Native.hookRegisterNatives`。
-  - `Java`：基于 **LibXposed API 101/102**，`onPackageReady` 直接 `Java.use(...)` 无需 `Java.perform`，支持模糊检索、反内联 `deoptimize` 与动态代理。
-  - `Il2Cpp`：Unity IL2CPP 运行时自省、`assemblies` / `class` / `choose` / `dumpCs` / 方法补丁与追踪。
-  - `Dex`（`Java.dex`）：集成 **DexKit 2.3.0**，严格惰性加载、`Dex.cached` 版本感知磁盘缓存（命中零扫盘不加载 `.so`）、Smali 反汇编与交叉引用。
-- **零权限原生 UI + 独立模块混合设置页**：
-  - `Ui.Overlay`：基于宿主 `DecorView` 的零权限三态悬浮窗（`BALL` / `MINI` / `EXPANDED`），支持响应式 `Ui.state`、抗焦点盾、双击音量键急救重载。
-  - `Ui.Page`：未提供 `src/page.lua` 时纯原生展示激活状态与作用域（**零 LuaJIT 启动开销**）；提供 `src/page.lua` 时按需启动全屏 UI 引擎并通过本地持久存储 + `RemotePreferences` 与目标进程同步配置。
-- **类 Frida 开发工作流 (`splyra` CLI)**：
-  - `splyra doctor`、`splyra init`、`splyra -P`、交互式 `splyra repl`、JSON 自动化注入 `splyra eval --json`（内置 2 亿条 VM 指令死循环看门狗）。
-  - 三级推送自动切换：`LSPosed RemoteFile`（首选）➔ `Android/media`（免 Root 回退）➔ `/data/local/tmp`。
-- **免 Gradle 秒级打包独立模块 (`splyra build`)**：
-  - 基于 `:stub` 壳快速改写包名 / 标签 / 图标 / 描述 / 作用域与 `.XposedService` authority，自动按需裁剪 `libdexkit.so`，支持 `--launcher-icon` 桌面图标开关与 `--page` / `--no-page`。
-- **内置项目管理与 Lua IDE（手机端 App）**：
-  - 多项目工作台：新建 / 导入 / 模板（基础、悬浮窗、DexKit、IL2CPP）起手，一键推送并拉起目标应用。
-  - **Sora Editor** 驱动的代码编辑器（TextMate 语法高亮、内置文件树），可在手机上直接编写与调试 Lua 脚本。
-  - 日志工作区：按应用 / 会话浏览持久化日志，实时跟随与搜索。
-  - 设置、备份与开源许可（AboutLibraries 自动汇总）页面。
+</div>
 
 ---
 
-## 客户端界面
+## Key Features
 
-Splyra 主 APK 不只是一个模块容器，同时是一个完整的 Lua 开发环境：
-
-| 页面 | 职责 |
-| :--- | :--- |
-| 首页 | 模块激活状态、LSPosed 作用域、目标应用快捷启动 |
-| 项目 | `splyra.json` 项目管理、模板创建、文件树浏览、推送 |
-| 编辑器 | TextMate 高亮的 Lua IDE（Sora Editor），代码编辑与快速调试 |
-| 日志 | 持久化会话日志浏览、实时跟随、按关键字过滤 |
-| 设置 / 关于 / 许可 | 偏好设置、数据备份、第三方库许可清单 |
-
-界面基于 **Jetpack Compose + Miuix**（MIUI 风格组件）、**Kyant Backdrop / Shapes**（液态玻璃效果）构建，编辑器由 **Sora Editor** 提供。
+- **Dual-Core Native Runtime (`libsplyra.so`)**: Written in pure **Zig** with embedded **LuaJIT**, supporting Android 8.0–16 (API 26–37) and **Android 15/16 16KB page sizes**.
+- **Native + Java + IL2CPP + DexKit All-in-One**:
+  - `Native`: ELF/symbol resolution, inline hook, register-level `Native.attach`, GOT hook, memory scan/patch, `Native.hookRegisterNatives`.
+  - `Java`: Built on **LibXposed API 101/102** — call `Java.use(...)` directly inside `onPackageReady` without boilerplate `Java.perform`, with fuzzy search, `deoptimize`, and dynamic proxies.
+  - `Il2Cpp`: Unity IL2CPP runtime introspection (`assemblies`, `class`, `choose`, `dumpCs`, method patching & tracing).
+  - `Dex` (`Java.dex`): Powered by **DexKit 2.3.0** with strict lazy loading, version-aware disk cache (`Dex.cached` — zero `.so` load on warm cache hit), Smali disassembly, and cross-references.
+- **Zero-Permission Overlay & Hybrid Module Settings (`Ui`)**:
+  - `Ui.Overlay`: Host `DecorView`-backed floating panel (`BALL` / `MINI` / `EXPANDED`), reactive `Ui.state`, focus shield, and double-tap volume reload rescue.
+  - `Ui.Page`: Displays native activation status & scope with **zero LuaJIT startup cost** when no `src/page.lua` is supplied, or renders custom Lua UI synced to target processes via `RemotePreferences`.
+- **Full-Featured Android Client App**:
+  - Built with **Jetpack Compose + Miuix**, **Kyant Backdrop/Shapes** (liquid glass bottom bar & floating menus), **Sora Editor** (TextMate highlighting + Lua stubs autocomplete), **AboutLibraries**, and an interactive **Contributor Wall**.
+  - Includes a **Local | Deployed** workspace to inspect active persistent scripts in `RemoteFile` / `Android/media`, **soft-pause** auto-injection with one tap while keeping cached `.sly` bundles, or clean deployments cleanly.
 
 ---
 
-## 快速上手
+## App Screenshots
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center"><img src="doc/assets/screenshots/home.jpg" width="240" alt="Home Dashboard"/><br/><sub><b>Home</b> · Activation, Scope &amp; Delivery Channels</sub></td>
+    <td align="center"><img src="doc/assets/screenshots/projects.jpg" width="240" alt="Projects & Deployments"/><br/><sub><b>Projects</b> · Local Projects &amp; Persistent Deployments</sub></td>
+    <td align="center"><img src="doc/assets/screenshots/editor.jpg" width="240" alt="Sora Lua IDE"/><br/><sub><b>Lua IDE</b> · Sora Editor, TextMate &amp; Quick Symbols</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="doc/assets/screenshots/logs.jpg" width="240" alt="Session Logs"/><br/><sub><b>Logs</b> · Persistent Session Logs &amp; App Filters</sub></td>
+    <td align="center"><img src="doc/assets/screenshots/log_viewer.jpg" width="240" alt="Log Viewer"/><br/><sub><b>Log Viewer</b> · Level Filters &amp; Stack Traces</sub></td>
+    <td align="center"><img src="doc/assets/screenshots/settings.jpg" width="240" alt="Settings"/><br/><sub><b>Settings</b> · Bilingual i18n, Theme &amp; Storage Mode</sub></td>
+  </tr>
+</table>
+</div>
+
+---
+
+## CLI Highlights (`./splyra`)
+
+The single-file Python toolchain [splyra](splyra) (zero third-party pip dependencies) pairs with the device module to cover development, hot debugging, deployment control, and standalone APK production:
+
+| Feature | Command | Highlights |
+| :--- | :--- | :--- |
+| **Smart `-p` Matching** | `./splyra -p notes -s hook.lua` | Resolves short keywords (`notes` → `com.miui.notes`) across LSPosed scope & installed packages |
+| **3-Tier Delivery + Hash Skip** | `./splyra -P ./my-mod [-b]` | Auto-cascades `RemoteFile` → `Android/media/<pkg>/.splyra` → `/data/local/tmp`; skips unchanged `res.sly` via SHA-256 |
+| **Deployment & Soft-Pause** | `./splyra scripts [list\|pause\|resume\|rm\|clear]` | Unified management across `RemoteFile` & `Android/media`; soft-pause skips auto-run without deleting cached `.sly` |
+| **Stealth IPC REPL & JSON Eval** | `./splyra repl -p <pkg>` / `eval --json` | Connects via abstract Unix socket `@splyra_ipc_<proc>` (no TCP `27042`); `eval` has a 200M-instruction loop watchdog |
+| **Zero-Gradle Standalone APK** | `./splyra build ./my-mod [--debug-sign --install]` | Rewrites `:stub` AXML/manifest, auto-trims `libdexkit.so` if `Dex` is unused, 16KB-aligns & signs APK in seconds |
+| **Diagnostics & Session Logs** | `./splyra doctor -p <pkg>` / `logs show\|pull\|clean` | Verifies adb/luajit/root/LSPosed/ABI/IPC health and pulls persisted `.log` session files |
+| **IDE & AI Agent Ready** | `./splyra init my-mod` / [SKILL.md](doc/splyra-hook/SKILL.md) | Generates `.luarc.json` + full `lua-stubs/` completions and ships a self-contained AI agent skill package |
 
 ```bash
-# 1. 安装已签名的 Splyra 模块 APK，并在 LSPosed 中启用及勾选目标作用域
-
-# 2. 检查本机与设备连接状态
+# Typical CLI workflow: inspect -> scaffold -> push bundle -> live eval -> ship standalone APK
+# (On Windows PowerShell/CMD, use `.\splyra ...` via splyra.bat or download `splyra-windows-x64.exe`)
 ./splyra doctor -p com.example.target
-
-# 3. 初始化一个带 LuaLS 类型补全的 Splyra 项目
-./splyra init my-mod -p com.example.target
-
-# 4. 打包为 .sly 推送并实时查看日志
-./splyra -P ./my-mod
-
-# 5. 不重启应用热调试 / 进入 REPL
+./splyra init my-mod --template dex -p com.example.target
+./splyra -P ./my-mod -b                                        # Compile to .luac (auto 32/64-bit) & push .sly
 ./splyra eval --json -p com.example.target "return Sys.abi(), Sys.pid()"
-./splyra repl -p com.example.target
-
-# 6. 发布为完全独立可安装的 Xposed 模块 APK（无需 Gradle）
-./splyra build ./my-mod --debug-sign --install
+./splyra scripts pause -p com.example.target                   # Soft-pause persistent hook (keeps cache)
+./splyra build ./my-mod --debug-sign --install                 # Build standalone Xposed APK without Gradle
 ```
 
-更多示例请见 [examples/](examples/)，完整 API 与 14 个 CLI 子命令说明请查阅 [doc/api.md](doc/api.md)。
+Full documentation of all 14 CLI subcommands & Lua modules: [doc/api.md](doc/api.md).
 
 ---
 
-## 仓库结构
+## Quick Start
 
-| 路径 | 说明 |
+1. **Install & Activate**: Install a signed Splyra APK, enable it in LSPosed, and check your target app(s) in scope.
+2. **Deliver Scripts**:
+   - **On-device**: Open **Projects** → create from a template (`Basic`, `Ui`, `Dex`, `Il2Cpp`) → edit in **Sora IDE** → tap **Run** (writes to `RemoteFile`, or rootless `Android/media` via SAF).
+   - **From PC**: Run `./splyra -p <pkg> -s hook.lua` or `./splyra -P ./project` and follow persistent logs via `./splyra logs show -p <pkg>`.
+3. **Pause or Clean Anytime**: Toggle the switch in **Projects → Deployed**, or run `./splyra scripts pause -p <pkg>` / `./splyra scripts clear --all`.
+
+---
+
+## Repository Structure
+
+| Path | Description |
 | :--- | :--- |
-| `app/` | Splyra 主模块 Android 工程：Compose 客户端界面 (`app/src/main/java/.../ui/`) + Zig & LuaJIT 原生引擎 (`app/src/main/native/`) |
-| `stub/` | 供 `./splyra build` 封装独立模块 APK 使用的极简壳工程 |
-| `splyra` | 单文件 Python CLI（项目打包、推送、REPL、eval、独立 APK 重打包与签名） |
-| `lua-stubs/` | 面向 LuaLS（VS Code / Neovim / IDEA）的完整类型存根配置 |
-| `examples/` | 涵盖 Java Hook、Native、IL2CPP、DexKit 与 Ui 的示例与探针脚本 |
-| `tests/` | CLI 与打包回归测试 (`python3 tests/test_splyra_cli.py`) |
-| `doc/` | 完整中文 API 手册 (`api.md`)、发版指南 (`RELEASING.md`) 与 AI Skill (`splyra-hook/`) |
+| `app/` | Main Android module: Jetpack Compose client UI (`app/src/main/java/.../ui/`) + Zig & LuaJIT native engine (`app/src/main/native/`) |
+| `stub/` | Minimal host stub APK repackaged by `./splyra build` into standalone Xposed modules |
+| `splyra` / `splyra.bat` | Zero-dependency Python 3 CLI + Windows launcher (packaging, 3-tier delivery, soft-pause, REPL, `eval`, standalone APK builder) |
+| `lua-stubs/` | Full LuaLS type definitions for VS Code / Neovim / IDEA / in-app Sora autocomplete |
+| `examples/` | Reference hooks and probe scripts covering `Java`, `Native`, `Il2Cpp`, `Dex`, and `Ui` |
+| `scripts/` | Build & contributor automation ([sync_contributors.py](scripts/sync_contributors.py), [manual_contributors.json](scripts/manual_contributors.json)) |
+| `tests/` | Unit & packaging regression suite (`python3 tests/test_splyra_cli.py`) |
+| `doc/` | Complete API manual ([api.md](doc/api.md)), release guide ([RELEASING.md](doc/RELEASING.md)), and AI Skill ([splyra-hook/](doc/splyra-hook/)) |
 
 ---
 
-## 从源码构建
+## Build from Source
 
-前置依赖：JDK 21+、Android SDK（含 NDK r28+ 与 build-tools）、Zig（0.17+）以及交叉编译好的 LuaJIT 静态库。
+Prerequisites: **JDK 21+**, **Android SDK** (NDK r28+ & build-tools), **Zig (0.17+)**, and prebuilt LuaJIT static libraries.
 
 ```bash
-# 1. 编译 4 架构 libluajit.a（需要设置 ANDROID_NDK_HOME 或 ANDROID_HOME）
+# 1. Cross-compile LuaJIT static libraries for all 4 ABIs (requires ANDROID_NDK_HOME or ANDROID_HOME)
 ./app/src/main/native/tool/build_luajit.sh all
 
-# 2. 构建调试版 APK
-./gradlew :app:assembleDebug
+# 2. Build debug APK & standalone stub shell
+./gradlew :app:assembleDebug :stub:buildStub
 
-# 3. 构建发布版 APK / Stub 壳 / LuaLS 存根包 / AI Skill（release 需配置 keystore.properties）
+# 3. Optional: refresh GitHub & manual contributors (supports GITHUB_TOKEN + scripts/manual_contributors.json)
+./gradlew :app:refreshContributors
+
+# 4. Build release APK / Stub / LuaLS stubs / AI Skill (requires keystore.properties)
 cp keystore.properties.example keystore.properties
 ./gradlew release buildStub packageLuaStubs packageSkill
 
-# 4. 运行 CLI 与打包自测
+# 5. Run CLI & packaging regression tests
 python3 tests/test_splyra_cli.py
 ```
 
-详细版本推导规则、签名配置与 GitHub Actions 多前缀 Tag 发布流程见 [doc/RELEASING.md](doc/RELEASING.md)。
+Non-code contributors (QA testers, bug reporters, community helpers) can be added to [scripts/manual_contributors.json](scripts/manual_contributors.json) and synced into the in-app **About → Contributors** wall with `python3 scripts/sync_contributors.py --git-fallback` or `./gradlew :app:refreshContributors`. See [doc/RELEASING.md](doc/RELEASING.md) for signing and CI tag workflows.
 
 ---
 
-## 开源协议与豁免声明
+## License & Exception
 
-- **引擎核心与模块应用（`app/`、`stub/`）**：基于 **GNU GPL-3.0** 开源（见 [LICENSE](LICENSE)）。
-- **脚本与独立打包豁免（GPL-3.0 Section 7 Exception）**：使用 Splyra 编写的**用户 Lua 脚本、`.luac` 字节码、`.sly` 项目包，以及未修改核心引擎源码而通过 `splyra build` 封装的独立模块 APK**，均**不受 GPL 传染限制**，作者可自由闭源或选择任意协议分发（完整条款见 [LICENSE-EXCEPTION.md](LICENSE-EXCEPTION.md)）。
-- **工具链与示例（`splyra` CLI、`lua-stubs/`、`examples/`）**：基于宽松的 **MIT** 协议授权。
-- **第三方依赖声明**：LibXposed (`Apache-2.0`)、LuaJIT (`MIT`)、DexKit (`LGPL-3.0`)、Miuix / Kyant / AboutLibraries (`Apache-2.0`)、AndroidX & Compose (`Apache-2.0`)、Sora Editor (`LGPL-2.1`) 等归属详见 [NOTICE](NOTICE)。
+- **Engine Core & Module App (`app/`, `stub/`)**: Licensed under **GNU GPL-3.0** ([LICENSE](LICENSE)).
+- **Scripts & Standalone Packaging Exception (GPL-3.0 Section 7)**: User-written Lua scripts, `.luac` bytecode, `.sly` bundles, and standalone Xposed APKs packaged via `./splyra build` without modifying Splyra's core engine are **exempt from GPL copyleft propagation** and may be distributed under any license or kept closed-source ([LICENSE-EXCEPTION.md](LICENSE-EXCEPTION.md)).
+- **Toolchain & Examples (`splyra` CLI, `lua-stubs/`, `examples/`)**: Licensed under the **MIT License**.
+- **Third-Party Notices**: LibXposed (`Apache-2.0`), LuaJIT (`MIT`), DexKit (`LGPL-3.0`), Miuix / Kyant / AboutLibraries / Duck-Detector-Refactoring (`Apache-2.0`), Sora Editor (`LGPL-2.1`), JetBrains Mono (`OFL-1.1`), Devicon (`MIT`) — see [NOTICE](NOTICE).
 
 ---
 
-## 免责声明
+## Disclaimer
 
-本项目仅用于**合法的安全研究、授权渗透测试、逆向教学与正向 Android 模块开发**。请勿将本工具用于任何未经授权的软件破解、恶意注入或违反当地法律法规的场景；使用本工具产生的一切后果由使用者自行承担。
+This project is intended strictly for **authorized security research, reverse-engineering education, and legitimate Android development**. Do not use Splyra for unauthorized cracking, malicious injection, or any activity that violates applicable laws or terms of service. All responsibility for use rests solely with the user.

@@ -40,3 +40,19 @@ This project incorporates or dynamically links the following open-source compone
    License: Apache License, Version 2.0
    Usage:   客户端「开源许可」页面自动汇总第三方依赖清单
    Source:  https://github.com/mikepenz/AboutLibraries
+
+9. Duck-Detector-Refactoring (Copyright 2026 Duck Apps Contributor / Eltavine)
+   License: Apache License, Version 2.0
+   Usage:   About screen interactive Contributor Wall geometry, spring/decay motion,
+            and edge-fade shader modifiers
+   Source:  https://github.com/eltavine/Duck-Detector-Refactoring
+
+10. JetBrains Mono (app/src/main/assets/fonts/JetBrainsMono-Regular.ttf)
+    License: SIL Open Font License 1.1
+    Usage:   Monospace editor & log viewer font
+    Source:  https://www.jetbrains.com/lp/mono/
+
+11. Devicon (svg path definitions in FileTypeIcons.kt)
+    License: MIT License
+    Usage:   Programming language file-type icons in the code editor file tree & tabs
+    Source:  https://devicon.dev/

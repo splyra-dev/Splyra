@@ -1215,6 +1215,39 @@ class SplyraCliTests(unittest.TestCase):
             splyra.clear_media_pkg_dir("com.media.app")
         self.assertTrue(any(".disabled" in arg for c in calls for arg in c))
 
+    def test_windows_cli_compatibility(self):
+        repo_root = os.path.dirname(SPLYRA_PATH)
+        bat_path = os.path.join(repo_root, "splyra.bat")
+        self.assertTrue(os.path.isfile(bat_path), "repo root must ship splyra.bat for Windows users")
+        with open(bat_path, "r", encoding="utf-8") as bf:
+            bat_text = bf.read()
+        self.assertIn("goto :use_py", bat_text)
+        self.assertNotIn("exit /b %ERRORLEVEL%)", bat_text)
+
+        # run_argv explicitly passes utf-8 + errors=replace to avoid Windows GBK crashes
+        with patch.object(splyra.subprocess, "run") as mock_run:
+            mock_run.return_value = argparse.Namespace(returncode=0, stdout="中文🚀\n", stderr="")
+            out, _ = splyra.run_argv(["adb", "version"])
+            self.assertEqual(out, "中文🚀")
+            kwargs = mock_run.call_args.kwargs
+            self.assertEqual(kwargs.get("encoding"), "utf-8")
+            self.assertEqual(kwargs.get("errors"), "replace")
+
+        # _find_android_build_tool discovers .exe / .bat under LOCALAPPDATA without +x bits
+        with tempfile.TemporaryDirectory() as tmpd:
+            bt_dir = os.path.join(tmpd, "Android", "Sdk", "build-tools", "37.0.0")
+            os.makedirs(bt_dir, exist_ok=True)
+            zipalign_exe = os.path.join(bt_dir, "zipalign.exe")
+            apksigner_bat = os.path.join(bt_dir, "apksigner.bat")
+            for p in (zipalign_exe, apksigner_bat):
+                with open(p, "w", encoding="utf-8") as fp:
+                    fp.write("echo stub\n")
+            env_patch = {"LOCALAPPDATA": tmpd, "ANDROID_HOME": "", "ANDROID_SDK_ROOT": ""}
+            with patch.dict(os.environ, env_patch, clear=False), \
+                 patch.object(splyra.shutil, "which", return_value=None):
+                self.assertEqual(splyra._find_android_build_tool("zipalign", is_windows=True), zipalign_exe)
+                self.assertEqual(splyra._find_android_build_tool("apksigner", is_windows=True), apksigner_bat)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

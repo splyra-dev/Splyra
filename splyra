@@ -25,7 +25,7 @@ import zipfile
 from datetime import datetime
 from collections import deque
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 MODULE_PKG = "com.kulipai.splyra"
 RECEIVER = f"{MODULE_PKG}/.cli.CliReceiver"
@@ -162,6 +162,41 @@ def abort_cli(msg, exit_code=1):
 
 # ==================== 安全命令执行层（禁用 shell=True） ====================
 
+def _cli_base_dir():
+    anchor = sys.executable if getattr(sys, "frozen", False) else __file__
+    return os.path.dirname(os.path.abspath(anchor))
+
+
+def _configure_console():
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    if os.name == "nt":
+        enabled = False
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            enable_vt = 0x0004
+            for std_handle in (-11, -12):  # STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+                handle = kernel32.GetStdHandle(std_handle)
+                if handle and handle != -1:
+                    mode = ctypes.c_uint32()
+                    if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                        if kernel32.SetConsoleMode(handle, mode.value | enable_vt):
+                            enabled = True
+        except Exception:
+            enabled = False
+        if not enabled:
+            try:
+                os.system("")
+            except Exception:
+                pass
+
+
 def run_argv(argv, capture=True, check=True, timeout=None):
     try:
         if capture:
@@ -169,6 +204,8 @@ def run_argv(argv, capture=True, check=True, timeout=None):
                 list(argv),
                 shell=False,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=timeout,
@@ -987,6 +1024,8 @@ def compile_lua_to_luac(src_path, dst_path, arch="64", keep_debug=False):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         if res.returncode != 0:
             # 兼容不支持 -X 参数的旧版 LuaJIT
@@ -995,6 +1034,8 @@ def compile_lua_to_luac(src_path, dst_path, arch="64", keep_debug=False):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
     else:
         res = subprocess.run(
@@ -1002,6 +1043,8 @@ def compile_lua_to_luac(src_path, dst_path, arch="64", keep_debug=False):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
 
     if res.returncode != 0:
@@ -1887,14 +1930,24 @@ def detect_project_uses_dexkit(project_dir):
     return False
 
 
-def _find_android_build_tool(name):
-    on_path = shutil.which(name)
-    if on_path:
-        return on_path
+def _find_android_build_tool(name, is_windows=None):
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if win:
+        cand_names = [f"{name}.exe", f"{name}.bat", f"{name}.cmd", name]
+    else:
+        cand_names = [name]
+
+    for cname in cand_names:
+        on_path = shutil.which(cname)
+        if on_path:
+            return on_path
+
     sdk_roots = [
         os.environ.get("ANDROID_HOME"),
         os.environ.get("ANDROID_SDK_ROOT"),
+        os.path.join(os.environ["LOCALAPPDATA"], "Android", "Sdk") if os.environ.get("LOCALAPPDATA") else None,
         os.path.expanduser("~/Android/Sdk"),
+        os.path.expanduser("~/Library/Android/sdk"),
     ]
     for sdk in sdk_roots:
         if not sdk:
@@ -1903,14 +1956,20 @@ def _find_android_build_tool(name):
         if not os.path.isdir(bt_root):
             continue
         for ver in sorted(os.listdir(bt_root), reverse=True):
-            cand = os.path.join(bt_root, ver, name)
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                return cand
+            ver_dir = os.path.join(bt_root, ver)
+            if not os.path.isdir(ver_dir):
+                continue
+            for cname in cand_names:
+                cand = os.path.join(ver_dir, cname)
+                if not os.path.isfile(cand):
+                    continue
+                if win or os.access(cand, os.X_OK):
+                    return cand
     return None
 
 
 def resolve_stub_apk(explicit_path=None, project_dir=None):
-    cli_dir = os.path.dirname(os.path.abspath(__file__))
+    cli_dir = _cli_base_dir()
     candidates = []
     if explicit_path:
         candidates.append(explicit_path)
@@ -2021,7 +2080,7 @@ def _ensure_splyra_debug_keystore():
                 "-keyalg", "RSA", "-keysize", "2048", "-validity", "3650",
                 "-dname", "CN=Splyra Debug,O=Splyra",
             ],
-            capture_output=True, text=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         if proc.returncode != 0:
             abort_cli(f"生成调试 keystore 失败:\n{proc.stderr or proc.stdout}")
@@ -2073,7 +2132,7 @@ def resolve_signing_config(args, project_dir, manifest=None):
         return _parse_keystore_properties(proj_props)
 
     # Tier 3: ~/.splyra/keystore.properties -> 仓库根 keystore.properties
-    cli_dir = os.path.dirname(os.path.abspath(__file__))
+    cli_dir = _cli_base_dir()
     user_ks = os.path.expanduser("~/.splyra/keystore.properties")
     if os.path.isfile(user_ks):
         return _parse_keystore_properties(user_ks)
@@ -2419,9 +2478,9 @@ def build_standalone_apk(project_dir, args):
                 out_zf.writestr(zi, payload)
 
         # 16KB 页对齐（兼容 Android 15/16）
-        proc_align = subprocess.run([zipalign_bin, "-P", "16", "-f", "4", unaligned_apk, aligned_apk], capture_output=True, text=True)
+        proc_align = subprocess.run([zipalign_bin, "-P", "16", "-f", "4", unaligned_apk, aligned_apk], capture_output=True, text=True, encoding="utf-8", errors="replace")
         if proc_align.returncode != 0:
-            proc_align = subprocess.run([zipalign_bin, "-p", "-f", "4", unaligned_apk, aligned_apk], capture_output=True, text=True)
+            proc_align = subprocess.run([zipalign_bin, "-p", "-f", "4", unaligned_apk, aligned_apk], capture_output=True, text=True, encoding="utf-8", errors="replace")
         if proc_align.returncode != 0:
             abort_cli(f"zipalign 失败:\n{proc_align.stderr or proc_align.stdout}")
 
@@ -2440,14 +2499,14 @@ def build_standalone_apk(project_dir, args):
                     aligned_apk,
                 ],
                 input=f"{signing_cfg['storePassword']}\n{signing_cfg['keyPassword']}\n",
-                capture_output=True, text=True,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             if proc_sign.returncode != 0:
                 abort_cli(f"apksigner 签名失败:\n{proc_sign.stderr or proc_sign.stdout}")
 
             proc_verify = subprocess.run(
                 [apksigner_bin, "verify", "--print-certs", final_apk],
-                capture_output=True, text=True,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             if proc_verify.returncode != 0:
                 abort_cli(f"apksigner 校验失败:\n{proc_verify.stderr or proc_verify.stdout}")
@@ -2482,7 +2541,7 @@ def build_standalone_apk(project_dir, args):
     if getattr(args, "install", False):
         ensure_device()
         log_info(f"正在安装模块 APK -> {final_apk}")
-        res_ins = subprocess.run(adb_prefix() + ["install", "-r", final_apk], capture_output=True, text=True)
+        res_ins = subprocess.run(adb_prefix() + ["install", "-r", final_apk], capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res_ins.returncode != 0:
             abort_cli(f"adb install 失败:\n{res_ins.stderr or res_ins.stdout}")
         log_success(f"安装成功: {app_id}")
@@ -2679,7 +2738,7 @@ def cmd_log(args, proc=None):
             "按 Ctrl+C 退出；查看历史会话日志文件请用 `./splyra logs`"
         )
         proc = subprocess.Popen(
-            build_logcat_cmd(tags), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            build_logcat_cmd(tags), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace"
         )
 
     try:
@@ -2745,7 +2804,7 @@ def cmd_run(args):
     proc = None
     if not args.no_log:
         proc = subprocess.Popen(
-            build_logcat_cmd(tags), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            build_logcat_cmd(tags), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace"
         )
 
     log_info(f"正在拉起目标应用: {pkg}")
@@ -3025,6 +3084,8 @@ def cmd_repl(args):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
 
         def _log_reader():
@@ -3946,6 +4007,7 @@ def cmd_doctor(args):
 # ==================== 主入口 ====================
 
 def main():
+    _configure_console()
     parser = argparse.ArgumentParser(
         prog="splyra",
         description=f"{Color.BOLD}Splyra CLI{Color.RESET} - Android Native + LuaJIT 动态 Hook & 交互式调试工具",
