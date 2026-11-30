@@ -552,7 +552,7 @@ class SplyraCliTests(unittest.TestCase):
         # 2. Automatic fallback RemoteFile UNSUPPORTED -> Tier 2 Android/media
         with tempfile.TemporaryDirectory() as tmpd:
             s_path = os.path.join(tmpd, "hook.lua")
-            with open(s_path, "w", encoding="utf-8") as f:
+            with open(s_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write("print('hi')\n")
             media_calls = []
             with patch.object(splyra, "push_via_remote_file", return_value=(False, "UNSUPPORTED: no PROP_CAP_REMOTE")), \
@@ -591,7 +591,7 @@ class SplyraCliTests(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmpd:
             s_path = os.path.join(tmpd, "hook.lua")
-            with open(s_path, "w", encoding="utf-8") as f:
+            with open(s_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write("print('media')\n")
 
             media_calls = []
