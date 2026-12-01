@@ -19,6 +19,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -36,8 +37,12 @@ import androidx.compose.ui.unit.dp
 import com.kulipai.splyra.R
 import com.kulipai.splyra.app.App
 import com.kulipai.splyra.storage.MediaSafStorage
+import com.kulipai.splyra.ui.components.GlassMenuState
+import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.MiuixOverlaySlideContainer
 import com.kulipai.splyra.ui.components.SplyraLiquidBottomBar
+import com.kulipai.splyra.ui.components.SplyraToastHost
+import com.kulipai.splyra.ui.components.rememberSplyraToastState
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
 import com.kulipai.splyra.ui.editor.SoraTextMateManager
 import com.kulipai.splyra.ui.editor.SplyraLuaCompletionCatalog
@@ -91,6 +96,7 @@ fun SplyraAppShell(
     var editingProjectId by rememberSaveable { mutableStateOf<String?>(null) }
     var activeLogTarget by remember { mutableStateOf<LogViewerTarget?>(null) }
     var showAboutScreen by rememberSaveable { mutableStateOf(false) }
+    val toastState = rememberSplyraToastState()
 
     // Pre-warm Sora TextMate grammars, font, and Lua stubs off the UI thread so editor slide-in never drops frames
     LaunchedEffect(Unit) {
@@ -121,13 +127,19 @@ fun SplyraAppShell(
             val uri = result.data?.data
             if (uri != null && MediaSafStorage.saveGrantedTree(context, uri)) {
                 mediaTreeUri = MediaSafStorage.getAuthorizedTreeUri(context)
-                safMessage = context.getString(R.string.shell_saf_saved)
+                val msg = context.getString(R.string.shell_saf_saved)
+                safMessage = msg
+                toastState.success(msg)
                 logsRefreshTick++
             } else {
-                safMessage = context.getString(R.string.shell_saf_save_failed)
+                val msg = context.getString(R.string.shell_saf_save_failed)
+                safMessage = msg
+                toastState.error(msg)
             }
         } else {
-            safMessage = context.getString(R.string.shell_saf_cancelled)
+            val msg = context.getString(R.string.shell_saf_cancelled)
+            safMessage = msg
+            toastState.info(msg)
         }
     }
 
@@ -143,165 +155,175 @@ fun SplyraAppShell(
         else -> null
     }
 
-    MiuixOverlaySlideContainer(
-        activeOverlay = activeOverlay,
-        modifier = Modifier.background(surfaceColor),
-        backgroundContent = {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(surfaceColor),
-            ) {
-                // Sibling 1: Full-viewport opaque pager recorded by bottomBarBackdrop
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .kyantLayerBackdrop(bottomBarBackdrop)
-                        .background(surfaceColor),
-                ) {
-                    HorizontalPager(
-                        state = pagerState,
-                        beyondViewportPageCount = (tabs.size - 1).coerceAtLeast(1),
-                        overscrollEffect = null,
-                        userScrollEnabled = false,
-                        flingBehavior = PagerDefaults.flingBehavior(
-                            state = pagerState,
-                            snapAnimationSpec = spring(dampingRatio = 1f, stiffness = 380f),
-                        ),
-                        modifier = Modifier.fillMaxSize(),
-                    ) { pageIndex ->
-                        val isPageActive = activeOverlay == null && pagerState.currentPage == pageIndex
-                        when (tabs[pageIndex]) {
-                            SplyraTab.HOME -> HomeScreen(
-                                lsposedService = lsposedService,
-                                mediaTreeUri = mediaTreeUri,
-                                safMessage = safMessage,
-                                nativeBanner = nativeBanner,
-                                refreshTick = refreshTick,
-                                bottomBarClearance = bottomBarClearance,
-                                isPageActive = isPageActive,
-                                onRefresh = {
-                                    lsposedService = App.mService
-                                    mediaTreeUri = MediaSafStorage.getAuthorizedTreeUri(context)
-                                    refreshTick++
-                                },
-                                onAuthorizeMedia = {
-                                    mediaLauncher.launch(MediaSafStorage.buildMediaTreeIntent())
-                                },
-                                onClearMediaAuth = {
-                                    MediaSafStorage.clearAuthorization(context)
-                                    mediaTreeUri = null
-                                    safMessage = context.getString(R.string.shell_saf_cleared)
-                                    logsRefreshTick++
-                                },
-                            )
+    CompositionLocalProvider(LocalSplyraToast provides toastState) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            MiuixOverlaySlideContainer(
+                activeOverlay = activeOverlay,
+                modifier = Modifier.background(surfaceColor),
+                backgroundContent = {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(surfaceColor),
+                    ) {
+                        // Sibling 1: Full-viewport opaque pager recorded by bottomBarBackdrop
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .kyantLayerBackdrop(bottomBarBackdrop)
+                                .background(surfaceColor),
+                        ) {
+                            HorizontalPager(
+                                state = pagerState,
+                                beyondViewportPageCount = (tabs.size - 1).coerceAtLeast(1),
+                                overscrollEffect = null,
+                                userScrollEnabled = false,
+                                flingBehavior = PagerDefaults.flingBehavior(
+                                    state = pagerState,
+                                    snapAnimationSpec = spring(dampingRatio = 1f, stiffness = 380f),
+                                ),
+                                modifier = Modifier.fillMaxSize(),
+                            ) { pageIndex ->
+                                val isPageActive = activeOverlay == null && pagerState.currentPage == pageIndex
+                                when (tabs[pageIndex]) {
+                                    SplyraTab.HOME -> HomeScreen(
+                                        lsposedService = lsposedService,
+                                        mediaTreeUri = mediaTreeUri,
+                                        safMessage = safMessage,
+                                        nativeBanner = nativeBanner,
+                                        refreshTick = refreshTick,
+                                        bottomBarClearance = bottomBarClearance,
+                                        isPageActive = isPageActive,
+                                        onRefresh = {
+                                            lsposedService = App.mService
+                                            mediaTreeUri = MediaSafStorage.getAuthorizedTreeUri(context)
+                                            refreshTick++
+                                        },
+                                        onAuthorizeMedia = {
+                                            mediaLauncher.launch(MediaSafStorage.buildMediaTreeIntent())
+                                        },
+                                        onClearMediaAuth = {
+                                            MediaSafStorage.clearAuthorization(context)
+                                            mediaTreeUri = null
+                                            val msg = context.getString(R.string.shell_saf_cleared)
+                                            safMessage = msg
+                                            toastState.info(msg)
+                                            logsRefreshTick++
+                                        },
+                                    )
 
-                            SplyraTab.PROJECTS -> ProjectsScreen(
-                                lsposedService = lsposedService,
-                                mediaTreeUri = mediaTreeUri,
-                                bottomBarClearance = bottomBarClearance,
-                                refreshTick = projectsRefreshTick,
-                                isPageActive = isPageActive,
-                                onOpenProject = { project ->
-                                    editingProjectId = project.id
-                                },
-                            )
+                                    SplyraTab.PROJECTS -> ProjectsScreen(
+                                        lsposedService = lsposedService,
+                                        mediaTreeUri = mediaTreeUri,
+                                        bottomBarClearance = bottomBarClearance,
+                                        refreshTick = projectsRefreshTick,
+                                        isPageActive = isPageActive,
+                                        onOpenProject = { project ->
+                                            editingProjectId = project.id
+                                        },
+                                    )
 
-                            SplyraTab.REPO -> Unit
+                                    SplyraTab.REPO -> Unit
 
-                            SplyraTab.LOGS -> LogsScreen(
-                                mediaTreeUri = mediaTreeUri,
-                                refreshTick = logsRefreshTick,
-                                bottomBarClearance = bottomBarClearance,
-                                isPageActive = isPageActive,
-                                onAuthorizeMedia = {
-                                    mediaLauncher.launch(MediaSafStorage.buildMediaTreeIntent())
-                                },
-                                onOpenLog = { entry ->
-                                    activeLogTarget = LogViewerTarget.SessionFile(entry)
-                                },
-                                onOpenLogcat = {
-                                    activeLogTarget = LogViewerTarget.AppLogcat
-                                },
-                            )
+                                    SplyraTab.LOGS -> LogsScreen(
+                                        mediaTreeUri = mediaTreeUri,
+                                        refreshTick = logsRefreshTick,
+                                        bottomBarClearance = bottomBarClearance,
+                                        isPageActive = isPageActive,
+                                        onAuthorizeMedia = {
+                                            mediaLauncher.launch(MediaSafStorage.buildMediaTreeIntent())
+                                        },
+                                        onOpenLog = { entry ->
+                                            activeLogTarget = LogViewerTarget.SessionFile(entry)
+                                        },
+                                        onOpenLogcat = {
+                                            activeLogTarget = LogViewerTarget.AppLogcat
+                                        },
+                                    )
 
-                            SplyraTab.SETTINGS -> SettingsScreen(
-                                mediaTreeUri = mediaTreeUri,
-                                bottomBarClearance = bottomBarClearance,
-                                isPageActive = isPageActive,
-                                onAuthorizeMedia = {
-                                    mediaLauncher.launch(MediaSafStorage.buildMediaTreeIntent())
-                                },
-                                onClearMediaAuth = {
-                                    MediaSafStorage.clearAuthorization(context)
-                                    mediaTreeUri = null
-                                    safMessage = context.getString(R.string.shell_saf_cleared)
-                                    logsRefreshTick++
-                                },
-                                onBackupRestored = {
-                                    projectsRefreshTick++
-                                    logsRefreshTick++
-                                    refreshTick++
-                                },
-                                onOpenAbout = {
-                                    showAboutScreen = true
-                                },
-                            )
-                        }
-                    }
-                }
-
-                // Sibling 2: Floating Liquid Glass navigation bar sampled strictly from Sibling 1
-                SplyraLiquidBottomBar(
-                    tabs = tabs,
-                    selectedIndex = pagerState.targetPage.coerceIn(0, tabs.lastIndex),
-                    onSelectIndex = { targetIdx ->
-                        if (targetIdx in tabs.indices) {
-                            scope.launch {
-                                pagerState.animateScrollToPage(
-                                    page = targetIdx,
-                                    animationSpec = spring(dampingRatio = 1f, stiffness = 380f),
-                                )
+                                    SplyraTab.SETTINGS -> SettingsScreen(
+                                        mediaTreeUri = mediaTreeUri,
+                                        bottomBarClearance = bottomBarClearance,
+                                        isPageActive = isPageActive,
+                                        onAuthorizeMedia = {
+                                            mediaLauncher.launch(MediaSafStorage.buildMediaTreeIntent())
+                                        },
+                                        onClearMediaAuth = {
+                                            MediaSafStorage.clearAuthorization(context)
+                                            mediaTreeUri = null
+                                            val msg = context.getString(R.string.shell_saf_cleared)
+                                            safMessage = msg
+                                            toastState.info(msg)
+                                            logsRefreshTick++
+                                        },
+                                        onBackupRestored = {
+                                            projectsRefreshTick++
+                                            logsRefreshTick++
+                                            refreshTick++
+                                        },
+                                        onOpenAbout = {
+                                            showAboutScreen = true
+                                        },
+                                    )
+                                }
                             }
                         }
-                    },
-                    backdrop = bottomBarBackdrop,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
-                )
-            }
-        },
-        overlayContent = { route ->
-            when (route) {
-                is SplyraOverlayRoute.Editor -> ProjectEditorScreen(
-                    projectId = route.projectId,
-                    lsposedService = lsposedService,
-                    onBack = {
-                        editingProjectId = null
-                        projectsRefreshTick++
-                    },
-                )
 
-                is SplyraOverlayRoute.LogViewer -> LogViewerScreen(
-                    target = route.target,
-                    onBack = {
-                        activeLogTarget = null
-                    },
-                    onLogDeleted = {
-                        activeLogTarget = null
-                        logsRefreshTick++
-                    },
-                )
+                        // Sibling 2: Floating Liquid Glass navigation bar sampled strictly from Sibling 1
+                        SplyraLiquidBottomBar(
+                            tabs = tabs,
+                            selectedIndex = pagerState.targetPage.coerceIn(0, tabs.lastIndex),
+                            onSelectIndex = { targetIdx ->
+                                if (targetIdx in tabs.indices) {
+                                    scope.launch {
+                                        pagerState.animateScrollToPage(
+                                            page = targetIdx,
+                                            animationSpec = spring(dampingRatio = 1f, stiffness = 380f),
+                                        )
+                                    }
+                                }
+                            },
+                            backdrop = bottomBarBackdrop,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(horizontal = 20.dp, vertical = 12.dp),
+                        )
+                    }
+                },
+                overlayContent = { route ->
+                    when (route) {
+                        is SplyraOverlayRoute.Editor -> ProjectEditorScreen(
+                            projectId = route.projectId,
+                            lsposedService = lsposedService,
+                            onBack = {
+                                editingProjectId = null
+                                projectsRefreshTick++
+                            },
+                        )
 
-                SplyraOverlayRoute.About -> AboutScreen(
-                    nativeBanner = nativeBanner,
-                    onBack = { showAboutScreen = false },
-                )
-            }
-        },
-    )
+                        is SplyraOverlayRoute.LogViewer -> LogViewerScreen(
+                            target = route.target,
+                            onBack = {
+                                activeLogTarget = null
+                            },
+                            onLogDeleted = {
+                                activeLogTarget = null
+                                logsRefreshTick++
+                            },
+                        )
+
+                        SplyraOverlayRoute.About -> AboutScreen(
+                            nativeBanner = nativeBanner,
+                            onBack = { showAboutScreen = false },
+                        )
+                    }
+                },
+            )
+
+            SplyraToastHost(state = toastState)
+        }
+    }
 }
 
 @Composable
@@ -364,12 +386,20 @@ internal fun SplyraTopBarActionButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    hidden: Boolean = false,
+    visibleAlpha: Float = 1f,
+    pressSlideMenuState: GlassMenuState? = null,
+    onPressOpenMenu: (() -> Unit)? = null,
 ) {
     val iconColor = MiuixTheme.colorScheme.onSurface
     LiquidIconButton(
         onClick = onClick,
         backdrop = backdrop,
         enabled = enabled,
+        hidden = hidden,
+        visibleAlpha = visibleAlpha,
+        pressSlideMenuState = pressSlideMenuState,
+        onPressOpenMenu = onPressOpenMenu,
         modifier = modifier,
     ) {
         Icon(

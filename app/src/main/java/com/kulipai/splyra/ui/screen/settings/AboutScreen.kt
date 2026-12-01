@@ -81,9 +81,12 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.getSystemService
 import com.kulipai.splyra.BuildConfig
 import com.kulipai.splyra.R
+import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.MiuixOverlaySlideContainer
 import com.kulipai.splyra.ui.components.contributors.ContributorsCard
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
+import com.kulipai.splyra.ui.components.motion.SplyraBlurText
+import com.kulipai.splyra.ui.components.motion.SplyraBlurTransitions
 import com.kulipai.splyra.ui.theme.LocalSplyraDarkTheme
 import com.kulipai.splyra.ui.theme.SplyraLogoPink
 import com.kulipai.splyra.ui.theme.SplyraLogoPlum
@@ -157,7 +160,7 @@ private fun AboutMainContent(
     val colors = MiuixTheme.colorScheme
     val isDark = LocalSplyraDarkTheme.current
 
-    var statusBanner by remember { mutableStateOf<String?>(null) }
+    val toast = LocalSplyraToast.current
 
     // Original Easter Egg state: JIT Overclock & 3D Interactive Prism Logo
     var tapCount by remember { mutableIntStateOf(0) }
@@ -170,13 +173,6 @@ private fun AboutMainContent(
     val rotYAnim = remember { Animatable(0f) }
     var targetRotX by remember { mutableFloatStateOf(0f) }
     var targetRotY by remember { mutableFloatStateOf(0f) }
-
-    LaunchedEffect(statusBanner) {
-        if (!statusBanner.isNullOrBlank()) {
-            delay(2600L)
-            statusBanner = null
-        }
-    }
 
     BackHandler(enabled = enableBackHandler) {
         onBack()
@@ -450,12 +446,13 @@ private fun AboutMainContent(
                             }
 
                             AnimatedVisibility(visible = !consoleLine.isNullOrBlank()) {
-                                Text(
+                                SplyraBlurText(
                                     text = consoleLine.orEmpty(),
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 11.sp,
                                     color = colors.primary,
-                                    textAlign = TextAlign.Center,
+                                    transition = SplyraBlurTransitions.Replace,
+                                    contentAlignment = Alignment.Center,
                                 )
                             }
                         }
@@ -478,7 +475,7 @@ private fun AboutMainContent(
                                 val cb = context.getSystemService<ClipboardManager>()
                                 val diag = "Splyra $versionInfo\n$nativeBanner\n$deviceInfo"
                                 cb?.setPrimaryClip(ClipData.newPlainText("splyra_version", diag))
-                                statusBanner = context.getString(R.string.about_version_copied)
+                                toast.success(context.getString(R.string.about_version_copied))
                             },
                         )
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
@@ -535,43 +532,6 @@ private fun AboutMainContent(
                         )
                     }
                 }
-            }
-        }
-
-        AnimatedVisibility(
-            visible = !statusBanner.isNullOrBlank(),
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(colors.primaryContainer.copy(alpha = 0.94f))
-                    .clickable { statusBanner = null }
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = statusBanner.orEmpty(),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.onPrimaryContainer,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Icon(
-                    imageVector = MiuixIcons.Basic.Close,
-                    contentDescription = stringResource(R.string.action_close),
-                    modifier = Modifier.size(16.dp),
-                    tint = colors.onPrimaryContainer,
-                )
             }
         }
     }

@@ -80,8 +80,13 @@ import com.kulipai.splyra.logs.LogRepository
 import com.kulipai.splyra.logs.ParsedLogLine
 import com.kulipai.splyra.logs.SessionLogEntry
 import com.kulipai.splyra.ui.components.GlassMenuItem
+import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
+import com.kulipai.splyra.ui.components.glassMenuAnchorTarget
+import com.kulipai.splyra.ui.components.liquid.LiquidButtonGroup
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
+import com.kulipai.splyra.ui.components.motion.SplyraBlurText
+import com.kulipai.splyra.ui.components.motion.SplyraBlurTransitions
 import com.kulipai.splyra.ui.components.rememberGlassMenuState
 import com.kulipai.splyra.ui.theme.LocalSplyraDarkTheme
 import com.kyant.backdrop.backdrops.layerBackdrop as kyantLayerBackdrop
@@ -165,7 +170,7 @@ fun LogViewerScreen(
     var freeSelectDialogText by remember { mutableStateOf<String?>(null) }
 
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
+    val toast = LocalSplyraToast.current
 
     val listState = rememberLazyListState()
     val menuState = rememberGlassMenuState()
@@ -195,13 +200,6 @@ fun LogViewerScreen(
         }
         contentResult = loaded
         isLoading = false
-    }
-
-    LaunchedEffect(statusBanner) {
-        if (!statusBanner.isNullOrBlank()) {
-            delay(2600L)
-            statusBanner = null
-        }
     }
 
     BackHandler {
@@ -258,7 +256,7 @@ fun LogViewerScreen(
     fun copyText(label: String, text: String, bannerMsg: String) {
         val cb = context.getSystemService<ClipboardManager>()
         cb?.setPrimaryClip(ClipData.newPlainText(label, text))
-        statusBanner = bannerMsg
+        toast.success(bannerMsg)
     }
 
     fun shareCurrentLog() {
@@ -284,7 +282,7 @@ fun LogViewerScreen(
                 }
                 context.startActivity(Intent.createChooser(intent, context.getString(R.string.viewer_share_chooser)))
             }.onFailure { err ->
-                statusBanner = context.getString(R.string.viewer_share_failed, err.message ?: err.javaClass.simpleName)
+                toast.error(context.getString(R.string.viewer_share_failed, err.message ?: err.javaClass.simpleName))
             }
         }
     }
@@ -349,59 +347,70 @@ fun LogViewerScreen(
                             .weight(1f)
                             .padding(horizontal = 6.dp),
                     ) {
-                        Text(
+                        SplyraBlurText(
                             text = titleText,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = colors.onSurfaceContainer,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            transition = SplyraBlurTransitions.Subtle,
+                            contentAlignment = Alignment.CenterStart,
                         )
-                        Text(
+                        SplyraBlurText(
                             text = subtitleText,
                             fontSize = 11.sp,
                             color = colors.onSurfaceVariantSummary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            transition = SplyraBlurTransitions.Subtle,
+                            contentAlignment = Alignment.CenterStart,
                         )
                     }
 
-                    LiquidIconButton(
-                        onClick = { showSearchBar = !showSearchBar },
+                    LiquidButtonGroup(
                         backdrop = null,
-                        size = 38.dp,
-                        showBorder = false,
-                        surfaceColor = if (showSearchBar) colors.primary.copy(alpha = 0.16f) else toolbarButtonFill,
-                    ) {
-                        Icon(
-                            imageVector = MiuixIcons.Search,
-                            contentDescription = stringResource(R.string.viewer_search_lines),
-                            modifier = Modifier.size(19.dp),
-                            tint = if (showSearchBar) colors.primary else colors.onSurfaceContainer,
-                        )
-                    }
-
-                    LiquidIconButton(
-                        onClick = { reloadTick++ },
-                        backdrop = null,
-                        size = 38.dp,
-                        showBorder = false,
+                        spacing = 4.dp,
                         surfaceColor = toolbarButtonFill,
                     ) {
-                        Icon(
-                            imageVector = MiuixIcons.Refresh,
-                            contentDescription = stringResource(R.string.viewer_reload),
-                            modifier = Modifier.size(19.dp),
-                            tint = colors.onSurfaceContainer,
-                        )
-                    }
-
-                    Box(modifier = Modifier.onGloballyPositioned { moreAnchorBounds = it.boundsInWindow() }) {
                         LiquidIconButton(
-                            onClick = {
+                            onClick = { showSearchBar = !showSearchBar },
+                            backdrop = null,
+                            size = 38.dp,
+                            showBorder = false,
+                            surfaceColor = if (showSearchBar) colors.primary.copy(alpha = 0.16f) else toolbarButtonFill,
+                        ) {
+                            Icon(
+                                imageVector = MiuixIcons.Search,
+                                contentDescription = stringResource(R.string.viewer_search_lines),
+                                modifier = Modifier.size(19.dp),
+                                tint = if (showSearchBar) colors.primary else colors.onSurfaceContainer,
+                            )
+                        }
+
+                        LiquidIconButton(
+                            onClick = { reloadTick++ },
+                            backdrop = null,
+                            size = 38.dp,
+                            showBorder = false,
+                            surfaceColor = toolbarButtonFill,
+                        ) {
+                            Icon(
+                                imageVector = MiuixIcons.Refresh,
+                                contentDescription = stringResource(R.string.viewer_reload),
+                                modifier = Modifier.size(19.dp),
+                                tint = colors.onSurfaceContainer,
+                            )
+                        }
+
+                        Box(modifier = Modifier.onGloballyPositioned { moreAnchorBounds = it.boundsInWindow() }) {
+                            val openViewerMore: () -> Unit = {
                                 menuState.open(
                                     anchorBounds = moreAnchorBounds,
                                     horizontalAlignment = Alignment.End,
+                                    anchorKey = "viewer_more",
+                                    anchorIcon = MiuixIcons.More,
+                                    anchorIconTint = colors.onSurfaceContainer,
                                     items = buildList {
                                         add(
                                             GlassMenuItem(
@@ -510,12 +519,17 @@ fun LogViewerScreen(
                                         }
                                     },
                                 )
-                            },
-                            backdrop = null,
-                            size = 38.dp,
-                            showBorder = false,
-                            surfaceColor = toolbarButtonFill,
-                        ) {
+                            }
+                            LiquidIconButton(
+                                visibleAlpha = menuState.anchorAlphaFor("viewer_more"),
+                                pressSlideMenuState = menuState,
+                                onPressOpenMenu = openViewerMore,
+                                onClick = openViewerMore,
+                                backdrop = null,
+                                size = 38.dp,
+                                showBorder = false,
+                                surfaceColor = toolbarButtonFill,
+                            ) {
                             Icon(
                                 imageVector = MiuixIcons.More,
                                 contentDescription = stringResource(R.string.viewer_more_options),
@@ -524,6 +538,7 @@ fun LogViewerScreen(
                             )
                         }
                     }
+                }
                 }
 
                 // Level filter chips
@@ -763,44 +778,6 @@ fun LogViewerScreen(
                             }
                         },
                     )
-                }
-
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = !statusBanner.isNullOrBlank(),
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically(),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(
-                            start = 14.dp,
-                            end = 14.dp,
-                            bottom = if (lineSelectionMode) 124.dp else 14.dp,
-                        ),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.primaryContainer.copy(alpha = 0.94f))
-                            .clickable { statusBanner = null }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = statusBanner.orEmpty(),
-                            fontSize = 12.sp,
-                            color = colors.onPrimaryContainer,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Icon(
-                            imageVector = MiuixIcons.Basic.Close,
-                            contentDescription = stringResource(R.string.action_close),
-                            modifier = Modifier.size(16.dp),
-                            tint = colors.onPrimaryContainer,
-                        )
-                    }
                 }
             }
         }

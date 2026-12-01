@@ -61,7 +61,10 @@ import com.kulipai.splyra.settings.SplyraSettings
 import com.kulipai.splyra.settings.StorageChannelMode
 import com.kulipai.splyra.ui.SplyraAdaptiveTopBar
 import com.kulipai.splyra.ui.components.GlassMenuItem
+import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
+import com.kulipai.splyra.ui.components.motion.SplyraBlurText
+import com.kulipai.splyra.ui.components.motion.SplyraBlurTransitions
 import com.kulipai.splyra.ui.components.rememberGlassMenuState
 // Temporarily disabled: UI style switching will be revisited later
 // import com.kulipai.splyra.ui.theme.SplyraUiStyle
@@ -107,14 +110,13 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     val settings by SplyraSettings.state.collectAsState()
 
-    var statusBanner by remember { mutableStateOf<String?>(null) }
+    val toast = LocalSplyraToast.current
     var isProbingRoot by remember { mutableStateOf(false) }
     val menuState = rememberGlassMenuState()
 
-    LaunchedEffect(statusBanner) {
-        if (!statusBanner.isNullOrBlank()) {
-            delay(2800L)
-            statusBanner = null
+    LaunchedEffect(isPageActive) {
+        if (!isPageActive) {
+            menuState.dismiss()
         }
     }
 
@@ -131,16 +133,20 @@ fun SettingsScreen(
                     runCatching { BackupManager.exportBackupToUri(context, uri) }
                 }
                 res.onSuccess { summary ->
-                    statusBanner = context.getString(
-                        R.string.settings_backup_done,
-                        summary.projectCount,
-                        summary.fileCount,
-                        LogRepository.formatSize(summary.totalBytes),
+                    toast.success(
+                        context.getString(
+                            R.string.settings_backup_done,
+                            summary.projectCount,
+                            summary.fileCount,
+                            LogRepository.formatSize(summary.totalBytes),
+                        ),
                     )
                 }.onFailure { err ->
-                    statusBanner = context.getString(
-                        R.string.settings_backup_failed,
-                        err.message ?: err.javaClass.simpleName,
+                    toast.error(
+                        context.getString(
+                            R.string.settings_backup_failed,
+                            err.message ?: err.javaClass.simpleName,
+                        ),
                     )
                 }
             }
@@ -159,11 +165,13 @@ fun SettingsScreen(
                     RootAppController.syncPrivilegeController(context)
                     onBackupRestored()
                     val cfg = if (summary.restoredSettings) context.getString(R.string.settings_restore_done_with_settings) else ""
-                    statusBanner = context.getString(R.string.settings_restore_done, summary.projectCount, cfg)
+                    toast.success(context.getString(R.string.settings_restore_done, summary.projectCount, cfg))
                 }.onFailure { err ->
-                    statusBanner = context.getString(
-                        R.string.settings_restore_failed,
-                        err.message ?: err.javaClass.simpleName,
+                    toast.error(
+                        context.getString(
+                            R.string.settings_restore_failed,
+                            err.message ?: err.javaClass.simpleName,
+                        ),
                     )
                 }
             }
@@ -182,10 +190,10 @@ fun SettingsScreen(
                 SplyraSettings.setPrivilegeMode(context, PrivilegeMode.ROOTLESS)
             }
             RootAppController.syncPrivilegeController(context)
-            statusBanner = if (res.granted) {
-                context.getString(R.string.settings_root_granted_banner, res.detail)
+            if (res.granted) {
+                toast.success(context.getString(R.string.settings_root_granted_banner, res.detail))
             } else {
-                res.detail
+                toast.warning(res.detail)
             }
             isProbingRoot = false
         }
@@ -261,7 +269,16 @@ fun SettingsScreen(
                             Box(modifier = Modifier.onGloballyPositioned { langBounds = it.boundsInWindow() }) {
                                 BasicComponent(
                                     title = stringResource(R.string.settings_app_language),
-                                    summary = stringResource(settings.language.labelRes),
+                                    endActions = {
+                                        SplyraBlurText(
+                                            text = stringResource(settings.language.labelRes),
+                                            fontSize = 13.sp,
+                                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                            maxLines = 1,
+                                            transition = SplyraBlurTransitions.Replace,
+                                            contentAlignment = Alignment.CenterEnd,
+                                        )
+                                    },
                                     onClick = {
                                         menuState.open(
                                             anchorBounds = langBounds,
@@ -274,9 +291,11 @@ fun SettingsScreen(
                                                     selected = settings.language == lang,
                                                     onClick = {
                                                         SplyraSettings.setLanguage(context, lang)
-                                                        statusBanner = context.getString(
-                                                            R.string.settings_language_switched,
-                                                            localizedLabel,
+                                                        toast.success(
+                                                            context.getString(
+                                                                R.string.settings_language_switched,
+                                                                localizedLabel,
+                                                            ),
                                                         )
                                                         context.findActivity()?.recreate()
                                                     },
@@ -306,7 +325,7 @@ fun SettingsScreen(
                                                     selected = settings.uiStyle == style,
                                                     onClick = {
                                                         SplyraSettings.setUiStyle(context, style)
-                                                        statusBanner = context.getString(R.string.settings_ui_style_switched, uiStyleLabel(style))
+                                                        toast.success(context.getString(R.string.settings_ui_style_switched, uiStyleLabel(style)))
                                                     },
                                                 )
                                             },
@@ -320,7 +339,16 @@ fun SettingsScreen(
                             Box(modifier = Modifier.onGloballyPositioned { themeBounds = it.boundsInWindow() }) {
                                 BasicComponent(
                                     title = stringResource(R.string.settings_theme_title),
-                                    summary = settings.themeMode.displayLabel(context),
+                                    endActions = {
+                                        SplyraBlurText(
+                                            text = settings.themeMode.displayLabel(context),
+                                            fontSize = 13.sp,
+                                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                            maxLines = 1,
+                                            transition = SplyraBlurTransitions.Replace,
+                                            contentAlignment = Alignment.CenterEnd,
+                                        )
+                                    },
                                     onClick = {
                                         menuState.open(
                                             anchorBounds = themeBounds,
@@ -381,7 +409,17 @@ fun SettingsScreen(
                             Box(modifier = Modifier.onGloballyPositioned { channelBounds = it.boundsInWindow() }) {
                                 BasicComponent(
                                     title = stringResource(R.string.settings_push_channel_title),
-                                    summary = "${settings.storageChannel.displayLabel(context)} · ${settings.storageChannel.displaySummary(context)}",
+                                    summary = settings.storageChannel.displaySummary(context),
+                                    endActions = {
+                                        SplyraBlurText(
+                                            text = settings.storageChannel.displayLabel(context),
+                                            fontSize = 13.sp,
+                                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                            maxLines = 1,
+                                            transition = SplyraBlurTransitions.Replace,
+                                            contentAlignment = Alignment.CenterEnd,
+                                        )
+                                    },
                                     onClick = {
                                         menuState.open(
                                             anchorBounds = channelBounds,
@@ -394,7 +432,7 @@ fun SettingsScreen(
                                                     selected = settings.storageChannel == mode,
                                                     onClick = {
                                                         SplyraSettings.setStorageChannel(context, mode)
-                                                        statusBanner = context.getString(R.string.settings_push_channel_switched, mode.displayLabel(context))
+                                                        toast.success(context.getString(R.string.settings_push_channel_switched, mode.displayLabel(context)))
                                                     },
                                                 )
                                             },
@@ -461,6 +499,16 @@ fun SettingsScreen(
                                         R.string.settings_privilege_summary,
                                         settings.privilegeMode.displayLabel(context),
                                     ),
+                                    endActions = {
+                                        SplyraBlurText(
+                                            text = settings.privilegeMode.displayLabel(context),
+                                            fontSize = 13.sp,
+                                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                            maxLines = 1,
+                                            transition = SplyraBlurTransitions.Replace,
+                                            contentAlignment = Alignment.CenterEnd,
+                                        )
+                                    },
                                     onClick = {
                                         menuState.open(
                                             anchorBounds = privBounds,
@@ -476,7 +524,7 @@ fun SettingsScreen(
                                                         } else {
                                                             SplyraSettings.setPrivilegeMode(context, mode)
                                                             RootAppController.syncPrivilegeController(context)
-                                                            statusBanner = context.getString(R.string.settings_privilege_switched, mode.displayLabel(context))
+                                                            toast.success(context.getString(R.string.settings_privilege_switched, mode.displayLabel(context)))
                                                         }
                                                     },
                                                 )
@@ -554,47 +602,6 @@ fun SettingsScreen(
                                 onClick = onOpenAbout,
                             )
                         }
-                    }
-                }
-
-                AnimatedVisibility(
-                    visible = !statusBanner.isNullOrBlank(),
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically(),
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(
-                            top = innerPadding.calculateTopPadding() + 6.dp,
-                            start = 16.dp,
-                            end = 16.dp,
-                        ),
-                ) {
-                    val colors = MiuixTheme.colorScheme
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(colors.primaryContainer.copy(alpha = 0.94f))
-                            .clickable { statusBanner = null }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = statusBanner.orEmpty(),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = colors.onPrimaryContainer,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Icon(
-                            imageVector = MiuixIcons.Basic.Close,
-                            contentDescription = stringResource(R.string.action_close),
-                            modifier = Modifier.size(16.dp),
-                            tint = colors.onPrimaryContainer,
-                        )
                     }
                 }
             }

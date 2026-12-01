@@ -61,7 +61,12 @@ import com.kulipai.splyra.runtime.TargetAppLauncher
 import com.kulipai.splyra.ui.SplyraAdaptiveTopBar
 import com.kulipai.splyra.ui.SplyraTopBarActionButton
 import com.kulipai.splyra.ui.components.GlassMenuItem
+import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
+import com.kulipai.splyra.ui.components.glassMenuAnchorTarget
+import com.kulipai.splyra.ui.components.liquid.LiquidButtonGroup
+import com.kulipai.splyra.ui.components.motion.SplyraBlurText
+import com.kulipai.splyra.ui.components.motion.SplyraBlurTransitions
 import com.kulipai.splyra.ui.components.rememberGlassMenuState
 import com.kyant.backdrop.backdrops.layerBackdrop as kyantLayerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop as rememberKyantLayerBackdrop
@@ -130,7 +135,7 @@ fun ProjectsScreen(
     var deployments by remember { mutableStateOf<List<DeployedScriptItem>>(emptyList()) }
     var selectionMode by rememberSaveable { mutableStateOf(false) }
     var selectedIds by rememberSaveable { mutableStateOf(emptySet<String>()) }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
+    val toast = LocalSplyraToast.current
 
     var showCreateDialog by remember { mutableStateOf(false) }
     var pendingDeleteProjects by remember { mutableStateOf<List<SplyraProject>?>(null) }
@@ -175,13 +180,15 @@ fun ProjectsScreen(
                         current
                     }
                 }
-                statusBanner = context.getString(R.string.projects_toggle_pause_failed)
+                toast.error(context.getString(R.string.projects_toggle_pause_failed))
             } else {
-                statusBanner = if (nextPaused) {
-                    context.getString(R.string.projects_paused_hint, item.appLabel)
-                } else {
-                    context.getString(R.string.projects_resumed_hint, item.appLabel)
-                }
+                toast.info(
+                    if (nextPaused) {
+                        context.getString(R.string.projects_paused_hint, item.appLabel)
+                    } else {
+                        context.getString(R.string.projects_resumed_hint, item.appLabel)
+                    },
+                )
             }
         }
     }
@@ -195,6 +202,12 @@ fun ProjectsScreen(
 
     val deploymentsByPkg = remember(deployments) {
         deployments.filter { !it.isGlobalDefault }.associateBy { it.packageName }
+    }
+
+    LaunchedEffect(isPageActive) {
+        if (!isPageActive) {
+            menuState.dismiss()
+        }
     }
 
     BackHandler(enabled = isPageActive && (selectionMode || menuState.visible)) {
@@ -216,9 +229,9 @@ fun ProjectsScreen(
                 }
                 res.onSuccess { imported ->
                     reloadProjects()
-                    statusBanner = context.getString(R.string.projects_import_done, imported.name)
+                    toast.success(context.getString(R.string.projects_import_done, imported.name))
                 }.onFailure { err ->
-                    statusBanner = context.getString(R.string.projects_import_failed, err.message ?: err.javaClass.simpleName)
+                    toast.error(context.getString(R.string.projects_import_failed, err.message ?: err.javaClass.simpleName))
                 }
             }
         }
@@ -239,7 +252,7 @@ fun ProjectsScreen(
                 }
                 context.startActivity(Intent.createChooser(intent, context.getString(R.string.projects_export_chooser)))
             }.onFailure { err ->
-                statusBanner = context.getString(R.string.projects_export_failed, err.message ?: "")
+                toast.error(context.getString(R.string.projects_export_failed, err.message ?: ""))
             }
         }
     }
@@ -298,79 +311,97 @@ fun ProjectsScreen(
                     },
                     actions = {
                         if (selectionMode) {
-                            SplyraTopBarActionButton(
-                                icon = MiuixIcons.SelectAll,
-                                contentDescription = stringResource(R.string.projects_select_toggle),
+                            LiquidButtonGroup(
                                 backdrop = topBarKyantBackdrop,
-                                onClick = {
-                                    selectedIds = if (selectedIds.size == projects.size) {
-                                        emptySet()
-                                    } else {
-                                        projects.map { it.id }.toSet()
-                                    }
-                                },
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            SplyraTopBarActionButton(
-                                icon = MiuixIcons.Share,
-                                contentDescription = stringResource(R.string.projects_batch_share),
-                                backdrop = topBarKyantBackdrop,
-                                onClick = {
-                                    val targets = projects.filter { it.id in selectedIds }
-                                    shareProjects(targets)
-                                },
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            SplyraTopBarActionButton(
-                                icon = MiuixIcons.Delete,
-                                contentDescription = stringResource(R.string.projects_batch_delete),
-                                backdrop = topBarKyantBackdrop,
-                                onClick = {
-                                    val targets = projects.filter { it.id in selectedIds }
-                                    if (targets.isNotEmpty()) {
-                                        pendingDeleteProjects = targets
-                                    }
-                                },
                                 modifier = Modifier.padding(end = 12.dp),
-                            )
-                        } else if (activeTab == ProjectsTabMode.DEPLOYED) {
-                            SplyraTopBarActionButton(
-                                icon = MiuixIcons.Refresh,
-                                contentDescription = stringResource(R.string.projects_refresh_deployed),
-                                backdrop = topBarKyantBackdrop,
-                                onClick = {
-                                    reloadDeployments()
-                                    statusBanner = context.getString(R.string.projects_refreshed)
-                                },
-                                modifier = if (deployments.isEmpty()) Modifier.padding(end = 12.dp) else Modifier,
-                            )
-                            if (deployments.isNotEmpty()) {
-                                Spacer(modifier = Modifier.width(6.dp))
+                            ) {
+                                SplyraTopBarActionButton(
+                                    icon = MiuixIcons.SelectAll,
+                                    contentDescription = stringResource(R.string.projects_select_toggle),
+                                    backdrop = topBarKyantBackdrop,
+                                    onClick = {
+                                        selectedIds = if (selectedIds.size == projects.size) {
+                                            emptySet()
+                                        } else {
+                                            projects.map { it.id }.toSet()
+                                        }
+                                    },
+                                )
+                                SplyraTopBarActionButton(
+                                    icon = MiuixIcons.Share,
+                                    contentDescription = stringResource(R.string.projects_batch_share),
+                                    backdrop = topBarKyantBackdrop,
+                                    onClick = {
+                                        val targets = projects.filter { it.id in selectedIds }
+                                        shareProjects(targets)
+                                    },
+                                )
                                 SplyraTopBarActionButton(
                                     icon = MiuixIcons.Delete,
-                                    contentDescription = stringResource(R.string.projects_clear_all),
+                                    contentDescription = stringResource(R.string.projects_batch_delete),
                                     backdrop = topBarKyantBackdrop,
-                                    onClick = { confirmClearAllDeployments = true },
+                                    onClick = {
+                                        val targets = projects.filter { it.id in selectedIds }
+                                        if (targets.isNotEmpty()) {
+                                            pendingDeleteProjects = targets
+                                        }
+                                    },
+                                )
+                            }
+                        } else if (activeTab == ProjectsTabMode.DEPLOYED) {
+                            if (deployments.isNotEmpty()) {
+                                LiquidButtonGroup(
+                                    backdrop = topBarKyantBackdrop,
+                                    modifier = Modifier.padding(end = 12.dp),
+                                ) {
+                                    SplyraTopBarActionButton(
+                                        icon = MiuixIcons.Refresh,
+                                        contentDescription = stringResource(R.string.projects_refresh_deployed),
+                                        backdrop = topBarKyantBackdrop,
+                                        onClick = {
+                                            reloadDeployments()
+                                            toast.success(context.getString(R.string.projects_refreshed))
+                                        },
+                                    )
+                                    SplyraTopBarActionButton(
+                                        icon = MiuixIcons.Delete,
+                                        contentDescription = stringResource(R.string.projects_clear_all),
+                                        backdrop = topBarKyantBackdrop,
+                                        onClick = { confirmClearAllDeployments = true },
+                                    )
+                                }
+                            } else {
+                                SplyraTopBarActionButton(
+                                    icon = MiuixIcons.Refresh,
+                                    contentDescription = stringResource(R.string.projects_refresh_deployed),
+                                    backdrop = topBarKyantBackdrop,
+                                    onClick = {
+                                        reloadDeployments()
+                                        toast.success(context.getString(R.string.projects_refreshed))
+                                    },
                                     modifier = Modifier.padding(end = 12.dp),
                                 )
                             }
                         } else {
-                            SplyraTopBarActionButton(
-                                icon = MiuixIcons.Import,
-                                contentDescription = stringResource(R.string.projects_import_sly),
+                            LiquidButtonGroup(
                                 backdrop = topBarKyantBackdrop,
-                                onClick = {
-                                    importLauncher.launch(arrayOf("*/*"))
-                                },
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            SplyraTopBarActionButton(
-                                icon = MiuixIcons.Add,
-                                contentDescription = stringResource(R.string.projects_new),
-                                backdrop = topBarKyantBackdrop,
-                                onClick = { showCreateDialog = true },
                                 modifier = Modifier.padding(end = 12.dp),
-                            )
+                            ) {
+                                SplyraTopBarActionButton(
+                                    icon = MiuixIcons.Import,
+                                    contentDescription = stringResource(R.string.projects_import_sly),
+                                    backdrop = topBarKyantBackdrop,
+                                    onClick = {
+                                        importLauncher.launch(arrayOf("*/*"))
+                                    },
+                                )
+                                SplyraTopBarActionButton(
+                                    icon = MiuixIcons.Add,
+                                    contentDescription = stringResource(R.string.projects_new),
+                                    backdrop = topBarKyantBackdrop,
+                                    onClick = { showCreateDialog = true },
+                                )
+                            }
                         }
                     },
                 )
@@ -403,16 +434,6 @@ fun ProjectsScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    if (!statusBanner.isNullOrBlank()) {
-                        item(key = "status_banner") {
-                            StatusBannerCard(
-                                message = statusBanner.orEmpty(),
-                                onDismiss = { statusBanner = null },
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                            )
-                        }
-                    }
-
                     if (!selectionMode) {
                         item(key = "projects_tab_switcher") {
                             ProjectsSegmentedSwitcher(
@@ -490,11 +511,11 @@ fun ProjectsScreen(
                                                                 ProjectRepository.pushProjectToTarget(context, project, lsposedService)
                                                             }
                                                             reloadDeployments()
-                                                            statusBanner = if (!pushRes.success || project.targetPackage.isEmpty()) {
-                                                                pushRes.message
+                                                            if (!pushRes.success || project.targetPackage.isEmpty()) {
+                                                                toast.warning(pushRes.message)
                                                             } else {
                                                                 val launchRes = TargetAppLauncher.restartAndLaunch(context, project.targetPackage)
-                                                                context.getString(R.string.projects_push_ok, pushRes.channel, launchRes.message)
+                                                                toast.success(context.getString(R.string.projects_push_ok, pushRes.channel, launchRes.message))
                                                             }
                                                         }
                                                     },
@@ -551,6 +572,7 @@ fun ProjectsScreen(
                                         menuState.open(
                                             anchorBounds = anchorBounds,
                                             horizontalAlignment = Alignment.End,
+                                            anchorKey = "project_${project.id}",
                                             items = items,
                                         )
                                     },
@@ -587,7 +609,11 @@ fun ProjectsScreen(
                                                         onClick = {
                                                             scope.launch {
                                                                 val res = TargetAppLauncher.restartAndLaunch(context, item.packageName)
-                                                                statusBanner = res.message
+                                                                if (res.launched) {
+                                                                    toast.success(res.message)
+                                                                } else {
+                                                                    toast.warning(res.message)
+                                                                }
                                                             }
                                                         },
                                                     ),
@@ -620,6 +646,7 @@ fun ProjectsScreen(
                                         menuState.open(
                                             anchorBounds = anchorBounds,
                                             horizontalAlignment = Alignment.End,
+                                            anchorKey = "deployed_${item.packageName}",
                                             items = menuItems,
                                         )
                                     },
@@ -649,7 +676,7 @@ fun ProjectsScreen(
             val created = ProjectRepository.createProject(context, name, pkg, desc, template)
             showCreateDialog = false
             reloadProjects()
-            statusBanner = context.getString(R.string.projects_created, created.name)
+            toast.success(context.getString(R.string.projects_created, created.name))
             onOpenProject(created)
         },
     )
@@ -664,7 +691,7 @@ fun ProjectsScreen(
                 selectionMode = false
                 selectedIds = emptySet()
                 reloadProjects()
-                statusBanner = context.getString(R.string.projects_deleted_count, count)
+                toast.success(context.getString(R.string.projects_deleted_count, count))
             },
         )
     }
@@ -700,7 +727,7 @@ fun ProjectsScreen(
                                 DeploymentRepository.removeDeployment(context, lsposedService, target)
                             }
                             reloadDeployments()
-                            statusBanner = context.getString(R.string.projects_purged, target.appLabel)
+                            toast.success(context.getString(R.string.projects_purged, target.appLabel))
                         }
                     },
                     colors = ButtonDefaults.textButtonColors(
@@ -739,7 +766,7 @@ fun ProjectsScreen(
                                 DeploymentRepository.clearAllDeployments(context, lsposedService)
                             }
                             reloadDeployments()
-                            statusBanner = context.getString(R.string.projects_cleared_count, cleared)
+                            toast.success(context.getString(R.string.projects_cleared_count, cleared))
                         }
                     },
                     colors = ButtonDefaults.textButtonColors(
@@ -749,45 +776,6 @@ fun ProjectsScreen(
                     modifier = Modifier.weight(1f),
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun StatusBannerCard(
-    message: String,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = MiuixTheme.colorScheme
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        cornerRadius = 16.dp,
-        colors = CardDefaults.defaultColors(
-            color = colors.primaryContainer,
-            contentColor = colors.onPrimaryContainer,
-        ),
-        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        onClick = onDismiss,
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = message,
-                fontSize = 13.sp,
-                color = colors.onPrimaryContainer,
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = stringResource(R.string.action_close),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = colors.onPrimaryContainer.copy(alpha = 0.8f),
-            )
         }
     }
 }
@@ -877,12 +865,13 @@ private fun ProjectsSegmentedSwitcher(
                     .padding(vertical = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
+                SplyraBlurText(
                     text = label,
                     fontSize = 13.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     color = if (selected) colors.primary else colors.onSurfaceVariantSummary,
                     maxLines = 1,
+                    transition = SplyraBlurTransitions.Subtle,
                 )
             }
         }
@@ -991,12 +980,13 @@ private fun DeployedScriptCard(
                                 )
                                 .padding(horizontal = 8.dp, vertical = 2.dp),
                         ) {
-                            Text(
+                            SplyraBlurText(
                                 text = stringResource(if (item.isPaused) R.string.projects_state_paused else R.string.projects_state_running),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (item.isPaused) colors.onSurfaceVariantSummary else colors.onPrimaryContainer,
                                 maxLines = 1,
+                                transition = SplyraBlurTransitions.Replace,
                             )
                         }
                     }

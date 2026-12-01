@@ -68,8 +68,11 @@ import com.kulipai.splyra.logs.SessionLogEntry
 import com.kulipai.splyra.ui.SplyraAdaptiveTopBar
 import com.kulipai.splyra.ui.SplyraTopBarActionButton
 import com.kulipai.splyra.ui.components.GlassMenuItem
+import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
+import com.kulipai.splyra.ui.components.glassMenuAnchorTarget
 import com.kulipai.splyra.ui.components.SplyraTabIcons
+import com.kulipai.splyra.ui.components.liquid.LiquidButtonGroup
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
 import com.kulipai.splyra.ui.components.rememberGlassMenuState
 import com.kulipai.splyra.ui.components.splyraCard3DTilt
@@ -135,7 +138,7 @@ fun LogsScreen(
     var selectedIds by rememberSaveable { mutableStateOf(emptySet<String>()) }
 
     var pendingDeleteLogs by remember { mutableStateOf<List<SessionLogEntry>?>(null) }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
+    val toast = LocalSplyraToast.current
     val menuState = rememberGlassMenuState()
     var moreAnchorBounds by remember { mutableStateOf(Rect.Zero) }
     val searchFocusRequester = remember { FocusRequester() }
@@ -166,10 +169,9 @@ fun LogsScreen(
         isLoading = false
     }
 
-    LaunchedEffect(statusBanner) {
-        if (!statusBanner.isNullOrBlank()) {
-            delay(2800L)
-            statusBanner = null
+    LaunchedEffect(isPageActive) {
+        if (!isPageActive) {
+            menuState.dismiss()
         }
     }
 
@@ -221,7 +223,7 @@ fun LogsScreen(
                 }
                 context.startActivity(Intent.createChooser(intent, context.getString(R.string.logs_share_chooser)))
             }.onFailure { err ->
-                statusBanner = context.getString(R.string.logs_export_failed, err.message ?: err.javaClass.simpleName)
+                toast.error(context.getString(R.string.logs_export_failed, err.message ?: err.javaClass.simpleName))
             }
         }
     }
@@ -275,77 +277,79 @@ fun LogsScreen(
                         },
                         actions = {
                             if (selectionMode) {
-                                SplyraTopBarActionButton(
-                                    icon = MiuixIcons.SelectAll,
-                                    contentDescription = stringResource(R.string.logs_select_toggle),
+                                LiquidButtonGroup(
                                     backdrop = topBarKyantBackdrop,
-                                    onClick = {
-                                        val visibleIds = filteredLogs.map { it.id }.toSet()
-                                        selectedIds = if (selectedIds.containsAll(visibleIds) && visibleIds.isNotEmpty()) {
-                                            selectedIds - visibleIds
-                                        } else {
-                                            selectedIds + visibleIds
-                                        }
-                                    },
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                SplyraTopBarActionButton(
-                                    icon = MiuixIcons.Share,
-                                    contentDescription = stringResource(R.string.logs_batch_share),
-                                    backdrop = topBarKyantBackdrop,
-                                    onClick = {
-                                        shareLogs(logs.filter { it.id in selectedIds })
-                                    },
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                SplyraTopBarActionButton(
-                                    icon = MiuixIcons.Delete,
-                                    contentDescription = stringResource(R.string.logs_batch_delete),
-                                    backdrop = topBarKyantBackdrop,
-                                    onClick = {
-                                        val targets = logs.filter { it.id in selectedIds }
-                                        if (targets.isNotEmpty()) {
-                                            pendingDeleteLogs = targets
-                                        }
-                                    },
                                     modifier = Modifier.padding(end = 12.dp),
-                                )
-                            } else {
-                                LiquidIconButton(
-                                    onClick = {
-                                        manualReloadTick++
-                                        statusBanner = context.getString(R.string.logs_scanning)
-                                    },
-                                    backdrop = topBarKyantBackdrop,
-                                ) {
-                                    Icon(
-                                        imageVector = MiuixIcons.Refresh,
-                                        contentDescription = stringResource(R.string.logs_refresh),
-                                        modifier = Modifier.size(19.dp),
-                                        tint = MiuixTheme.colorScheme.onSurface,
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(6.dp))
-                                SplyraTopBarActionButton(
-                                    icon = MiuixIcons.Search,
-                                    contentDescription = stringResource(R.string.logs_search_toggle),
-                                    backdrop = topBarKyantBackdrop,
-                                    onClick = { showSearchBar = !showSearchBar },
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .padding(end = 12.dp)
-                                        .onGloballyPositioned { moreAnchorBounds = it.boundsInWindow() },
                                 ) {
                                     SplyraTopBarActionButton(
-                                        icon = MiuixIcons.More,
-                                        contentDescription = stringResource(R.string.logs_more_actions),
+                                        icon = MiuixIcons.SelectAll,
+                                        contentDescription = stringResource(R.string.logs_select_toggle),
                                         backdrop = topBarKyantBackdrop,
                                         onClick = {
+                                            val visibleIds = filteredLogs.map { it.id }.toSet()
+                                            selectedIds = if (selectedIds.containsAll(visibleIds) && visibleIds.isNotEmpty()) {
+                                                selectedIds - visibleIds
+                                            } else {
+                                                selectedIds + visibleIds
+                                            }
+                                        },
+                                    )
+                                    SplyraTopBarActionButton(
+                                        icon = MiuixIcons.Share,
+                                        contentDescription = stringResource(R.string.logs_batch_share),
+                                        backdrop = topBarKyantBackdrop,
+                                        onClick = {
+                                            shareLogs(logs.filter { it.id in selectedIds })
+                                        },
+                                    )
+                                    SplyraTopBarActionButton(
+                                        icon = MiuixIcons.Delete,
+                                        contentDescription = stringResource(R.string.logs_batch_delete),
+                                        backdrop = topBarKyantBackdrop,
+                                        onClick = {
+                                            val targets = logs.filter { it.id in selectedIds }
+                                            if (targets.isNotEmpty()) {
+                                                pendingDeleteLogs = targets
+                                            }
+                                        },
+                                    )
+                                }
+                            } else {
+                                LiquidButtonGroup(
+                                    backdrop = topBarKyantBackdrop,
+                                    modifier = Modifier.padding(end = 12.dp),
+                                ) {
+                                    LiquidIconButton(
+                                        onClick = {
+                                            manualReloadTick++
+                                            toast.info(context.getString(R.string.logs_scanning))
+                                        },
+                                        backdrop = topBarKyantBackdrop,
+                                    ) {
+                                        Icon(
+                                            imageVector = MiuixIcons.Refresh,
+                                            contentDescription = stringResource(R.string.logs_refresh),
+                                            modifier = Modifier.size(19.dp),
+                                            tint = MiuixTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                    SplyraTopBarActionButton(
+                                        icon = MiuixIcons.Search,
+                                        contentDescription = stringResource(R.string.logs_search_toggle),
+                                        backdrop = topBarKyantBackdrop,
+                                        onClick = { showSearchBar = !showSearchBar },
+                                    )
+                                    Box(
+                                        modifier = Modifier.onGloballyPositioned { moreAnchorBounds = it.boundsInWindow() },
+                                    ) {
+                                        val moreTint = MiuixTheme.colorScheme.onSurface
+                                        val openMoreMenu: () -> Unit = {
                                             menuState.open(
                                                 anchorBounds = moreAnchorBounds,
                                                 horizontalAlignment = Alignment.End,
+                                                anchorKey = "logs_more",
+                                                anchorIcon = MiuixIcons.More,
+                                                anchorIconTint = moreTint,
                                                 items = listOf(
                                                     GlassMenuItem(
                                                         id = "batch_manage",
@@ -381,8 +385,17 @@ fun LogsScreen(
                                                     ),
                                                 ),
                                             )
-                                        },
-                                    )
+                                        }
+                                        SplyraTopBarActionButton(
+                                            icon = MiuixIcons.More,
+                                            contentDescription = stringResource(R.string.logs_more_actions),
+                                            backdrop = topBarKyantBackdrop,
+                                            visibleAlpha = menuState.anchorAlphaFor("logs_more"),
+                                            pressSlideMenuState = menuState,
+                                            onPressOpenMenu = openMoreMenu,
+                                            onClick = openMoreMenu,
+                                        )
+                                    }
                                 }
                             }
                         },
@@ -540,6 +553,7 @@ fun LogsScreen(
                                     menuState.open(
                                         anchorBounds = anchor,
                                         horizontalAlignment = Alignment.End,
+                                        anchorKey = "log_${entry.id}",
                                         items = listOf(
                                             GlassMenuItem(
                                                 id = "view",
@@ -560,7 +574,7 @@ fun LogsScreen(
                                                 onClick = {
                                                     val cb = context.getSystemService<ClipboardManager>()
                                                     cb?.setPrimaryClip(ClipData.newPlainText("log_path", entry.displayPath))
-                                                    statusBanner = context.getString(R.string.logs_path_copied, entry.fileName)
+                                                    toast.success(context.getString(R.string.logs_path_copied, entry.fileName))
                                                 },
                                             ),
                                             GlassMenuItem(
@@ -577,47 +591,6 @@ fun LogsScreen(
                                 modifier = Modifier.padding(horizontal = 16.dp),
                             )
                         }
-                    }
-                }
-
-                AnimatedVisibility(
-                    visible = !statusBanner.isNullOrBlank(),
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically(),
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(
-                            top = innerPadding.calculateTopPadding() + 6.dp,
-                            start = 16.dp,
-                            end = 16.dp,
-                        ),
-                ) {
-                    val colors = MiuixTheme.colorScheme
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(colors.primaryContainer.copy(alpha = 0.94f))
-                            .clickable { statusBanner = null }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = statusBanner.orEmpty(),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = colors.onPrimaryContainer,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Icon(
-                            imageVector = MiuixIcons.Basic.Close,
-                            contentDescription = stringResource(R.string.action_close),
-                            modifier = Modifier.size(16.dp),
-                            tint = colors.onPrimaryContainer,
-                        )
                     }
                 }
             }
@@ -661,7 +634,7 @@ fun LogsScreen(
                             selectionMode = false
                             selectedIds = emptySet()
                             manualReloadTick++
-                            statusBanner = context.getString(R.string.logs_deleted_count, deleted)
+                            toast.success(context.getString(R.string.logs_deleted_count, deleted))
                         }
                     },
                     colors = ButtonDefaults.textButtonColors(

@@ -59,8 +59,11 @@ import com.kulipai.splyra.R
 import com.kulipai.splyra.BuildConfig
 import com.kulipai.splyra.ui.SplyraAdaptiveTopBar
 import com.kulipai.splyra.ui.components.GlassMenuItem
+import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
+import com.kulipai.splyra.ui.components.motion.SplyraBlurText
+import com.kulipai.splyra.ui.components.motion.SplyraBlurTransitions
 import com.kulipai.splyra.ui.components.rememberGlassMenuState
 import com.kulipai.splyra.ui.components.splyraCard3DTilt
 import com.kulipai.splyra.ui.theme.LocalSplyraDynamicColorActive
@@ -165,7 +168,7 @@ fun HomeScreen(
     }
 
     var scopeExpanded by rememberSaveable { mutableStateOf(false) }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
+    val toast = LocalSplyraToast.current
     var pendingRootReboot by remember { mutableStateOf<PendingRootReboot?>(null) }
     var spinTrigger by remember { mutableIntStateOf(0) }
     val spinAnim = remember { Animatable(0f) }
@@ -183,10 +186,9 @@ fun HomeScreen(
         }
     }
 
-    LaunchedEffect(statusBanner) {
-        if (!statusBanner.isNullOrBlank()) {
-            delay(2800L)
-            statusBanner = null
+    LaunchedEffect(isPageActive) {
+        if (!isPageActive) {
+            menuState.dismiss()
         }
     }
 
@@ -213,16 +215,18 @@ fun HomeScreen(
     fun triggerStatusRefresh() {
         spinTrigger++
         onRefresh()
-        statusBanner = if (snapshot.bound) {
-            context.getString(
-                R.string.home_status_refreshed_bound,
-                snapshot.frameworkName,
-                snapshot.scopeList.size,
+        if (snapshot.bound) {
+            toast.success(
+                context.getString(
+                    R.string.home_status_refreshed_bound,
+                    snapshot.frameworkName,
+                    snapshot.scopeList.size,
+                ),
             )
         } else if (mediaTreeUri != null) {
-            context.getString(R.string.home_status_refreshed_saf)
+            toast.info(context.getString(R.string.home_status_refreshed_saf))
         } else {
-            context.getString(R.string.home_status_refreshed_waiting)
+            toast.warning(context.getString(R.string.home_status_refreshed_waiting))
         }
     }
 
@@ -244,49 +248,57 @@ fun HomeScreen(
                     isContentScrolled = isContentScrolled,
                     backdrop = topBarBackdrop,
                     actions = {
-                        LiquidIconButton(
-                            onClick = {
-                                menuState.open(
-                                    anchorBounds = actionAnchorBounds,
-                                    horizontalAlignment = Alignment.End,
-                                    items = listOf(
-                                        GlassMenuItem(
-                                            id = "refresh",
-                                            label = context.getString(R.string.home_menu_refresh_label),
-                                            summary = context.getString(R.string.home_menu_refresh_summary),
-                                            icon = MiuixIcons.Refresh,
-                                            onClick = { triggerStatusRefresh() },
-                                        ),
-                                        GlassMenuItem(
-                                            id = "restart_app",
-                                            label = context.getString(R.string.home_menu_restart_app_label),
-                                            summary = context.getString(R.string.home_menu_restart_app_summary),
-                                            icon = MiuixIcons.Settings,
-                                            onClick = {
-                                                statusBanner = context.getString(R.string.home_restarting)
-                                                context.findActivity()?.recreate()
-                                            },
-                                        ),
-                                        GlassMenuItem(
-                                            id = "soft_reboot",
-                                            label = context.getString(R.string.home_menu_soft_reboot_label),
-                                            summary = context.getString(R.string.home_requires_root),
-                                            icon = MiuixIcons.Unlock,
-                                            showDividerBefore = true,
-                                            onClick = { pendingRootReboot = PendingRootReboot.SOFT_ZYGOTE },
-                                        ),
-                                        GlassMenuItem(
-                                            id = "reboot_device",
-                                            label = context.getString(R.string.home_menu_reboot_label),
-                                            summary = context.getString(R.string.home_requires_root),
-                                            icon = MiuixIcons.Close2,
-                                            destructive = true,
-                                            onClick = { pendingRootReboot = PendingRootReboot.DEVICE },
-                                        ),
+                        val actionTint = MiuixTheme.colorScheme.onSurface
+                        val openActionsMenu: () -> Unit = {
+                            menuState.open(
+                                anchorBounds = actionAnchorBounds,
+                                horizontalAlignment = Alignment.End,
+                                anchorKey = "home_actions",
+                                anchorIcon = MiuixIcons.Refresh,
+                                anchorIconTint = actionTint,
+                                items = listOf(
+                                    GlassMenuItem(
+                                        id = "refresh",
+                                        label = context.getString(R.string.home_menu_refresh_label),
+                                        summary = context.getString(R.string.home_menu_refresh_summary),
+                                        icon = MiuixIcons.Refresh,
+                                        onClick = { triggerStatusRefresh() },
                                     ),
-                                )
-                            },
+                                    GlassMenuItem(
+                                        id = "restart_app",
+                                        label = context.getString(R.string.home_menu_restart_app_label),
+                                        summary = context.getString(R.string.home_menu_restart_app_summary),
+                                        icon = MiuixIcons.Settings,
+                                        onClick = {
+                                            toast.info(context.getString(R.string.home_restarting))
+                                            context.findActivity()?.recreate()
+                                        },
+                                    ),
+                                    GlassMenuItem(
+                                        id = "soft_reboot",
+                                        label = context.getString(R.string.home_menu_soft_reboot_label),
+                                        summary = context.getString(R.string.home_requires_root),
+                                        icon = MiuixIcons.Unlock,
+                                        showDividerBefore = true,
+                                        onClick = { pendingRootReboot = PendingRootReboot.SOFT_ZYGOTE },
+                                    ),
+                                    GlassMenuItem(
+                                        id = "reboot_device",
+                                        label = context.getString(R.string.home_menu_reboot_label),
+                                        summary = context.getString(R.string.home_requires_root),
+                                        icon = MiuixIcons.Close2,
+                                        destructive = true,
+                                        onClick = { pendingRootReboot = PendingRootReboot.DEVICE },
+                                    ),
+                                ),
+                            )
+                        }
+                        LiquidIconButton(
+                            onClick = openActionsMenu,
                             backdrop = topBarKyantBackdrop,
+                            visibleAlpha = menuState.anchorAlphaFor("home_actions"),
+                            pressSlideMenuState = menuState,
+                            onPressOpenMenu = openActionsMenu,
                             modifier = Modifier
                                 .padding(end = 12.dp)
                                 .onGloballyPositioned { actionAnchorBounds = it.boundsInWindow() },
@@ -416,47 +428,6 @@ fun HomeScreen(
                         )
                     }
                 }
-
-                AnimatedVisibility(
-                    visible = !statusBanner.isNullOrBlank(),
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically(),
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(
-                            top = innerPadding.calculateTopPadding() + 6.dp,
-                            start = 16.dp,
-                            end = 16.dp,
-                        ),
-                ) {
-                    val colors = MiuixTheme.colorScheme
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(colors.primaryContainer.copy(alpha = 0.94f))
-                            .clickable { statusBanner = null }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = statusBanner.orEmpty(),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = colors.onPrimaryContainer,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Icon(
-                            imageVector = MiuixIcons.Basic.Close,
-                            contentDescription = stringResource(R.string.action_close),
-                            modifier = Modifier.size(16.dp),
-                            tint = colors.onPrimaryContainer,
-                        )
-                    }
-                }
             }
         }
 
@@ -498,10 +469,10 @@ fun HomeScreen(
                         pendingRootReboot = null
                         scope.launch {
                             val ok = withContext(Dispatchers.IO) { runRootCommand(cmd) }
-                            statusBanner = if (ok) {
-                                context.getString(R.string.home_reboot_sent)
+                            if (ok) {
+                                toast.success(context.getString(R.string.home_reboot_sent))
                             } else {
-                                context.getString(R.string.home_reboot_need_root)
+                                toast.error(context.getString(R.string.home_reboot_need_root))
                             }
                         }
                     },
@@ -633,11 +604,13 @@ private fun HeroActivationCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
+                        SplyraBlurText(
                             text = title,
                             fontSize = 21.sp,
                             fontWeight = FontWeight.Bold,
                             color = contentColor,
+                            transition = SplyraBlurTransitions.Replace,
+                            contentAlignment = Alignment.CenterStart,
                         )
                         Box(
                             modifier = Modifier
@@ -645,21 +618,24 @@ private fun HeroActivationCard(
                                 .background(contentColor.copy(alpha = 0.16f))
                                 .padding(horizontal = 10.dp, vertical = 3.dp),
                         ) {
-                            Text(
+                            SplyraBlurText(
                                 text = badge,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = contentColor,
                                 maxLines = 1,
+                                transition = SplyraBlurTransitions.Subtle,
                             )
                         }
                     }
-                    Text(
+                    SplyraBlurText(
                         text = subtitle,
                         fontSize = 13.sp,
                         color = contentColor.copy(alpha = 0.88f),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
+                        transition = SplyraBlurTransitions.Replace,
+                        contentAlignment = Alignment.CenterStart,
                     )
                 }
             }

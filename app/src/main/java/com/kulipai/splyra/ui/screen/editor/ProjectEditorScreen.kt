@@ -72,9 +72,15 @@ import com.kulipai.splyra.project.SplyraProject
 import com.kulipai.splyra.runtime.TargetAppLauncher
 import com.kulipai.splyra.ui.components.FileTypeIcon
 import com.kulipai.splyra.ui.components.GlassMenuItem
+import com.kulipai.splyra.ui.components.GlassMenuState
+import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.SplyraEditorIcons
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
+import com.kulipai.splyra.ui.components.glassMenuAnchorTarget
+import com.kulipai.splyra.ui.components.liquid.LiquidButtonGroup
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
+import com.kulipai.splyra.ui.components.motion.SplyraBlurText
+import com.kulipai.splyra.ui.components.motion.SplyraBlurTransitions
 import com.kulipai.splyra.ui.components.rememberGlassMenuState
 import com.kulipai.splyra.ui.editor.CodeFormatter
 import com.kulipai.splyra.ui.editor.SoraTextMateManager
@@ -221,7 +227,7 @@ fun ProjectEditorScreen(
 
     var canUndo by remember { mutableStateOf(false) }
     var canRedo by remember { mutableStateOf(false) }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
+    val toast = LocalSplyraToast.current
 
     var wordWrap by rememberSaveable { mutableStateOf(false) }
     var editorFontSize by rememberSaveable { mutableFloatStateOf(14f) }
@@ -256,7 +262,7 @@ fun ProjectEditorScreen(
         if (!file.isFile) return
         if (!ProjectRepository.isEditableTextFile(file)) {
             val kb = (file.length() / 1024f).coerceAtLeast(0.1f)
-            statusMessage = context.getString(R.string.editor_binary_hint, file.name, String.format("%.1f", kb))
+            toast.info(context.getString(R.string.editor_binary_hint, file.name, String.format("%.1f", kb)))
             return
         }
         val rel = file.relativeTo(p.dir).invariantSeparatorsPath
@@ -277,7 +283,7 @@ fun ProjectEditorScreen(
             tab.isDirty = false
             true
         }.onFailure { err ->
-            statusMessage = context.getString(R.string.editor_save_failed, tab.file.name, err.message ?: "")
+            toast.error(context.getString(R.string.editor_save_failed, tab.file.name, err.message ?: ""))
         }.getOrDefault(false)
     }
 
@@ -290,7 +296,11 @@ fun ProjectEditorScreen(
         }
         if (saved > 0) refreshTree()
         if (showFeedback) {
-            statusMessage = if (saved > 0) context.getString(R.string.editor_saved_count, saved) else context.getString(R.string.editor_all_up_to_date)
+            if (saved > 0) {
+                toast.success(context.getString(R.string.editor_saved_count, saved))
+            } else {
+                toast.info(context.getString(R.string.editor_all_up_to_date))
+            }
         }
         return saved
     }
@@ -317,14 +327,6 @@ fun ProjectEditorScreen(
             appliedTabPath = null
             canUndo = false
             canRedo = false
-        }
-    }
-
-    // Auto-dismiss bottom status toast after 3.2 seconds
-    LaunchedEffect(statusMessage) {
-        if (!statusMessage.isNullOrBlank()) {
-            delay(3200)
-            statusMessage = null
         }
     }
 
@@ -356,9 +358,9 @@ fun ProjectEditorScreen(
                     if (ProjectRepository.isEditableTextFile(imported)) {
                         openFileInTab(imported)
                     }
-                    statusMessage = context.getString(R.string.editor_imported, imported.name, importTargetDir.name)
+                    toast.success(context.getString(R.string.editor_imported, imported.name, importTargetDir.name))
                 }.onFailure { err ->
-                    statusMessage = context.getString(R.string.editor_import_failed, err.message ?: "")
+                    toast.error(context.getString(R.string.editor_import_failed, err.message ?: ""))
                 }
             }
         }
@@ -532,6 +534,8 @@ fun ProjectEditorScreen(
                         canUndo = canUndo,
                         canRedo = canRedo,
                         anyDirty = anyDirty,
+                        moreVisibleAlpha = menuState.anchorAlphaFor("editor_more"),
+                        pressSlideMenuState = menuState,
                         onOpenDrawer = { scope.launch { drawerState.open() } },
                         onUndo = {
                             editorRef?.let { ed ->
@@ -560,10 +564,10 @@ fun ProjectEditorScreen(
                                     ProjectRepository.pushProjectToTarget(context, targetProject, lsposedService)
                                 }
                                 if (!pushRes.success || targetProject.targetPackage.isEmpty()) {
-                                    statusMessage = pushRes.message
+                                    toast.warning(pushRes.message)
                                 } else {
                                     val launchRes = TargetAppLauncher.restartAndLaunch(context, targetProject.targetPackage)
-                                    statusMessage = context.getString(R.string.projects_push_ok, pushRes.channel, launchRes.message)
+                                    toast.success(context.getString(R.string.projects_push_ok, pushRes.channel, launchRes.message))
                                 }
                             }
                         },
@@ -571,6 +575,9 @@ fun ProjectEditorScreen(
                             menuState.open(
                                 anchorBounds = moreBounds,
                                 horizontalAlignment = Alignment.End,
+                                anchorKey = "editor_more",
+                                anchorIcon = MiuixIcons.More,
+                                anchorIconTint = colors.onSurface,
                                 items = listOf(
                                     GlassMenuItem(
                                         id = "search",
@@ -595,13 +602,13 @@ fun ProjectEditorScreen(
                                                         if (formatted != ed.text.toString()) {
                                                             ed.setText(formatted)
                                                             tab.isDirty = true
-                                                            statusMessage = context.getString(R.string.editor_formatted, tab.file.name)
+                                                            toast.success(context.getString(R.string.editor_formatted, tab.file.name))
                                                         } else {
-                                                            statusMessage = context.getString(R.string.editor_format_ok)
+                                                            toast.info(context.getString(R.string.editor_format_ok))
                                                         }
                                                     }
                                                     .onFailure { err ->
-                                                        statusMessage = err.message ?: context.getString(R.string.editor_format_failed)
+                                                        toast.error(err.message ?: context.getString(R.string.editor_format_failed))
                                                     }
                                             }
                                         },
@@ -650,7 +657,7 @@ fun ProjectEditorScreen(
                                                     }
                                                     context.startActivity(Intent.createChooser(shareIntent, context.getString(R.string.editor_share_chooser, activeProject.name)))
                                                 }.onFailure { err ->
-                                                    statusMessage = context.getString(R.string.projects_export_failed, err.message ?: "")
+                                                    toast.error(context.getString(R.string.projects_export_failed, err.message ?: ""))
                                                 }
                                             }
                                         },
@@ -869,36 +876,6 @@ fun ProjectEditorScreen(
                                     }
                                 },
                         )
-
-                        if (!statusMessage.isNullOrBlank()) {
-                            Row(
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 8.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(colors.primaryContainer)
-                                    .clickable { statusMessage = null }
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = statusMessage.orEmpty(),
-                                    fontSize = 12.sp,
-                                    color = colors.onPrimaryContainer,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Icon(
-                                    imageVector = MiuixIcons.Basic.Close,
-                                    contentDescription = stringResource(R.string.action_close),
-                                    modifier = Modifier.size(16.dp),
-                                    tint = colors.onPrimaryContainer,
-                                )
-                            }
-                        }
                     }
 
                     HorizontalDivider()
@@ -943,7 +920,7 @@ fun ProjectEditorScreen(
                         scope.launch { drawerState.close() }
                     }
                     .onFailure { err ->
-                        statusMessage = err.message ?: context.getString(R.string.editor_create_file_failed)
+                        toast.error(err.message ?: context.getString(R.string.editor_create_file_failed))
                         showCreateFileParent = null
                     }
             },
@@ -969,7 +946,7 @@ fun ProjectEditorScreen(
                         showCreateFolderParent = null
                     }
                     .onFailure { err ->
-                        statusMessage = err.message ?: context.getString(R.string.editor_create_dir_failed)
+                        toast.error(err.message ?: context.getString(R.string.editor_create_dir_failed))
                         showCreateFolderParent = null
                     }
             },
@@ -994,7 +971,7 @@ fun ProjectEditorScreen(
                         renameTargetNode = null
                     }
                     .onFailure { err ->
-                        statusMessage = err.message ?: context.getString(R.string.editor_rename_failed)
+                        toast.error(err.message ?: context.getString(R.string.editor_rename_failed))
                         renameTargetNode = null
                     }
             },
@@ -1058,6 +1035,8 @@ private fun EditorTopToolbar(
     canUndo: Boolean,
     canRedo: Boolean,
     anyDirty: Boolean,
+    moreVisibleAlpha: Float,
+    pressSlideMenuState: GlassMenuState,
     onOpenDrawer: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
@@ -1097,95 +1076,109 @@ private fun EditorTopToolbar(
                 .weight(1f)
                 .padding(horizontal = 6.dp),
         ) {
-            Text(
+            SplyraBlurText(
                 text = projectName,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                transition = SplyraBlurTransitions.Subtle,
+                contentAlignment = Alignment.CenterStart,
             )
-            Text(
+            SplyraBlurText(
                 text = subtitle,
                 fontSize = 11.sp,
                 color = colors.onSurfaceVariantSummary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                transition = SplyraBlurTransitions.Subtle,
+                contentAlignment = Alignment.CenterStart,
             )
         }
 
-        LiquidIconButton(
-            onClick = onUndo,
+        val toolbarGroupFill = colors.onSurface.copy(alpha = 0.06f)
+        LiquidButtonGroup(
             backdrop = null,
-            size = 34.dp,
-            enabled = canUndo,
-            showBorder = false,
-            surfaceColor = Color.Transparent,
+            spacing = 3.dp,
+            surfaceColor = toolbarGroupFill,
         ) {
-            Icon(
-                imageVector = MiuixIcons.Undo,
-                contentDescription = stringResource(R.string.editor_undo),
-                modifier = Modifier.size(18.dp),
-                tint = colors.onSurface,
-            )
-        }
-        LiquidIconButton(
-            onClick = onRedo,
-            backdrop = null,
-            size = 34.dp,
-            enabled = canRedo,
-            showBorder = false,
-            surfaceColor = Color.Transparent,
-        ) {
-            Icon(
-                imageVector = MiuixIcons.Redo,
-                contentDescription = stringResource(R.string.editor_redo),
-                modifier = Modifier.size(18.dp),
-                tint = colors.onSurface,
-            )
-        }
-        LiquidIconButton(
-            onClick = onSave,
-            backdrop = null,
-            size = 34.dp,
-            showBorder = false,
-            surfaceColor = Color.Transparent,
-        ) {
-            Icon(
-                imageVector = SplyraEditorIcons.Save,
-                contentDescription = stringResource(R.string.editor_save),
-                modifier = Modifier.size(18.dp),
-                tint = if (anyDirty) colors.primary else colors.onSurface,
-            )
-        }
-        LiquidIconButton(
-            onClick = onPushRun,
-            backdrop = null,
-            size = 34.dp,
-            showBorder = false,
-            surfaceColor = colors.primary.copy(alpha = 0.14f),
-        ) {
-            Icon(
-                imageVector = MiuixIcons.Play,
-                contentDescription = stringResource(R.string.editor_push_run),
-                modifier = Modifier.size(18.dp),
-                tint = colors.primary,
-            )
-        }
-        LiquidIconButton(
-            onClick = { onOpenMore(moreBtnBounds) },
-            backdrop = null,
-            size = 34.dp,
-            showBorder = false,
-            surfaceColor = Color.Transparent,
-            modifier = Modifier.onGloballyPositioned { moreBtnBounds = it.boundsInWindow() },
-        ) {
-            Icon(
-                imageVector = MiuixIcons.More,
-                contentDescription = stringResource(R.string.viewer_more_options),
-                modifier = Modifier.size(18.dp),
-                tint = colors.onSurface,
-            )
+            LiquidIconButton(
+                onClick = onUndo,
+                backdrop = null,
+                size = 34.dp,
+                enabled = canUndo,
+                showBorder = false,
+                surfaceColor = toolbarGroupFill,
+            ) {
+                Icon(
+                    imageVector = MiuixIcons.Undo,
+                    contentDescription = stringResource(R.string.editor_undo),
+                    modifier = Modifier.size(18.dp),
+                    tint = colors.onSurface,
+                )
+            }
+            LiquidIconButton(
+                onClick = onRedo,
+                backdrop = null,
+                size = 34.dp,
+                enabled = canRedo,
+                showBorder = false,
+                surfaceColor = toolbarGroupFill,
+            ) {
+                Icon(
+                    imageVector = MiuixIcons.Redo,
+                    contentDescription = stringResource(R.string.editor_redo),
+                    modifier = Modifier.size(18.dp),
+                    tint = colors.onSurface,
+                )
+            }
+            LiquidIconButton(
+                onClick = onSave,
+                backdrop = null,
+                size = 34.dp,
+                showBorder = false,
+                surfaceColor = toolbarGroupFill,
+            ) {
+                Icon(
+                    imageVector = SplyraEditorIcons.Save,
+                    contentDescription = stringResource(R.string.editor_save),
+                    modifier = Modifier.size(18.dp),
+                    tint = if (anyDirty) colors.primary else colors.onSurface,
+                )
+            }
+            LiquidIconButton(
+                onClick = onPushRun,
+                backdrop = null,
+                size = 34.dp,
+                showBorder = false,
+                surfaceColor = colors.primary.copy(alpha = 0.16f),
+            ) {
+                Icon(
+                    imageVector = MiuixIcons.Play,
+                    contentDescription = stringResource(R.string.editor_push_run),
+                    modifier = Modifier.size(18.dp),
+                    tint = colors.primary,
+                )
+            }
+            LiquidIconButton(
+                onClick = { onOpenMore(moreBtnBounds) },
+                backdrop = null,
+                size = 34.dp,
+                showBorder = false,
+                visibleAlpha = moreVisibleAlpha,
+                pressSlideMenuState = pressSlideMenuState,
+                onPressOpenMenu = { onOpenMore(moreBtnBounds) },
+                surfaceColor = toolbarGroupFill,
+                modifier = Modifier.onGloballyPositioned { moreBtnBounds = it.boundsInWindow() },
+            ) {
+                Icon(
+                    imageVector = MiuixIcons.More,
+                    contentDescription = stringResource(R.string.viewer_more_options),
+                    modifier = Modifier.size(18.dp),
+                    tint = colors.onSurface,
+                )
+            }
         }
     }
 }

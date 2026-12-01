@@ -56,3 +56,10 @@ This project incorporates or dynamically links the following open-source compone
     License: MIT License
     Usage:   Programming language file-type icons in the code editor file tree & tabs
     Source:  https://devicon.dev/
+
+12. mochi-compose (Copyright 2026, mochi-compose contributors)
+    License: Apache License, Version 2.0
+    Usage:   Spring/elastic motion tokens, cached blur transitions, Dynamic Island-style
+             floating toast, morphing popup menu physics, and liquid metaball button
+             group fusion adapted into Splyra UI components
+    Source:  https://github.com/feice11/mochi-compose
