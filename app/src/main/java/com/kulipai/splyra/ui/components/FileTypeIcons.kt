@@ -67,6 +67,52 @@ object SplyraEditorIcons {
             }
         }.build()
     }
+
+    val ArrowUp: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "SplyraArrowUp",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.0f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 19f)
+                lineTo(12f, 5f)
+                moveTo(6f, 11f)
+                lineTo(12f, 5f)
+                lineTo(18f, 11f)
+            }
+        }.build()
+    }
+
+    val ArrowDown: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "SplyraArrowDown",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.0f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 5f)
+                lineTo(12f, 19f)
+                moveTo(6f, 13f)
+                lineTo(12f, 19f)
+                lineTo(18f, 13f)
+            }
+        }.build()
+    }
 }
 
 private val LuaIcon: ImageVector by lazy {

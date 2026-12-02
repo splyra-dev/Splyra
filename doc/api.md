@@ -117,10 +117,20 @@ end
 | `./splyra log -c -t Splyra` | 清空缓冲区并监听指定 Tag 日志 |
 | `./splyra scope list` / `scope add <pkg>` | 查看或申请将包名加入 LSPosed 模块作用域 |
 | `./splyra info` | 查看模块版本、作用域及运行中的目标进程 |
-| `./splyra --version` | 打印 CLI 版本号（如 `splyra 1.0.0`） |
+| `./splyra --version` | 打印 CLI 版本号（如 `splyra 1.2.0`） |
 | `./splyra doctor [-p <pkg>]` | 环境自检：宿主机 adb/luajit、设备连接、su、模块安装、LSPosed 激活、作用域；带 `-p` 时额外检查目标 ABI、IPC 套接字与已部署脚本 |
 | `./splyra logs list/show/pull/clean -p <pkg>` | 持久化会话日志管理：列出 / 查看末尾若干行 / 拉取到本地 / 按保留份数清理 |
 | `./splyra scripts` | 查看并管理持久化托管脚本（覆盖 `RemoteFile` 与 `Android/media`，支持 `list` / `pause` / `resume` / `rm` / `clear`、`--media`、`--all`、`--json`） |
+| `./splyra compile <src> [-o <dst>] [--arch 32\|64]` | 离线用宿主机 LuaJIT 把 `.lua` 编译为 `.luac`（不连接设备） |
+| `./splyra update [--check] [--apply] [--stub] [--json]` | 检查 GitHub Releases 各通道（CLI / 引擎 / Skill / LuaLS 存根）最新版本；`--apply` 校验 SHA-256 后原地更新 CLI，`--stub` 下载最新 Stub 壳到 `~/.splyra/stub/` |
+| `./splyra check-update` | `update` 的别名，仅做版本检查 |
+| `./splyra uninstall [--dry-run] [--cache-only] [--keep-keystore] [-y] [--json]` | 清理 `~/.splyra/` 缓存与本机独立 CLI；默认保留签名文件、在 Git 仓库内保护源码不被删除 |
+
+**Windows**：仓库根目录的 `splyra.bat` 会依次探测 `py -3` → `python` → `python3`，PowerShell / CMD 里直接用 `.\splyra ...` 即可；GitHub Releases 另提供免 Python 的 `splyra-windows-x64.exe`。两者与 Unix 下的 `./splyra` 接受完全相同的参数。CLI 内部统一以 UTF-8（替换非法字节）解码子进程输出，不依赖系统区域设置。
+
+**`update` 说明**：默认只检查，不修改任何文件；`--apply` 在 Git 仓库内默认拒绝覆盖源码，需显式 `--force`；所有下载都会先用 Release 里的 `SHA256SUMS.txt` 校验再落盘。
+
+**`uninstall` 说明**：`--dry-run` 只预览将删除的条目与体积；`--cache-only` 仅清缓存保留 CLI；`--keep-keystore` 保留 `keystore.properties` 与 `*.jks` / `*.keystore`；同样在 Git 仓库内默认不删源码，需 `--force`。
 
 ### 2.1 安全检查与退出码约定
 
@@ -156,7 +166,7 @@ CLI 与模块 APK 各自独立发版，二者**没有版本对应关系**，可�
 
 | 组件 | 获取版本方式 |
 | :--- | :--- |
-| CLI | `./splyra --version`（如 `splyra 1.0.0`） |
+| CLI | `./splyra --version`（如 `splyra 1.2.0`） |
 | 模块 APK | `./splyra info`、`./splyra doctor`，或 Android 设置里的应用详情 |
 
 > 引擎不再暴露 `Native.VERSION`。脚本中需要判断能力时，请用 `Sys.sdkInt()`、`Java.xposedInfo()`，或直接探测目标 API 是否存在（如 `if Native.gotHook then ... end`），不要依赖版本号比较。

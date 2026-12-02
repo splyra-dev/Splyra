@@ -20,13 +20,16 @@ import socket
 import struct
 import tempfile
 import threading
+import urllib.error
 import urllib.parse
+import urllib.request
 import zipfile
 from datetime import datetime
 from collections import deque
 
 __version__ = "1.2.0"
 
+DEFAULT_GITHUB_REPO = "splyra-dev/Splyra"
 MODULE_PKG = "com.kulipai.splyra"
 RECEIVER = f"{MODULE_PKG}/.cli.CliReceiver"
 CLI_PROVIDER_URI = f"content://{MODULE_PKG}.cli/remote"
@@ -175,6 +178,13 @@ def abort_cli(msg, exit_code=1):
 def _cli_base_dir():
     anchor = sys.executable if getattr(sys, "frozen", False) else __file__
     return os.path.dirname(os.path.abspath(anchor))
+
+
+def get_splyra_home():
+    override = os.environ.get("SPLYRA_HOME")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.abspath(os.path.expanduser("~/.splyra"))
 
 
 def _configure_console():
@@ -1999,7 +2009,7 @@ def resolve_stub_apk(explicit_path=None, project_dir=None):
     if project_dir:
         glob_dirs.append(os.path.join(os.path.abspath(project_dir), ".splyra", "stub"))
     glob_dirs.extend([
-        os.path.expanduser("~/.splyra/stub"),
+        os.path.join(get_splyra_home(), "stub"),
         os.path.join(cli_dir, "app", "release"),
     ])
     found = []
@@ -2076,7 +2086,7 @@ def _resolve_pass_spec(spec):
 
 
 def _ensure_splyra_debug_keystore():
-    splyra_home = os.path.expanduser("~/.splyra")
+    splyra_home = get_splyra_home()
     os.makedirs(splyra_home, exist_ok=True)
     ks_path = os.path.join(splyra_home, "debug.keystore")
     if not os.path.isfile(ks_path):
@@ -2146,7 +2156,7 @@ def resolve_signing_config(args, project_dir, manifest=None):
 
     # Tier 3: ~/.splyra/keystore.properties -> 仓库根 keystore.properties
     cli_dir = _cli_base_dir()
-    user_ks = os.path.expanduser("~/.splyra/keystore.properties")
+    user_ks = os.path.join(get_splyra_home(), "keystore.properties")
     if os.path.isfile(user_ks):
         return _parse_keystore_properties(user_ks)
     repo_ks = os.path.join(cli_dir, "keystore.properties")
@@ -4017,6 +4027,693 @@ def cmd_doctor(args):
     finish_doctor()
 
 
+# ==================== 更新检查与自我卸载 (update / uninstall) ====================
+
+_SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+_SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
+
+
+def parse_semver(tag_or_ver):
+    if not tag_or_ver:
+        return None
+    m = _SEMVER_RE.search(str(tag_or_ver))
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def format_semver(ver_tuple):
+    if not ver_tuple:
+        return None
+    return f"{ver_tuple[0]}.{ver_tuple[1]}.{ver_tuple[2]}"
+
+
+def is_newer_version(latest, current):
+    lt = parse_semver(latest)
+    ct = parse_semver(current)
+    if lt is None or ct is None:
+        return False
+    return lt > ct
+
+
+def parse_sha256sums(text):
+    mapping = {}
+    if not text:
+        return mapping
+    for raw in str(text).splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = _SHA256_LINE_RE.match(line)
+        if not m:
+            continue
+        digest = m.group(1).lower()
+        name = m.group(2).strip()
+        if name.startswith("./"):
+            name = name[2:]
+        mapping[name] = digest
+        mapping[os.path.basename(name)] = digest
+    return mapping
+
+
+def compute_file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def verify_file_sha256(path, expected_hex):
+    if not expected_hex:
+        return True
+    actual = compute_file_sha256(path)
+    return actual == str(expected_hex).strip().lower()
+
+
+def _github_headers(accept="application/vnd.github+json"):
+    headers = {
+        "User-Agent": f"splyra-cli/{__version__}",
+    }
+    if accept:
+        headers["Accept"] = accept
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token.strip()}"
+    return headers
+
+
+def _http_get_bytes(url, timeout=15.0, headers=None):
+    req_headers = headers if headers is not None else _github_headers(accept="*/*")
+    req = urllib.request.Request(url, headers=req_headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        if e.code == 403 and "rate limit" in detail.lower():
+            raise RuntimeError("GitHub API 速率限制 (HTTP 403)，可设置 `GITHUB_TOKEN` 环境变量后重试")
+        raise RuntimeError(f"请求失败 (HTTP {e.code}): {url}")
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"网络请求失败 ({e.reason}): {url}")
+    except TimeoutError:
+        raise RuntimeError(f"请求超时 ({timeout:.0f}s): {url}")
+
+
+def _download_url_to_file(url, dest_path, timeout=30.0):
+    data = _http_get_bytes(url, timeout=timeout, headers=_github_headers(accept="application/octet-stream"))
+    with open(dest_path, "wb") as f:
+        f.write(data)
+    return len(data)
+
+
+def fetch_github_releases(repo=None, timeout=15.0):
+    target_repo = (repo or os.environ.get("SPLYRA_GITHUB_REPO") or DEFAULT_GITHUB_REPO).strip()
+    url = f"https://api.github.com/repos/{target_repo}/releases?per_page=30"
+    raw = _http_get_bytes(url, timeout=timeout, headers=_github_headers())
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as e:
+        raise RuntimeError(f"解析 GitHub Releases JSON 失败: {e}")
+    if not isinstance(data, list):
+        raise RuntimeError(f"GitHub Releases 响应格式异常: {url}")
+    return data
+
+
+def _extract_release_summary(rel, channel):
+    tag = str(rel.get("tag_name") or "")
+    ver_tuple = parse_semver(tag)
+    assets = rel.get("assets") if isinstance(rel.get("assets"), list) else []
+    asset_map = {}
+    for a in assets:
+        if isinstance(a, dict) and a.get("name") and a.get("browser_download_url"):
+            asset_map[a["name"]] = {
+                "name": a["name"],
+                "url": a["browser_download_url"],
+                "size": a.get("size", 0),
+            }
+    stub_asset = None
+    if channel == "app":
+        stub_cands = [
+            v for k, v in asset_map.items()
+            if k.startswith("Splyra-stub-") and k.endswith(".apk")
+        ]
+        if stub_cands:
+            stub_cands.sort(key=lambda item: parse_semver(item["name"]) or (0, 0, 0), reverse=True)
+            stub_asset = stub_cands[0]
+    return {
+        "channel": channel,
+        "tag": tag,
+        "version": format_semver(ver_tuple) or tag,
+        "semver": ver_tuple,
+        "published_at": rel.get("published_at") or "",
+        "url": rel.get("html_url") or "",
+        "assets": asset_map,
+        "sha256_url": (asset_map.get("SHA256SUMS.txt") or {}).get("url"),
+        "stub_asset": stub_asset,
+    }
+
+
+def classify_latest_releases(releases):
+    channels = {
+        "cli": None,
+        "app": None,
+        "skill": None,
+        "stubs": None,
+    }
+    for rel in releases or []:
+        if not isinstance(rel, dict):
+            continue
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        tag = str(rel.get("tag_name") or "")
+        channel = None
+        if tag.startswith("cli-v"):
+            channel = "cli"
+        elif re.match(r"^v\d", tag):
+            channel = "app"
+        elif tag.startswith("skill-v"):
+            channel = "skill"
+        elif tag.startswith("stubs-v"):
+            channel = "stubs"
+        if not channel:
+            continue
+        cand = _extract_release_summary(rel, channel)
+        prev = channels[channel]
+        if prev is None:
+            channels[channel] = cand
+        else:
+            cand_key = (cand["semver"] or (0, 0, 0), cand["published_at"])
+            prev_key = (prev["semver"] or (0, 0, 0), prev["published_at"])
+            if cand_key > prev_key:
+                channels[channel] = cand
+    return channels
+
+
+def detect_cli_install_info():
+    is_frozen = bool(getattr(sys, "frozen", False))
+    exe_path = os.path.abspath(sys.executable if is_frozen else __file__)
+    exe_dir = os.path.dirname(exe_path)
+    is_git_repo = os.path.exists(os.path.join(exe_dir, ".git"))
+    bat_cand = os.path.join(exe_dir, "splyra.bat")
+    sibling_bat = bat_cand if (not is_frozen and os.path.isfile(bat_cand)) else None
+
+    path_symlink = None
+    which_splyra = shutil.which("splyra")
+    if which_splyra and os.path.islink(which_splyra):
+        abs_which = os.path.abspath(which_splyra)
+        if abs_which != exe_path and os.path.realpath(abs_which) == os.path.realpath(exe_path):
+            path_symlink = abs_which
+
+    return {
+        "is_frozen": is_frozen,
+        "executable_path": exe_path,
+        "install_dir": exe_dir,
+        "is_git_repo": is_git_repo,
+        "sibling_bat": sibling_bat,
+        "path_symlink": path_symlink,
+    }
+
+
+def _detect_local_cached_stub():
+    stub_dir = os.path.join(get_splyra_home(), "stub")
+    if not os.path.isdir(stub_dir):
+        return None
+    found = []
+    for fn in sorted(os.listdir(stub_dir)):
+        if fn.startswith("Splyra-stub-") and fn.endswith(".apk"):
+            full = os.path.join(stub_dir, fn)
+            if os.path.isfile(full):
+                found.append((parse_semver(fn) or (0, 0, 0), os.path.getmtime(full), fn, full))
+    if not found:
+        return None
+    found.sort(reverse=True)
+    ver_t, _, fn, full = found[0]
+    return {
+        "name": fn,
+        "path": full,
+        "version": format_semver(ver_t),
+    }
+
+
+def _fetch_release_checksums(sha_url, timeout=15.0):
+    if not sha_url:
+        return {}
+    raw = _http_get_bytes(sha_url, timeout=timeout, headers=_github_headers(accept="text/plain"))
+    return parse_sha256sums(raw.decode("utf-8", errors="replace"))
+
+
+def _download_verified_temp(url, target_dir, asset_name, expected_sha256, prefix, timeout=30.0):
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=prefix)
+    os.close(fd)
+    try:
+        nbytes = _download_url_to_file(url, tmp_path, timeout=timeout)
+        if expected_sha256 and not verify_file_sha256(tmp_path, expected_sha256):
+            actual = compute_file_sha256(tmp_path)
+            raise RuntimeError(
+                f"SHA-256 校验失败 ({asset_name}): 期望 {expected_sha256}, 实际 {actual}"
+            )
+        return tmp_path, nbytes
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def cmd_update(args):
+    repo = (getattr(args, "repo", None) or os.environ.get("SPLYRA_GITHUB_REPO") or DEFAULT_GITHUB_REPO).strip()
+    timeout = getattr(args, "timeout", 15.0)
+    do_apply = bool(getattr(args, "apply", False))
+    do_stub = bool(getattr(args, "stub", False))
+    force = bool(getattr(args, "force", False))
+
+    try:
+        releases = fetch_github_releases(repo=repo, timeout=timeout)
+    except Exception as e:
+        abort_cli(f"检查更新失败: {e}")
+
+    channels = classify_latest_releases(releases)
+    cli_rel = channels.get("cli")
+    app_rel = channels.get("app")
+    skill_rel = channels.get("skill")
+    stubs_rel = channels.get("stubs")
+
+    install_info = detect_cli_install_info()
+    local_stub = _detect_local_cached_stub()
+
+    cli_latest = cli_rel["version"] if cli_rel else None
+    cli_update_available = bool(cli_latest and is_newer_version(cli_latest, __version__))
+
+    stub_asset = app_rel.get("stub_asset") if app_rel else None
+    stub_latest_ver = format_semver(parse_semver(stub_asset["name"])) if stub_asset else (app_rel["version"] if app_rel else None)
+    stub_update_available = bool(
+        stub_asset and (
+            local_stub is None
+            or not local_stub.get("version")
+            or is_newer_version(stub_latest_ver, local_stub["version"])
+        )
+    )
+
+    payload = {
+        "ok": True,
+        "repo": repo,
+        "cli": {
+            "current": __version__,
+            "latest": cli_latest,
+            "tag": cli_rel["tag"] if cli_rel else None,
+            "update_available": cli_update_available,
+            "url": cli_rel["url"] if cli_rel else None,
+            "is_frozen": install_info["is_frozen"],
+            "is_git_repo": install_info["is_git_repo"],
+            "executable_path": install_info["executable_path"],
+            "applied": False,
+        },
+        "app": {
+            "latest": app_rel["version"] if app_rel else None,
+            "tag": app_rel["tag"] if app_rel else None,
+            "url": app_rel["url"] if app_rel else None,
+            "stub_asset": stub_asset["name"] if stub_asset else None,
+            "local_stub": local_stub,
+            "stub_update_available": stub_update_available,
+            "stub_updated": False,
+        },
+        "skill": {
+            "latest": skill_rel["version"] if skill_rel else None,
+            "tag": skill_rel["tag"] if skill_rel else None,
+            "url": skill_rel["url"] if skill_rel else None,
+        },
+        "stubs": {
+            "latest": stubs_rel["version"] if stubs_rel else None,
+            "tag": stubs_rel["tag"] if stubs_rel else None,
+            "url": stubs_rel["url"] if stubs_rel else None,
+        },
+    }
+
+    if not _JSON_MODE:
+        log_info(f"仓库: {repo}")
+        cli_status = (
+            f"{Color.YELLOW}发现新版本 {cli_latest}{Color.RESET}"
+            if cli_update_available
+            else f"{Color.GREEN}已是最新{Color.RESET}"
+            if cli_latest
+            else f"{Color.GRAY}暂无发布{Color.RESET}"
+        )
+        _safe_print(f"  CLI   : 当前 v{__version__} -> 最新 {cli_rel['tag'] if cli_rel else '无'} ({cli_status})")
+        if app_rel:
+            stub_hint = f" · Stub={stub_asset['name']}" if stub_asset else ""
+            local_stub_str = f" [本地缓存: {local_stub['name']}]" if local_stub else ""
+            _safe_print(f"  App   : 最新 {app_rel['tag']}{stub_hint}{local_stub_str}")
+        else:
+            _safe_print("  App   : 暂无正式发布")
+        if skill_rel:
+            _safe_print(f"  Skill : 最新 {skill_rel['tag']}")
+        if stubs_rel:
+            _safe_print(f"  Stubs : 最新 {stubs_rel['tag']}")
+
+    if do_apply:
+        if not cli_rel:
+            abort_cli("远程未找到任何 `cli-v*` 发布版本，无法执行自更新")
+        if install_info["is_git_repo"] and not force:
+            abort_cli(
+                f"当前 splyra 位于 Git 仓库目录 ({install_info['install_dir']})，默认拒绝直接覆盖。\n"
+                "  请运行 `git pull` 更新源码，或传入 `--force` 强制覆盖当前文件。"
+            )
+        if not cli_update_available and not force:
+            log_success(f"splyra v{__version__} 已是最新版本（如需强制重装可加 `--force`）")
+        else:
+            asset_name = "splyra-windows-x64.exe" if install_info["is_frozen"] else "splyra"
+            asset = cli_rel["assets"].get(asset_name)
+            if not asset:
+                abort_cli(f"Release {cli_rel['tag']} 中缺少资产 `{asset_name}`")
+            try:
+                checksums = _fetch_release_checksums(cli_rel.get("sha256_url"), timeout=timeout)
+                expected = checksums.get(asset_name)
+                if cli_rel.get("sha256_url") and not expected:
+                    raise RuntimeError(f"SHA256SUMS.txt 中未包含 `{asset_name}` 的校验值")
+                target_path = install_info["executable_path"]
+                target_dir = os.path.dirname(target_path)
+                tmp_path, nbytes = _download_verified_temp(
+                    asset["url"],
+                    target_dir=target_dir,
+                    asset_name=asset_name,
+                    expected_sha256=expected,
+                    prefix=".splyra-update-",
+                    timeout=max(timeout, 30.0),
+                )
+                if not install_info["is_frozen"] and os.name != "nt":
+                    mode = os.stat(target_path).st_mode if os.path.exists(target_path) else 0o755
+                    os.chmod(tmp_path, mode | 0o111)
+                if install_info["is_frozen"] and os.name == "nt":
+                    old_path = target_path + ".old"
+                    try:
+                        if os.path.exists(old_path):
+                            os.remove(old_path)
+                    except OSError:
+                        pass
+                    os.replace(target_path, old_path)
+                    os.replace(tmp_path, target_path)
+                else:
+                    os.replace(tmp_path, target_path)
+
+                updated_bat = False
+                bat_path = install_info.get("sibling_bat")
+                bat_asset = cli_rel["assets"].get("splyra.bat")
+                if not install_info["is_frozen"] and bat_path and bat_asset:
+                    bat_expected = checksums.get("splyra.bat")
+                    if cli_rel.get("sha256_url") and not bat_expected:
+                        raise RuntimeError("SHA256SUMS.txt 中未包含 `splyra.bat` 的校验值")
+                    bat_tmp, _ = _download_verified_temp(
+                        bat_asset["url"],
+                        target_dir=os.path.dirname(bat_path),
+                        asset_name="splyra.bat",
+                        expected_sha256=bat_expected,
+                        prefix=".splyra-bat-",
+                        timeout=max(timeout, 30.0),
+                    )
+                    os.replace(bat_tmp, bat_path)
+                    updated_bat = True
+
+                payload["cli"]["applied"] = True
+                payload["cli"]["updated_to"] = cli_latest
+                payload["cli"]["sha256_verified"] = bool(expected)
+                payload["cli"]["updated_bat"] = updated_bat
+                payload["cli"]["bytes"] = nbytes
+                log_success(
+                    f"CLI 已更新到 {cli_rel['tag']} ({format_human_size(nbytes)})"
+                    + (" [SHA-256 已校验]" if expected else "")
+                )
+            except Exception as e:
+                abort_cli(f"CLI 自更新失败: {e}")
+
+    if do_stub:
+        if not app_rel or not stub_asset:
+            abort_cli("远程最新 `v*` Release 中未找到 `Splyra-stub-*.apk` 资产")
+        try:
+            checksums = _fetch_release_checksums(app_rel.get("sha256_url"), timeout=timeout)
+            expected = checksums.get(stub_asset["name"])
+            if app_rel.get("sha256_url") and checksums and not expected:
+                raise RuntimeError(f"SHA256SUMS.txt 中未包含 `{stub_asset['name']}` 的校验值")
+            stub_dir = os.path.join(get_splyra_home(), "stub")
+            tmp_stub, nbytes = _download_verified_temp(
+                stub_asset["url"],
+                target_dir=stub_dir,
+                asset_name=stub_asset["name"],
+                expected_sha256=expected,
+                prefix=".splyra-stub-",
+                timeout=max(timeout, 60.0),
+            )
+            dest_stub = os.path.join(stub_dir, stub_asset["name"])
+            os.replace(tmp_stub, dest_stub)
+            pruned = []
+            for fn in os.listdir(stub_dir):
+                if fn != stub_asset["name"] and fn.startswith("Splyra-stub-") and fn.endswith(".apk"):
+                    old_fp = os.path.join(stub_dir, fn)
+                    if os.path.isfile(old_fp):
+                        os.remove(old_fp)
+                        pruned.append(old_fp)
+            payload["app"]["stub_updated"] = True
+            payload["app"]["stub_path"] = dest_stub
+            payload["app"]["stub_bytes"] = nbytes
+            payload["app"]["sha256_verified"] = bool(expected)
+            payload["app"]["pruned_stubs"] = pruned
+            log_success(
+                f"Stub APK 已更新到 {dest_stub} ({format_human_size(nbytes)})"
+                + (" [SHA-256 已校验]" if expected else "")
+            )
+            if pruned:
+                log_info(f"已清理旧版 Stub 缓存 ({len(pruned)} 个)")
+        except Exception as e:
+            abort_cli(f"下载 Stub APK 失败: {e}")
+
+    if not do_apply and not do_stub and not _JSON_MODE:
+        hints = []
+        if cli_update_available:
+            hints.append("更新 CLI: `splyra update --apply`")
+        if stub_update_available:
+            hints.append("更新 Stub 缓存: `splyra update --stub`")
+        if hints:
+            log_info("建议操作: " + " | ".join(hints))
+        if cli_rel and cli_rel.get("url"):
+            _safe_print(f"  CLI 发布页: {cli_rel['url']}")
+
+    if _JSON_MODE:
+        emit_json(payload)
+
+
+def _is_keystore_file(filename):
+    low = str(filename).lower()
+    return low == "keystore.properties" or low.endswith(".jks") or low.endswith(".keystore")
+
+
+def _scan_splyra_home(splyra_home, keep_keystore=False):
+    all_files = []
+    remove_files = []
+    keep_files = []
+    keystore_files = []
+    total_bytes = 0
+    remove_bytes = 0
+    if os.path.isdir(splyra_home):
+        for root, dirs, files in os.walk(splyra_home):
+            dirs.sort()
+            for fn in sorted(files):
+                fp = os.path.join(root, fn)
+                try:
+                    sz = os.path.getsize(fp)
+                except OSError:
+                    sz = 0
+                is_ks = _is_keystore_file(fn)
+                entry = {"path": fp, "size": sz, "is_keystore": is_ks}
+                all_files.append(entry)
+                total_bytes += sz
+                if is_ks:
+                    keystore_files.append(fp)
+                if keep_keystore and is_ks:
+                    keep_files.append(entry)
+                else:
+                    remove_files.append(entry)
+                    remove_bytes += sz
+    return {
+        "exists": os.path.exists(splyra_home),
+        "all_files": all_files,
+        "remove_files": remove_files,
+        "keep_files": keep_files,
+        "keystore_files": keystore_files,
+        "total_bytes": total_bytes,
+        "remove_bytes": remove_bytes,
+    }
+
+
+def _prune_empty_dirs(root_dir):
+    if not os.path.isdir(root_dir):
+        return
+    for root, dirs, files in os.walk(root_dir, topdown=False):
+        if not dirs and not files:
+            try:
+                os.rmdir(root)
+            except OSError:
+                pass
+        elif os.path.isdir(root) and not os.listdir(root):
+            try:
+                os.rmdir(root)
+            except OSError:
+                pass
+
+
+def cmd_uninstall(args):
+    splyra_home = get_splyra_home()
+    cache_only = bool(getattr(args, "cache_only", False))
+    keep_keystore = bool(getattr(args, "keep_keystore", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    assume_yes = bool(getattr(args, "yes", False))
+    force = bool(getattr(args, "force", False))
+
+    home_scan = _scan_splyra_home(splyra_home, keep_keystore=keep_keystore)
+    install_info = detect_cli_install_info()
+    exe_path = install_info["executable_path"]
+
+    if cache_only:
+        cli_action = "skipped_cache_only"
+        cli_remove_paths = []
+    elif install_info["is_git_repo"] and not force:
+        cli_action = "skipped_git_repo"
+        cli_remove_paths = []
+    else:
+        cli_action = "remove"
+        cli_remove_paths = [p for p in (
+            install_info["path_symlink"],
+            install_info["sibling_bat"],
+            exe_path + ".old" if os.path.isfile(exe_path + ".old") else None,
+            exe_path,
+        ) if p and (os.path.lexists(p) or os.path.exists(p))]
+
+    home_will_change = home_scan["exists"] and (
+        not keep_keystore or len(home_scan["remove_files"]) > 0
+    )
+
+    payload = {
+        "ok": True,
+        "dry_run": dry_run,
+        "cache_only": cache_only,
+        "keep_keystore": keep_keystore,
+        "splyra_home": splyra_home,
+        "home_exists": home_scan["exists"],
+        "home_files": [e["path"] for e in home_scan["all_files"]],
+        "home_remove_files": [e["path"] for e in home_scan["remove_files"]],
+        "home_keep_files": [e["path"] for e in home_scan["keep_files"]],
+        "home_remove_bytes": home_scan["remove_bytes"],
+        "cli_action": cli_action,
+        "cli_executable": exe_path,
+        "cli_remove_paths": cli_remove_paths,
+        "is_git_repo": install_info["is_git_repo"],
+        "removed": [],
+    }
+
+    if not home_will_change and not cli_remove_paths:
+        if not _JSON_MODE:
+            if cli_action == "skipped_git_repo":
+                log_info(f"未发现本地缓存 ({splyra_home})；当前 CLI 位于 Git 仓库中已自动保护 ({exe_path})")
+            else:
+                log_info(f"未发现可清理的 `{splyra_home}` 缓存或独立 CLI 文件")
+        else:
+            emit_json(payload)
+        return
+
+    if not _JSON_MODE:
+        log_info(("预览卸载计划 (--dry-run):" if dry_run else "即将清理以下 Splyra 本机文件:"))
+        if home_will_change:
+            _safe_print(
+                f"  • 数据/缓存目录: {splyra_home} "
+                f"({len(home_scan['remove_files'])} 个文件, {format_human_size(home_scan['remove_bytes'])})"
+            )
+            for entry in home_scan["remove_files"][:12]:
+                _safe_print(f"      - {entry['path']} ({format_human_size(entry['size'])})")
+            if len(home_scan["remove_files"]) > 12:
+                _safe_print(f"      ... 其余 {len(home_scan['remove_files']) - 12} 个文件")
+            if keep_keystore and home_scan["keep_files"]:
+                _safe_print(f"    (保留 {len(home_scan['keep_files'])} 个签名密钥文件: --keep-keystore)")
+        elif home_scan["exists"] and keep_keystore:
+            _safe_print(f"  • 数据/缓存目录: {splyra_home}（仅含受保留的签名文件，跳过删除）")
+
+        if cli_remove_paths:
+            for cp in cli_remove_paths:
+                _safe_print(f"  • CLI 文件: {cp}")
+        elif cli_action == "skipped_git_repo":
+            log_warn(f"CLI 位于 Git 仓库目录 ({install_info['install_dir']})，保留源码文件 {exe_path}（若确定删除请加 `--force`）")
+        elif cli_action == "skipped_cache_only":
+            _safe_print(f"  • CLI 文件: {exe_path}（--cache-only 已跳过）")
+
+    if dry_run:
+        if _JSON_MODE:
+            emit_json(payload)
+        return
+
+    if not assume_yes:
+        if not sys.stdin.isatty():
+            abort_cli("非交互终端执行卸载请加 `-y/--yes` 确认（预览请先运行 `splyra uninstall --dry-run`）")
+        if home_scan["keystore_files"] and not keep_keystore and home_will_change:
+            log_warn("注意: 目录中存在签名密钥文件（如 keystore.properties / *.keystore），如需保留请改用 `--keep-keystore`")
+        try:
+            ans = input("确认执行卸载清理? [y/N]: ").strip().lower()
+        except EOFError:
+            ans = ""
+        if ans not in ("y", "yes"):
+            log_info("已取消卸载操作")
+            return
+
+    removed = []
+    if home_will_change:
+        if not keep_keystore:
+            shutil.rmtree(splyra_home)
+            removed.append(splyra_home)
+        else:
+            for entry in home_scan["remove_files"]:
+                fp = entry["path"]
+                if os.path.isfile(fp) or os.path.islink(fp):
+                    os.remove(fp)
+                    removed.append(fp)
+            _prune_empty_dirs(splyra_home)
+
+    scheduled_windows_delete = False
+    for cp in cli_remove_paths:
+        if cp == exe_path and install_info["is_frozen"] and os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+            subprocess.Popen(
+                ["cmd", "/c", "ping", "127.0.0.1", "-n", "2", ">nul", "&", "del", "/f", "/q", exe_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+            scheduled_windows_delete = True
+            removed.append(cp)
+        elif os.path.islink(cp) or os.path.isfile(cp):
+            os.remove(cp)
+            removed.append(cp)
+
+    payload["removed"] = removed
+    payload["scheduled_windows_delete"] = scheduled_windows_delete
+
+    if _JSON_MODE:
+        emit_json(payload)
+        return
+
+    log_success(f"本机清理完成，共处理 {len(removed)} 项")
+    if scheduled_windows_delete:
+        log_info(f"Windows 可执行文件 `{exe_path}` 将在进程退出后自动删除")
+    log_info("提示: 本卸载仅清理本机环境，手机端已推送的持久化脚本未受影响（如需清理请连接设备执行 `splyra scripts clear --all`）")
+
+
 # ==================== 主入口 ====================
 
 def main():
@@ -4027,6 +4724,8 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""常用示例:
   splyra doctor                 自检本机 adb、设备、LSPosed 与模块状态 (支持 -p <pkg>)
+  splyra update [--apply|--stub] 检查 GitHub 最新版本、更新 CLI 或下载 Stub APK 缓存
+  splyra uninstall [--dry-run]  清理本机 ~/.splyra 缓存并卸载独立安装的 CLI
   splyra init my-mod            创建标准化项目目录与 LuaLS 智能提示配置
   splyra -P ./my-mod            打包并运行项目目录（多文件 require + assets 资源支持）
   splyra build ./my-mod         打包为独立可安装 Xposed 模块 APK（或加 --sly 仅出单文件包）
@@ -4053,7 +4752,7 @@ def main():
     parser.add_argument("--force", action="store_true", help="强制跳过作用域与字节码 ABI 冲突校验")
     parser.add_argument("-r", "--reload", action="store_true", help="触发 API 102 模块热重载（仅适用于更新模块 APK 后；热运行脚本请用 eval -f）")
     parser.add_argument("-e", "--eval", dest="top_eval", help="直接发送一段 Lua 代码在目标进程运行")
-    parser.add_argument("--json", action="store_true", help="以结构化 JSON 格式输出（适用于 eval / info / doctor / logs）")
+    parser.add_argument("--json", action="store_true", help="以结构化 JSON 格式输出（适用于 eval / info / doctor / logs / update / uninstall）")
     parser.add_argument("--timeout", type=float, default=60.0, help="eval 请求读取响应超时时间（秒，默认: 60）")
     parser.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help=f"REPL 本地转发端口 (默认: {DEFAULT_REPL_PORT})")
     parser.add_argument("--dest", help=f"强制推送到设备具体路径 (默认优先使用 LSPosed RemoteFile；无包名回退路径为 {DEFAULT_REMOTE_LUA})")
@@ -4190,6 +4889,30 @@ def main():
     p_doctor.add_argument("-p", "--package", default=argparse.SUPPRESS, help="可选，顺带诊断指定目标包名或片段")
     p_doctor.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 格式输出")
 
+    p_update = subparsers.add_parser(
+        "update",
+        aliases=["check-update"],
+        help="检查 GitHub 最新版本，并支持自动更新 CLI 或下载最新 Stub APK 缓存",
+    )
+    p_update.add_argument("--check", action="store_true", help="仅检查各组件最新版本（默认行为）")
+    p_update.add_argument("--apply", "--self", dest="apply", action="store_true", help="下载并原地更新当前 splyra CLI（自动校验 SHA-256）")
+    p_update.add_argument("--stub", action="store_true", help="下载最新 Splyra-stub-*.apk 到 ~/.splyra/stub/（自动校验并清理旧版 Stub）")
+    p_update.add_argument("--repo", default=None, help=f"GitHub 仓库 (默认: {DEFAULT_GITHUB_REPO})")
+    p_update.add_argument("--timeout", type=float, default=15.0, help="网络请求超时时间（秒，默认: 15）")
+    p_update.add_argument("--force", action="store_true", default=argparse.SUPPRESS, help="在 Git 仓库内或已是最新版本时仍强制执行 --apply 覆盖")
+    p_update.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 格式输出")
+
+    p_uninstall = subparsers.add_parser(
+        "uninstall",
+        help="清理本机 ~/.splyra 缓存/密钥与独立安装的 Splyra CLI",
+    )
+    p_uninstall.add_argument("--cache-only", action="store_true", help="仅清理 ~/.splyra 数据缓存，保留当前 CLI 程序")
+    p_uninstall.add_argument("--keep-keystore", action="store_true", help="清理缓存时保留 keystore.properties 与 *.jks/*.keystore 签名文件")
+    p_uninstall.add_argument("--dry-run", action="store_true", help="仅预览将删除的文件与体积，不执行实际删除")
+    p_uninstall.add_argument("-y", "--yes", action="store_true", help="跳过交互确认直接执行清理")
+    p_uninstall.add_argument("--force", action="store_true", default=argparse.SUPPRESS, help="允许在 Git 仓库目录中一并删除 CLI 文件")
+    p_uninstall.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 格式输出")
+
     p_eval = subparsers.add_parser("eval", help="单次执行 Lua 代码或脚本/.luac 文件")
     p_eval.add_argument("code", nargs="?", help="Lua 代码字符串")
     p_eval.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名或片段")
@@ -4234,6 +4957,14 @@ def main():
 
     if args.subcommand == "doctor":
         cmd_doctor(args)
+        return
+
+    if args.subcommand in ("update", "check-update"):
+        cmd_update(args)
+        return
+
+    if args.subcommand == "uninstall":
+        cmd_uninstall(args)
         return
 
     if args.subcommand in ("info", "reload", "scope", "push", "scripts", "log", "logs", "run", "eval", "repl") or args.top_eval or args.package or args.script or getattr(args, "project", None):

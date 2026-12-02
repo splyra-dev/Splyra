@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -1255,6 +1256,279 @@ class SplyraCliTests(unittest.TestCase):
                  patch.object(splyra.shutil, "which", return_value=None):
                 self.assertEqual(splyra._find_android_build_tool("zipalign", is_windows=True), zipalign_exe)
                 self.assertEqual(splyra._find_android_build_tool("apksigner", is_windows=True), apksigner_bat)
+
+    def test_update_check_and_apply_and_stub_download(self):
+        # 1) semver & multi-channel release classification
+        self.assertEqual(splyra.parse_semver("cli-v1.2.3"), (1, 2, 3))
+        self.assertEqual(splyra.parse_semver("Splyra-stub-0.4.1-3-g8e4b671.apk"), (0, 4, 1))
+        self.assertTrue(splyra.is_newer_version("1.3.0", "1.2.0"))
+        self.assertFalse(splyra.is_newer_version("1.2.0", "1.2.0"))
+
+        new_cli_bytes = b"#!/usr/bin/env python3\n__version__ = '9.9.9'\n"
+        new_cli_sha = hashlib.sha256(new_cli_bytes).hexdigest()
+        new_stub_bytes = b"PK\x03\x04stub-apk-v0.5.0"
+        new_stub_sha = hashlib.sha256(new_stub_bytes).hexdigest()
+
+        releases = [
+            {
+                "tag_name": "cli-v9.9.9",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-01T10:00:00Z",
+                "html_url": "https://github.com/splyra-dev/Splyra/releases/tag/cli-v9.9.9",
+                "assets": [
+                    {"name": "splyra", "browser_download_url": "https://dl/cli/splyra", "size": len(new_cli_bytes)},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://dl/cli/SHA256SUMS.txt", "size": 100},
+                ],
+            },
+            {
+                "tag_name": "v0.5.0",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-01T09:00:00Z",
+                "html_url": "https://github.com/splyra-dev/Splyra/releases/tag/v0.5.0",
+                "assets": [
+                    {"name": "Splyra-stub-0.5.0.apk", "browser_download_url": "https://dl/app/stub.apk", "size": len(new_stub_bytes)},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://dl/app/SHA256SUMS.txt", "size": 100},
+                ],
+            },
+            {
+                "tag_name": "skill-v1.4.0",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-01T08:00:00Z",
+                "html_url": "https://github.com/splyra-dev/Splyra/releases/tag/skill-v1.4.0",
+                "assets": [],
+            },
+            {
+                "tag_name": "stubs-v1.1.0",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-01T07:00:00Z",
+                "html_url": "https://github.com/splyra-dev/Splyra/releases/tag/stubs-v1.1.0",
+                "assets": [],
+            },
+            {
+                "tag_name": "cli-v99.0.0-draft",
+                "draft": True,
+                "prerelease": False,
+                "published_at": "2026-12-02T00:00:00Z",
+                "html_url": "https://github.com/splyra-dev/Splyra/releases/tag/draft",
+                "assets": [],
+            },
+        ]
+
+        classified = splyra.classify_latest_releases(releases)
+        self.assertEqual(classified["cli"]["tag"], "cli-v9.9.9")
+        self.assertEqual(classified["app"]["tag"], "v0.5.0")
+        self.assertEqual(classified["skill"]["tag"], "skill-v1.4.0")
+        self.assertEqual(classified["stubs"]["tag"], "stubs-v1.1.0")
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            splyra_home = os.path.join(tmpd, "home_splyra")
+            stub_dir = os.path.join(splyra_home, "stub")
+            os.makedirs(stub_dir, exist_ok=True)
+            old_stub = os.path.join(stub_dir, "Splyra-stub-0.4.1.apk")
+            with open(old_stub, "wb") as f:
+                f.write(b"old-stub")
+
+            standalone_dir = os.path.join(tmpd, "bin")
+            os.makedirs(standalone_dir, exist_ok=True)
+            standalone_cli = os.path.join(standalone_dir, "splyra")
+            with open(standalone_cli, "wb") as f:
+                f.write(b"#!/usr/bin/env python3\n__version__ = '1.0.0'\n")
+            os.chmod(standalone_cli, 0o755)
+
+            repo_dir = os.path.join(tmpd, "repo")
+            os.makedirs(os.path.join(repo_dir, ".git"), exist_ok=True)
+            repo_cli = os.path.join(repo_dir, "splyra")
+            with open(repo_cli, "wb") as f:
+                f.write(b"repo-cli")
+
+            def fake_http_get(url, timeout=15.0, headers=None):
+                if url == "https://dl/cli/SHA256SUMS.txt":
+                    return f"{new_cli_sha}  splyra\n".encode("utf-8")
+                if url == "https://dl/cli/splyra":
+                    return new_cli_bytes
+                if url == "https://dl/app/SHA256SUMS.txt":
+                    return f"{new_stub_sha}  Splyra-stub-0.5.0.apk\n".encode("utf-8")
+                if url == "https://dl/app/stub.apk":
+                    return new_stub_bytes
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            try:
+                with patch.dict(os.environ, {"SPLYRA_HOME": splyra_home}, clear=False), \
+                     patch.object(splyra, "fetch_github_releases", return_value=releases), \
+                     patch.object(splyra, "_http_get_bytes", side_effect=fake_http_get):
+
+                    # Check JSON output
+                    splyra.set_json_mode(True)
+                    buf = io.StringIO()
+                    with patch.object(splyra, "detect_cli_install_info", return_value={
+                        "is_frozen": False,
+                        "executable_path": standalone_cli,
+                        "install_dir": standalone_dir,
+                        "is_git_repo": False,
+                        "sibling_bat": None,
+                        "path_symlink": None,
+                    }):
+                        with redirect_stdout(buf):
+                            splyra.cmd_update(argparse.Namespace(apply=False, stub=False, force=False, repo=None, timeout=10.0))
+                    data = json.loads(buf.getvalue())
+                    self.assertTrue(data["ok"])
+                    self.assertTrue(data["cli"]["update_available"])
+                    self.assertEqual(data["app"]["stub_asset"], "Splyra-stub-0.5.0.apk")
+                    self.assertTrue(data["app"]["stub_update_available"])
+
+                    # Reject overwrite inside git repo without --force
+                    with patch.object(splyra, "detect_cli_install_info", return_value={
+                        "is_frozen": False,
+                        "executable_path": repo_cli,
+                        "install_dir": repo_dir,
+                        "is_git_repo": True,
+                        "sibling_bat": None,
+                        "path_symlink": None,
+                    }):
+                        with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
+                            splyra.cmd_update(argparse.Namespace(apply=True, stub=False, force=False, repo=None, timeout=10.0))
+
+                    # Fail closed on SHA-256 mismatch
+                    with patch.object(splyra, "detect_cli_install_info", return_value={
+                        "is_frozen": False,
+                        "executable_path": standalone_cli,
+                        "install_dir": standalone_dir,
+                        "is_git_repo": False,
+                        "sibling_bat": None,
+                        "path_symlink": None,
+                    }), patch.object(splyra, "_http_get_bytes", side_effect=lambda url, **k: (
+                        ("0" * 64 + "  splyra\n").encode("utf-8") if url.endswith("SHA256SUMS.txt") else new_cli_bytes
+                    )):
+                        with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
+                            splyra.cmd_update(argparse.Namespace(apply=True, stub=False, force=False, repo=None, timeout=10.0))
+
+                    # Apply CLI update + Stub APK download
+                    buf_apply = io.StringIO()
+                    with patch.object(splyra, "detect_cli_install_info", return_value={
+                        "is_frozen": False,
+                        "executable_path": standalone_cli,
+                        "install_dir": standalone_dir,
+                        "is_git_repo": False,
+                        "sibling_bat": None,
+                        "path_symlink": None,
+                    }):
+                        with redirect_stdout(buf_apply):
+                            splyra.cmd_update(argparse.Namespace(apply=True, stub=True, force=False, repo=None, timeout=10.0))
+                    applied = json.loads(buf_apply.getvalue())
+                    self.assertTrue(applied["cli"]["applied"])
+                    self.assertTrue(applied["cli"]["sha256_verified"])
+                    self.assertTrue(applied["app"]["stub_updated"])
+                    with open(standalone_cli, "rb") as f:
+                        self.assertEqual(f.read(), new_cli_bytes)
+                    new_stub_path = os.path.join(stub_dir, "Splyra-stub-0.5.0.apk")
+                    self.assertTrue(os.path.isfile(new_stub_path))
+                    self.assertFalse(os.path.exists(old_stub), "older cached stub must be pruned after upgrade")
+            finally:
+                splyra.reset_runtime_caches()
+
+    def test_uninstall_cache_keep_keystore_dry_run_and_git_guard(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            splyra_home = os.path.join(tmpd, "splyra_home")
+            stub_dir = os.path.join(splyra_home, "stub")
+            os.makedirs(stub_dir, exist_ok=True)
+            stub_apk = os.path.join(stub_dir, "Splyra-stub-0.4.1.apk")
+            ks_props = os.path.join(splyra_home, "keystore.properties")
+            dbg_ks = os.path.join(splyra_home, "debug.keystore")
+            cache_f = os.path.join(splyra_home, "cache.json")
+            for p, content in (
+                (stub_apk, b"apkbytes"),
+                (ks_props, b"storeFile=release.jks\n"),
+                (dbg_ks, b"ksbytes"),
+                (cache_f, b"{}"),
+            ):
+                with open(p, "wb") as f:
+                    f.write(content)
+
+            bin_dir = os.path.join(tmpd, "bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            standalone_cli = os.path.join(bin_dir, "splyra")
+            bat_cli = os.path.join(bin_dir, "splyra.bat")
+            for p in (standalone_cli, bat_cli):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("echo splyra\n")
+
+            git_dir = os.path.join(tmpd, "repo")
+            os.makedirs(os.path.join(git_dir, ".git"), exist_ok=True)
+            repo_cli = os.path.join(git_dir, "splyra")
+            with open(repo_cli, "w", encoding="utf-8") as f:
+                f.write("repo-splyra\n")
+
+            try:
+                splyra.set_json_mode(True)
+                with patch.dict(os.environ, {"SPLYRA_HOME": splyra_home}, clear=False):
+                    # 1) --dry-run preserves everything and plans removal
+                    buf_dry = io.StringIO()
+                    with patch.object(splyra, "detect_cli_install_info", return_value={
+                        "is_frozen": False,
+                        "executable_path": repo_cli,
+                        "install_dir": git_dir,
+                        "is_git_repo": True,
+                        "sibling_bat": None,
+                        "path_symlink": None,
+                    }):
+                        with redirect_stdout(buf_dry):
+                            splyra.cmd_uninstall(argparse.Namespace(
+                                cache_only=False, keep_keystore=False, dry_run=True, yes=False, force=False,
+                            ))
+                    dry = json.loads(buf_dry.getvalue())
+                    self.assertTrue(dry["dry_run"])
+                    self.assertEqual(dry["cli_action"], "skipped_git_repo")
+                    self.assertEqual(len(dry["home_remove_files"]), 4)
+                    self.assertTrue(os.path.isfile(cache_f))
+
+                    # 2) --cache-only --keep-keystore deletes stub + cache but keeps keystore files
+                    buf_keep = io.StringIO()
+                    with patch.object(splyra, "detect_cli_install_info", return_value={
+                        "is_frozen": False,
+                        "executable_path": repo_cli,
+                        "install_dir": git_dir,
+                        "is_git_repo": True,
+                        "sibling_bat": None,
+                        "path_symlink": None,
+                    }):
+                        with redirect_stdout(buf_keep):
+                            splyra.cmd_uninstall(argparse.Namespace(
+                                cache_only=True, keep_keystore=True, yes=True, dry_run=False, force=False,
+                            ))
+                    keep_res = json.loads(buf_keep.getvalue())
+                    self.assertTrue(keep_res["ok"])
+                    self.assertFalse(os.path.exists(stub_apk))
+                    self.assertFalse(os.path.exists(cache_f))
+                    self.assertFalse(os.path.exists(stub_dir))  # empty subdir pruned
+                    self.assertTrue(os.path.isfile(ks_props))
+                    self.assertTrue(os.path.isfile(dbg_ks))
+
+                    # 3) Full uninstall outside git repo deletes remaining home + CLI + splyra.bat
+                    buf_full = io.StringIO()
+                    with patch.object(splyra, "detect_cli_install_info", return_value={
+                        "is_frozen": False,
+                        "executable_path": standalone_cli,
+                        "install_dir": bin_dir,
+                        "is_git_repo": False,
+                        "sibling_bat": bat_cli,
+                        "path_symlink": None,
+                    }):
+                        with redirect_stdout(buf_full):
+                            splyra.cmd_uninstall(argparse.Namespace(
+                                cache_only=False, keep_keystore=False, yes=True, dry_run=False, force=False,
+                            ))
+                    full_res = json.loads(buf_full.getvalue())
+                    self.assertTrue(full_res["ok"])
+                    self.assertFalse(os.path.exists(splyra_home))
+                    self.assertFalse(os.path.exists(standalone_cli))
+                    self.assertFalse(os.path.exists(bat_cli))
+                    self.assertTrue(os.path.isfile(repo_cli), "git checkout CLI was protected")
+            finally:
+                splyra.reset_runtime_caches()
 
 
 if __name__ == "__main__":

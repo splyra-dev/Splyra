@@ -113,8 +113,6 @@ import top.yukonga.miuix.kmp.icon.extended.AddFolder
 import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.icon.extended.Delete
 import top.yukonga.miuix.kmp.icon.extended.Edit
-import top.yukonga.miuix.kmp.icon.extended.ExpandLess
-import top.yukonga.miuix.kmp.icon.extended.ExpandMore
 import top.yukonga.miuix.kmp.icon.extended.Folder
 import top.yukonga.miuix.kmp.icon.extended.FolderFill
 import top.yukonga.miuix.kmp.icon.extended.Import
@@ -336,7 +334,7 @@ fun ProjectEditorScreen(
             drawerState.isOpen -> scope.launch { drawerState.close() }
             showSearchBar -> {
                 showSearchBar = false
-                editorRef?.searcher?.stopSearch()
+                runCatching { editorRef?.searcher?.stopSearch() }
             }
             else -> {
                 saveAllDirtyTabs(showFeedback = false)
@@ -586,7 +584,7 @@ fun ProjectEditorScreen(
                                         selected = showSearchBar,
                                         onClick = {
                                             showSearchBar = !showSearchBar
-                                            if (!showSearchBar) editorRef?.searcher?.stopSearch()
+                                            if (!showSearchBar) runCatching { editorRef?.searcher?.stopSearch() }
                                         },
                                     ),
                                     GlassMenuItem(
@@ -738,21 +736,41 @@ fun ProjectEditorScreen(
                             onQueryChange = { searchQuery = it },
                             replacement = replaceQuery,
                             onReplacementChange = { replaceQuery = it },
-                            onPrev = { editorRef?.searcher?.gotoPrevious() },
-                            onNext = { editorRef?.searcher?.gotoNext() },
+                            onPrev = {
+                                if (searchQuery.isNotEmpty()) {
+                                    runCatching {
+                                        val searcher = editorRef?.searcher ?: return@runCatching
+                                        if (searcher.hasQuery()) searcher.gotoPrevious()
+                                    }
+                                }
+                            },
+                            onNext = {
+                                if (searchQuery.isNotEmpty()) {
+                                    runCatching {
+                                        val searcher = editorRef?.searcher ?: return@runCatching
+                                        if (searcher.hasQuery()) searcher.gotoNext()
+                                    }
+                                }
+                            },
                             onReplace = {
                                 if (searchQuery.isNotEmpty()) {
-                                    editorRef?.searcher?.replaceCurrentMatch(replaceQuery)
+                                    runCatching {
+                                        val searcher = editorRef?.searcher ?: return@runCatching
+                                        if (searcher.hasQuery()) searcher.replaceCurrentMatch(replaceQuery)
+                                    }
                                 }
                             },
                             onReplaceAll = {
                                 if (searchQuery.isNotEmpty()) {
-                                    editorRef?.searcher?.replaceAll(replaceQuery)
+                                    runCatching {
+                                        val searcher = editorRef?.searcher ?: return@runCatching
+                                        if (searcher.hasQuery()) searcher.replaceAll(replaceQuery)
+                                    }
                                 }
                             },
                             onClose = {
                                 showSearchBar = false
-                                editorRef?.searcher?.stopSearch()
+                                runCatching { editorRef?.searcher?.stopSearch() }
                             },
                         )
                         HorizontalDivider()
@@ -1265,6 +1283,8 @@ private fun EditorSearchReplaceBar(
     onClose: () -> Unit,
 ) {
     val colors = MiuixTheme.colorScheme
+    val hasQuery = query.isNotEmpty()
+    val navTint = if (hasQuery) colors.onSurface else colors.onSurfaceVariantSummary.copy(alpha = 0.4f)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1284,20 +1304,20 @@ private fun EditorSearchReplaceBar(
                 useLabelAsPlaceholder = true,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(onClick = onPrev, minWidth = 34.dp, minHeight = 34.dp) {
+            IconButton(onClick = onPrev, enabled = hasQuery, minWidth = 34.dp, minHeight = 34.dp) {
                 Icon(
-                    imageVector = MiuixIcons.ExpandLess,
+                    imageVector = SplyraEditorIcons.ArrowUp,
                     contentDescription = stringResource(R.string.editor_prev),
                     modifier = Modifier.size(18.dp),
-                    tint = colors.onSurface,
+                    tint = navTint,
                 )
             }
-            IconButton(onClick = onNext, minWidth = 34.dp, minHeight = 34.dp) {
+            IconButton(onClick = onNext, enabled = hasQuery, minWidth = 34.dp, minHeight = 34.dp) {
                 Icon(
-                    imageVector = MiuixIcons.ExpandMore,
+                    imageVector = SplyraEditorIcons.ArrowDown,
                     contentDescription = stringResource(R.string.editor_next),
                     modifier = Modifier.size(18.dp),
-                    tint = colors.onSurface,
+                    tint = navTint,
                 )
             }
             IconButton(onClick = onClose, minWidth = 34.dp, minHeight = 34.dp) {
@@ -1324,12 +1344,14 @@ private fun EditorSearchReplaceBar(
             TextButton(
                 text = stringResource(R.string.editor_replace),
                 onClick = onReplace,
+                enabled = hasQuery,
                 minHeight = 34.dp,
                 insideMargin = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
             )
             TextButton(
                 text = stringResource(R.string.editor_replace_all),
                 onClick = onReplaceAll,
+                enabled = hasQuery,
                 colors = ButtonDefaults.textButtonColorsPrimary(),
                 minHeight = 34.dp,
                 insideMargin = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -1446,14 +1468,6 @@ private fun EditorFileDrawerContent(
                 onValueChange = onSearchQueryChange,
                 label = stringResource(R.string.editor_search_files),
                 useLabelAsPlaceholder = true,
-                leadingIcon = {
-                    Icon(
-                        imageVector = MiuixIcons.Search,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp).padding(start = 10.dp),
-                        tint = colors.onSurfaceVariantSummary,
-                    )
-                },
                 trailingIcon = if (searchQuery.isNotEmpty()) {
                     {
                         IconButton(onClick = { onSearchQueryChange("") }, minWidth = 28.dp, minHeight = 28.dp) {
