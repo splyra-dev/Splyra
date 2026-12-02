@@ -71,6 +71,7 @@ import com.kulipai.splyra.project.ProjectRepository
 import com.kulipai.splyra.project.SplyraProject
 import com.kulipai.splyra.runtime.TargetAppLauncher
 import com.kulipai.splyra.ui.components.FileTypeIcon
+import com.kulipai.splyra.ui.screen.projects.StandaloneBuildDialog
 import com.kulipai.splyra.ui.components.GlassMenuItem
 import com.kulipai.splyra.ui.components.GlassMenuState
 import com.kulipai.splyra.ui.components.LocalSplyraToast
@@ -112,6 +113,7 @@ import top.yukonga.miuix.kmp.icon.extended.Add
 import top.yukonga.miuix.kmp.icon.extended.AddFolder
 import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.icon.extended.Delete
+import top.yukonga.miuix.kmp.icon.extended.Download
 import top.yukonga.miuix.kmp.icon.extended.Edit
 import top.yukonga.miuix.kmp.icon.extended.Folder
 import top.yukonga.miuix.kmp.icon.extended.FolderFill
@@ -247,6 +249,7 @@ fun ProjectEditorScreen(
     var showCreateFolderParent by remember { mutableStateOf<String?>(null) }
     var renameTargetNode by remember { mutableStateOf<ProjectFileNode?>(null) }
     var deleteConfirmNode by remember { mutableStateOf<ProjectFileNode?>(null) }
+    var showBuildApkDialog by remember { mutableStateOf(false) }
     var importTargetDir by remember { mutableStateOf<File>(File(activeProject.dir, "assets")) }
 
     fun refreshTree() {
@@ -638,6 +641,15 @@ fun ProjectEditorScreen(
                                         onClick = { saveAllDirtyTabs(showFeedback = true) },
                                     ),
                                     GlassMenuItem(
+                                        id = "build_apk",
+                                        label = context.getString(R.string.projects_menu_build_apk),
+                                        icon = MiuixIcons.Download,
+                                        onClick = {
+                                            saveAllDirtyTabs(showFeedback = false)
+                                            showBuildApkDialog = true
+                                        },
+                                    ),
+                                    GlassMenuItem(
                                         id = "export_sly",
                                         label = context.getString(R.string.projects_menu_export),
                                         icon = MiuixIcons.Share,
@@ -995,6 +1007,12 @@ fun ProjectEditorScreen(
             },
         )
     }
+
+    StandaloneBuildDialog(
+        show = showBuildApkDialog,
+        project = activeProject,
+        onDismiss = { showBuildApkDialog = false },
+    )
 
     // Delete File Confirmation Dialog (safety confirmation)
     deleteConfirmNode?.let { node ->

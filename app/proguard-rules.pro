@@ -34,3 +34,7 @@
 -keep class com.mikepenz.aboutlibraries.Libs { *; }
 -keep class com.mikepenz.aboutlibraries.Libs$** { *; }
 -keep class com.mikepenz.aboutlibraries.entity.** { *; }
+
+# Keep Android apksig engine used for in-app standalone module APK signing & verification
+-keep class com.android.apksig.** { *; }
+-dontwarn com.android.apksig.**

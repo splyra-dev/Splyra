@@ -63,3 +63,8 @@ This project incorporates or dynamically links the following open-source compone
              floating toast, morphing popup menu physics, and liquid metaball button
              group fusion adapted into Splyra UI components
     Source:  https://github.com/feice11/mochi-compose
+
+13. Android apksig (com.android.tools.build:apksig)
+    License: Apache License, Version 2.0
+    Usage:   In-app APK v1/v2/v3 signing and verification for standalone Xposed module builds
+    Source:  https://android.googlesource.com/platform/tools/apksig/

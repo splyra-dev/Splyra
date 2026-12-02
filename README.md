@@ -69,7 +69,7 @@ The single-file Python toolchain [splyra](splyra) (zero third-party pip dependen
 | **Stealth IPC REPL & JSON Eval** | `./splyra repl -p <pkg>` / `eval --json` | Connects via abstract Unix socket `@splyra_ipc_<proc>` (no TCP `27042`); `eval` has a 200M-instruction loop watchdog |
 | **Zero-Gradle Standalone APK** | `./splyra build ./my-mod [--debug-sign --install]` | Rewrites `:stub` AXML/manifest, auto-trims `libdexkit.so` if `Dex` is unused, 16KB-aligns & signs APK in seconds |
 | **Diagnostics & Session Logs** | `./splyra doctor -p <pkg>` / `logs show\|pull\|clean` | Verifies adb/luajit/root/LSPosed/ABI/IPC health and pulls persisted `.log` session files |
-| **Update & Clean Uninstall** | `./splyra update [--apply] [--stub]` / `uninstall` | Checks GitHub releases across channels, verifies SHA-256 self-update/stub download, or cleans `~/.splyra` cache |
+| **Update & Clean Uninstall** | `./splyra update [--apply] [--stub] [--app]` / `uninstall` | Checks GitHub releases across channels, verifies SHA-256 self-update / stub fetch / ADB phone App upgrade, or cleans `~/.splyra` cache |
 | **IDE & AI Agent Ready** | `./splyra init my-mod` / [SKILL.md](doc/splyra-hook/SKILL.md) | Generates `.luarc.json` + full `lua-stubs/` completions and ships a self-contained AI agent skill package |
 
 ```bash

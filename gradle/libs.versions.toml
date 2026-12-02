@@ -43,6 +43,7 @@ libxposed-service = { group = "io.github.libxposed", name = "service", version.r
 dexkit = { group = "org.luckypray", name = "dexkit", version.ref = "dexkit" }
 aboutlibraries-core = { module = "com.mikepenz:aboutlibraries-core", version.ref = "aboutLibraries" }
 aboutlibraries-compose-m3 = { module = "com.mikepenz:aboutlibraries-compose-m3", version.ref = "aboutLibraries" }
+apksig = { module = "com.android.tools.build:apksig", version.ref = "agp" }
 
 
 [plugins]

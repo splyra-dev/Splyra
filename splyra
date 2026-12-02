@@ -4160,6 +4160,7 @@ def _extract_release_summary(rel, channel):
                 "size": a.get("size", 0),
             }
     stub_asset = None
+    app_asset = None
     if channel == "app":
         stub_cands = [
             v for k, v in asset_map.items()
@@ -4168,6 +4169,13 @@ def _extract_release_summary(rel, channel):
         if stub_cands:
             stub_cands.sort(key=lambda item: parse_semver(item["name"]) or (0, 0, 0), reverse=True)
             stub_asset = stub_cands[0]
+        app_cands = [
+            v for k, v in asset_map.items()
+            if k.startswith("Splyra-") and k.endswith(".apk") and not k.startswith("Splyra-stub-")
+        ]
+        if app_cands:
+            app_cands.sort(key=lambda item: parse_semver(item["name"]) or (0, 0, 0), reverse=True)
+            app_asset = app_cands[0]
     return {
         "channel": channel,
         "tag": tag,
@@ -4178,6 +4186,7 @@ def _extract_release_summary(rel, channel):
         "assets": asset_map,
         "sha256_url": (asset_map.get("SHA256SUMS.txt") or {}).get("url"),
         "stub_asset": stub_asset,
+        "app_asset": app_asset,
     }
 
 
@@ -4242,6 +4251,42 @@ def detect_cli_install_info():
     }
 
 
+def detect_connected_device_app_version():
+    """非侵入式探测已连接 ADB 设备上 Splyra App 的版本；未连接或异常时安全返回离线状态。"""
+    base = {"connected": False, "installed": False, "version": None, "serial": None}
+    if not shutil.which("adb"):
+        return base
+    dev_out, _ = adb_cmd("devices", "-l", check=False, timeout=4)
+    online = [d for d in _parse_adb_devices(dev_out) if d["state"] == "device"]
+    if not online:
+        return base
+    env_serial = os.environ.get("ANDROID_SERIAL")
+    chosen = None
+    if env_serial:
+        chosen = next((d for d in online if d["serial"] == env_serial), None)
+    elif len(online) == 1:
+        chosen = online[0]
+    if chosen is None:
+        return base
+
+    pm_out, _ = adb_shell_argv("pm", "path", MODULE_PKG, check=False, timeout=5)
+    if not pm_out or "package:" not in pm_out:
+        return {
+            "connected": True,
+            "installed": False,
+            "version": None,
+            "serial": chosen["serial"],
+        }
+    dump_out, _ = adb_shell_argv("dumpsys", "package", MODULE_PKG, check=False, timeout=6)
+    ver = _extract_version_name(dump_out)
+    return {
+        "connected": True,
+        "installed": True,
+        "version": ver,
+        "serial": chosen["serial"],
+    }
+
+
 def _detect_local_cached_stub():
     stub_dir = os.path.join(get_splyra_home(), "stub")
     if not os.path.isdir(stub_dir):
@@ -4270,9 +4315,9 @@ def _fetch_release_checksums(sha_url, timeout=15.0):
     return parse_sha256sums(raw.decode("utf-8", errors="replace"))
 
 
-def _download_verified_temp(url, target_dir, asset_name, expected_sha256, prefix, timeout=30.0):
+def _download_verified_temp(url, target_dir, asset_name, expected_sha256, prefix, suffix="", timeout=30.0):
     os.makedirs(target_dir, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=prefix)
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=prefix, suffix=suffix)
     os.close(fd)
     try:
         nbytes = _download_url_to_file(url, tmp_path, timeout=timeout)
@@ -4296,6 +4341,7 @@ def cmd_update(args):
     timeout = getattr(args, "timeout", 15.0)
     do_apply = bool(getattr(args, "apply", False))
     do_stub = bool(getattr(args, "stub", False))
+    do_app = bool(getattr(args, "app", False))
     force = bool(getattr(args, "force", False))
 
     try:
@@ -4311,17 +4357,30 @@ def cmd_update(args):
 
     install_info = detect_cli_install_info()
     local_stub = _detect_local_cached_stub()
+    device_app = detect_connected_device_app_version()
 
     cli_latest = cli_rel["version"] if cli_rel else None
     cli_update_available = bool(cli_latest and is_newer_version(cli_latest, __version__))
 
     stub_asset = app_rel.get("stub_asset") if app_rel else None
-    stub_latest_ver = format_semver(parse_semver(stub_asset["name"])) if stub_asset else (app_rel["version"] if app_rel else None)
+    app_asset = app_rel.get("app_asset") if app_rel else None
+    app_latest_ver = app_rel["version"] if app_rel else None
+    stub_latest_ver = format_semver(parse_semver(stub_asset["name"])) if stub_asset else app_latest_ver
     stub_update_available = bool(
         stub_asset and (
             local_stub is None
             or not local_stub.get("version")
             or is_newer_version(stub_latest_ver, local_stub["version"])
+        )
+    )
+    app_update_available = bool(
+        device_app["connected"] and app_asset and (
+            not device_app["installed"]
+            or (
+                device_app["version"]
+                and app_latest_ver
+                and is_newer_version(app_latest_ver, device_app["version"])
+            )
         )
     )
 
@@ -4340,9 +4399,16 @@ def cmd_update(args):
             "applied": False,
         },
         "app": {
-            "latest": app_rel["version"] if app_rel else None,
+            "latest": app_latest_ver,
             "tag": app_rel["tag"] if app_rel else None,
             "url": app_rel["url"] if app_rel else None,
+            "app_asset": app_asset["name"] if app_asset else None,
+            "device_connected": device_app["connected"],
+            "device_serial": device_app["serial"],
+            "device_installed": device_app["installed"],
+            "device_version": device_app["version"],
+            "app_update_available": app_update_available,
+            "app_updated": False,
             "stub_asset": stub_asset["name"] if stub_asset else None,
             "local_stub": local_stub,
             "stub_update_available": stub_update_available,
@@ -4373,7 +4439,23 @@ def cmd_update(args):
         if app_rel:
             stub_hint = f" · Stub={stub_asset['name']}" if stub_asset else ""
             local_stub_str = f" [本地缓存: {local_stub['name']}]" if local_stub else ""
-            _safe_print(f"  App   : 最新 {app_rel['tag']}{stub_hint}{local_stub_str}")
+            if device_app["connected"]:
+                if device_app["installed"]:
+                    dev_ver_str = f"v{device_app['version'] or '?'}"
+                    dev_status = (
+                        f"{Color.YELLOW}发现新版 App{Color.RESET}"
+                        if app_update_available
+                        else f"{Color.GREEN}手机已最新{Color.RESET}"
+                    )
+                else:
+                    dev_ver_str = "未安装"
+                    dev_status = f"{Color.YELLOW}可安装 {app_rel['tag']}{Color.RESET}"
+                _safe_print(
+                    f"  App   : 手机当前 {dev_ver_str} -> 最新 {app_rel['tag']} ({dev_status})"
+                    f"{stub_hint}{local_stub_str}"
+                )
+            else:
+                _safe_print(f"  App   : 最新 {app_rel['tag']}{stub_hint}{local_stub_str}")
         else:
             _safe_print("  App   : 暂无正式发布")
         if skill_rel:
@@ -4496,12 +4578,63 @@ def cmd_update(args):
         except Exception as e:
             abort_cli(f"下载 Stub APK 失败: {e}")
 
-    if not do_apply and not do_stub and not _JSON_MODE:
+    if do_app:
+        ensure_device()
+        if not app_rel or not app_asset:
+            abort_cli("远程最新 `v*` Release 中未找到 `Splyra-*.apk` 安装包资产")
+        if (
+            device_app["installed"]
+            and device_app["version"]
+            and app_latest_ver
+            and not is_newer_version(app_latest_ver, device_app["version"])
+            and not force
+        ):
+            log_success(f"手机端 Splyra App (v{device_app['version']}) 已是最新版本（如需强制重装/降级可加 `--force`）")
+        else:
+            try:
+                checksums = _fetch_release_checksums(app_rel.get("sha256_url"), timeout=timeout)
+                expected = checksums.get(app_asset["name"])
+                if app_rel.get("sha256_url") and checksums and not expected:
+                    raise RuntimeError(f"SHA256SUMS.txt 中未包含 `{app_asset['name']}` 的校验值")
+                with tempfile.TemporaryDirectory(prefix="splyra_app_upd_") as tmpd:
+                    tmp_apk, nbytes = _download_verified_temp(
+                        app_asset["url"],
+                        target_dir=tmpd,
+                        asset_name=app_asset["name"],
+                        expected_sha256=expected,
+                        prefix="splyra-app-",
+                        suffix=".apk",
+                        timeout=max(timeout, 90.0),
+                    )
+                    log_info(f"正在通过 ADB 安装 {app_asset['name']} ({format_human_size(nbytes)})...")
+                    install_args = ["install", "-r", "-d", tmp_apk] if force else ["install", "-r", tmp_apk]
+                    out, err = adb_cmd(*install_args, check=True, timeout=120)
+                    if out is None:
+                        if "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in (err or ""):
+                            raise RuntimeError(
+                                "签名与手机已安装版本不一致（例如本地 Debug 包与正式 Release 包签名不同）；"
+                                "请先卸载旧版或确认使用同签名渠道安装"
+                            )
+                        raise RuntimeError(f"adb install 失败: {err or '未知错误'}")
+                payload["app"]["app_updated"] = True
+                payload["app"]["installed_version"] = app_latest_ver
+                payload["app"]["app_bytes"] = nbytes
+                payload["app"]["app_sha256_verified"] = bool(expected)
+                log_success(
+                    f"手机端 Splyra App 已更新到 {app_rel['tag']} ({format_human_size(nbytes)})"
+                    + (" [SHA-256 已校验]" if expected else "")
+                )
+            except Exception as e:
+                abort_cli(f"更新手机端 App 失败: {e}")
+
+    if not do_apply and not do_stub and not do_app and not _JSON_MODE:
         hints = []
         if cli_update_available:
             hints.append("更新 CLI: `splyra update --apply`")
         if stub_update_available:
             hints.append("更新 Stub 缓存: `splyra update --stub`")
+        if app_update_available:
+            hints.append("更新手机 App: `splyra update --app`")
         if hints:
             log_info("建议操作: " + " | ".join(hints))
         if cli_rel and cli_rel.get("url"):
@@ -4724,7 +4857,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""常用示例:
   splyra doctor                 自检本机 adb、设备、LSPosed 与模块状态 (支持 -p <pkg>)
-  splyra update [--apply|--stub] 检查 GitHub 最新版本、更新 CLI 或下载 Stub APK 缓存
+  splyra update [--apply|--stub|--app] 检查 GitHub 最新版本、更新 CLI/Stub 或给手机安装最新 App
   splyra uninstall [--dry-run]  清理本机 ~/.splyra 缓存并卸载独立安装的 CLI
   splyra init my-mod            创建标准化项目目录与 LuaLS 智能提示配置
   splyra -P ./my-mod            打包并运行项目目录（多文件 require + assets 资源支持）
@@ -4892,14 +5025,15 @@ def main():
     p_update = subparsers.add_parser(
         "update",
         aliases=["check-update"],
-        help="检查 GitHub 最新版本，并支持自动更新 CLI 或下载最新 Stub APK 缓存",
+        help="检查 GitHub 最新版本，并支持更新 CLI、Stub 缓存或直接 ADB 更新手机端 App",
     )
     p_update.add_argument("--check", action="store_true", help="仅检查各组件最新版本（默认行为）")
     p_update.add_argument("--apply", "--self", dest="apply", action="store_true", help="下载并原地更新当前 splyra CLI（自动校验 SHA-256）")
     p_update.add_argument("--stub", action="store_true", help="下载最新 Splyra-stub-*.apk 到 ~/.splyra/stub/（自动校验并清理旧版 Stub）")
+    p_update.add_argument("--app", action="store_true", help="通过 ADB 下载并直接安装更新手机端 Splyra App APK（自动校验 SHA-256）")
     p_update.add_argument("--repo", default=None, help=f"GitHub 仓库 (默认: {DEFAULT_GITHUB_REPO})")
     p_update.add_argument("--timeout", type=float, default=15.0, help="网络请求超时时间（秒，默认: 15）")
-    p_update.add_argument("--force", action="store_true", default=argparse.SUPPRESS, help="在 Git 仓库内或已是最新版本时仍强制执行 --apply 覆盖")
+    p_update.add_argument("--force", action="store_true", default=argparse.SUPPRESS, help="强制执行 --apply 覆盖，或 --app 强制重装/降级 (-d)")
     p_update.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 格式输出")
 
     p_uninstall = subparsers.add_parser(

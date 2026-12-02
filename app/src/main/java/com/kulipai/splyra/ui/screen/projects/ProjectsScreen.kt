@@ -138,6 +138,7 @@ fun ProjectsScreen(
     val toast = LocalSplyraToast.current
 
     var showCreateDialog by remember { mutableStateOf(false) }
+    var pendingBuildProject by remember { mutableStateOf<SplyraProject?>(null) }
     var pendingDeleteProjects by remember { mutableStateOf<List<SplyraProject>?>(null) }
     var pendingRemoveDeployment by remember { mutableStateOf<DeployedScriptItem?>(null) }
     var confirmClearAllDeployments by remember { mutableStateOf(false) }
@@ -544,10 +545,8 @@ fun ProjectsScreen(
                                                 GlassMenuItem(
                                                     id = "build_apk",
                                                     label = context.getString(R.string.projects_menu_build_apk),
-                                                    summary = context.getString(R.string.projects_coming_soon),
                                                     icon = MiuixIcons.Download,
-                                                    enabled = false,
-                                                    onClick = {},
+                                                    onClick = { pendingBuildProject = project },
                                                 ),
                                             )
                                             add(
@@ -778,6 +777,12 @@ fun ProjectsScreen(
             }
         }
     }
+
+    StandaloneBuildDialog(
+        show = pendingBuildProject != null,
+        project = pendingBuildProject,
+        onDismiss = { pendingBuildProject = null },
+    )
 }
 
 @Composable

@@ -289,9 +289,10 @@ adb logcat -d -s Splyra | grep "\[mytest\]"
 ./splyra doctor -p <pkg> # 额外诊断目标应用 ABI、作用域、IPC 套接字、已部署脚本与持久日志
 ./splyra info            # 看 LSPosed 版本、作用域、已附加进程
 ./splyra --version       # 打印 CLI 版本（与模块 APK 版本相互独立）
-./splyra update          # 检查 GitHub 最新 CLI / App / Skill / LuaLS 存根版本（默认只检查）
+./splyra update          # 检查 GitHub 最新 CLI / App / Skill / LuaLS 存根版本（已连 adb 时顺带对比手机端 App 版本）
 ./splyra update --apply  # 校验 SHA-256 后原地更新当前 CLI（Git 仓库内需 --force）
 ./splyra update --stub   # 下载最新 Splyra-stub-*.apk 到 ~/.splyra/stub/
+./splyra update --app    # 校验 SHA-256 后通过 ADB 直接安装/升级手机端 Splyra App APK
 ./splyra check-update    # update 的别名
 ./splyra uninstall       # 清理本机 ~/.splyra 缓存并卸载独立 CLI（支持 --cache-only / --keep-keystore / --dry-run）
 ./splyra compile a.lua   # 离线编译 .luac（无需设备）

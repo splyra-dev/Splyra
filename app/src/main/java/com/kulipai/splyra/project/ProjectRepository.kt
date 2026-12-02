@@ -487,19 +487,33 @@ object ProjectRepository {
         return entries
     }
 
-    private fun collectRuntimeBundles(
+    internal fun collectRuntimeBundles(
         projectDir: File,
+        stripCustomPage: Boolean = false,
     ): Pair<List<Pair<String, ByteArray>>, List<Pair<String, ByteArray>>> {
         val codeEntries = mutableListOf<Pair<String, ByteArray>>()
         val seenCode = mutableSetOf<String>()
 
         val manifestFile = File(projectDir, "splyra.json")
         var manifestJson: JSONObject? = null
+        val stripPages = mutableSetOf("src/page.lua", "src/page.luac", "page.lua", "page.luac")
         if (manifestFile.isFile) {
-            val raw = manifestFile.readBytes()
+            var raw = manifestFile.readBytes()
+            manifestJson = runCatching { JSONObject(raw.toString(Charsets.UTF_8)) }.getOrNull()
+            if (stripCustomPage && manifestJson != null) {
+                val rawPage = manifestJson.optString("page", "").trim().trimStart('/').replace('\\', '/')
+                if (rawPage.isNotEmpty()) {
+                    stripPages.add(rawPage)
+                    if (rawPage.lowercase().endsWith(".lua")) stripPages.add(rawPage + "c")
+                }
+                if (manifestJson.has("page")) {
+                    val patchedJson = JSONObject(manifestJson.toString()).apply { remove("page") }
+                    raw = (patchedJson.toString(2) + "\n").toByteArray(Charsets.UTF_8)
+                    manifestJson = patchedJson
+                }
+            }
             codeEntries.add("splyra.json" to raw)
             seenCode.add("splyra.json")
-            manifestJson = runCatching { JSONObject(raw.toString(Charsets.UTF_8)) }.getOrNull()
         }
 
         val srcDir = File(projectDir, "src")
@@ -516,6 +530,7 @@ object ProjectRepository {
             .sortedBy { it.relativeTo(projectDir).invariantSeparatorsPath }
             .forEach { file ->
                 val rel = file.relativeTo(projectDir).invariantSeparatorsPath
+                if (stripCustomPage && rel in stripPages) return@forEach
                 val lower = file.name.lowercase()
                 if (CODE_SUFFIXES.any { lower.endsWith(it) } && seenCode.add(rel)) {
                     codeEntries.add(rel to file.readBytes())
@@ -523,8 +538,10 @@ object ProjectRepository {
             }
 
         for (key in listOf("entry", "page")) {
+            if (stripCustomPage && key == "page") continue
             val decl = manifestJson?.optString(key, "")?.trim()?.trimStart('/')?.replace('\\', '/')
             if (!decl.isNullOrEmpty()) {
+                if (stripCustomPage && decl in stripPages) continue
                 val f = File(projectDir, decl)
                 if (f.isFile && seenCode.add(decl)) {
                     codeEntries.add(decl to f.readBytes())
@@ -549,7 +566,7 @@ object ProjectRepository {
         return codeEntries to resEntries
     }
 
-    private fun buildZipStoredBytes(entries: List<Pair<String, ByteArray>>): ByteArray {
+    internal fun buildZipStoredBytes(entries: List<Pair<String, ByteArray>>): ByteArray {
         val baos = ByteArrayOutputStream()
         ZipOutputStream(BufferedOutputStream(baos)).use { zos ->
             for ((name, bytes) in entries) {

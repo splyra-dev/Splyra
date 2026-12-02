@@ -1530,6 +1530,92 @@ class SplyraCliTests(unittest.TestCase):
             finally:
                 splyra.reset_runtime_caches()
 
+    def test_update_app_via_adb(self):
+        app_bytes = b"PK\x03\x04splyra-app-v0.5.0"
+        app_sha = hashlib.sha256(app_bytes).hexdigest()
+        stub_bytes = b"PK\x03\x04splyra-stub-v0.5.0"
+        stub_sha = hashlib.sha256(stub_bytes).hexdigest()
+
+        releases = [
+            {
+                "tag_name": "v0.5.0",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-02T10:00:00Z",
+                "html_url": "https://github.com/splyra-dev/Splyra/releases/tag/v0.5.0",
+                "assets": [
+                    {"name": "Splyra-0.5.0.apk", "browser_download_url": "https://dl/app/Splyra-0.5.0.apk", "size": len(app_bytes)},
+                    {"name": "Splyra-stub-0.5.0.apk", "browser_download_url": "https://dl/app/stub.apk", "size": len(stub_bytes)},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://dl/app/SHA256SUMS.txt", "size": 120},
+                ],
+            },
+        ]
+        classified = splyra.classify_latest_releases(releases)
+        self.assertEqual(classified["app"]["app_asset"]["name"], "Splyra-0.5.0.apk")
+        self.assertEqual(classified["app"]["stub_asset"]["name"], "Splyra-stub-0.5.0.apk")
+
+        def fake_http(url, timeout=15.0, headers=None):
+            if url == "https://dl/app/SHA256SUMS.txt":
+                return f"{app_sha}  Splyra-0.5.0.apk\n{stub_sha}  Splyra-stub-0.5.0.apk\n".encode("utf-8")
+            if url == "https://dl/app/Splyra-0.5.0.apk":
+                return app_bytes
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        try:
+            with patch.object(splyra, "fetch_github_releases", return_value=releases), \
+                 patch.object(splyra, "ensure_device", return_value=None), \
+                 patch.object(splyra, "_http_get_bytes", side_effect=fake_http):
+
+                # 1) --check --json reports device version & app_update_available = True
+                splyra.set_json_mode(True)
+                buf_check = io.StringIO()
+                with patch.object(splyra, "detect_connected_device_app_version", return_value={
+                    "connected": True, "installed": True, "version": "0.4.1+374ae4f", "serial": "dev1",
+                }):
+                    with redirect_stdout(buf_check):
+                        splyra.cmd_update(argparse.Namespace(apply=False, stub=False, app=False, force=False, repo=None, timeout=10.0))
+                chk = json.loads(buf_check.getvalue())
+                self.assertTrue(chk["app"]["device_connected"])
+                self.assertEqual(chk["app"]["device_version"], "0.4.1+374ae4f")
+                self.assertTrue(chk["app"]["app_update_available"])
+
+                # 2) Already up-to-date skips download & install unless --force
+                buf_same = io.StringIO()
+                with patch.object(splyra, "detect_connected_device_app_version", return_value={
+                    "connected": True, "installed": True, "version": "0.5.0+abc", "serial": "dev1",
+                }), patch.object(splyra, "adb_cmd") as mock_adb:
+                    with redirect_stdout(buf_same):
+                        splyra.cmd_update(argparse.Namespace(apply=False, stub=False, app=True, force=False, repo=None, timeout=10.0))
+                same = json.loads(buf_same.getvalue())
+                self.assertFalse(same["app"]["app_updated"])
+                mock_adb.assert_not_called()
+
+                # 3) SHA-256 mismatch fails closed before adb install
+                with patch.object(splyra, "detect_connected_device_app_version", return_value={
+                    "connected": True, "installed": True, "version": "0.4.1", "serial": "dev1",
+                }), patch.object(splyra, "_http_get_bytes", side_effect=lambda url, **k: (
+                    ("0" * 64 + "  Splyra-0.5.0.apk\n").encode("utf-8") if url.endswith("SHA256SUMS.txt") else app_bytes
+                )), patch.object(splyra, "adb_cmd") as mock_adb_bad:
+                    with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
+                        splyra.cmd_update(argparse.Namespace(apply=False, stub=False, app=True, force=False, repo=None, timeout=10.0))
+                mock_adb_bad.assert_not_called()
+
+                # 4) Valid SHA-256 runs `adb install -r` cleanly
+                adb_calls = []
+                buf_ok = io.StringIO()
+                with patch.object(splyra, "detect_connected_device_app_version", return_value={
+                    "connected": True, "installed": True, "version": "0.4.1", "serial": "dev1",
+                }), patch.object(splyra, "adb_cmd", side_effect=lambda *a, **k: (adb_calls.append(a), ("Success", ""))[1]):
+                    with redirect_stdout(buf_ok):
+                        splyra.cmd_update(argparse.Namespace(apply=False, stub=False, app=True, force=False, repo=None, timeout=10.0))
+                res_ok = json.loads(buf_ok.getvalue())
+                self.assertTrue(res_ok["app"]["app_updated"])
+                self.assertTrue(res_ok["app"]["app_sha256_verified"])
+                self.assertEqual(adb_calls[0][:2], ("install", "-r"))
+                self.assertTrue(adb_calls[0][2].endswith(".apk"))
+        finally:
+            splyra.reset_runtime_caches()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

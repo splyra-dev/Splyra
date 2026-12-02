@@ -44,10 +44,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
@@ -337,24 +334,6 @@ fun SplyraToastHost(
                     transformOrigin = TransformOrigin(0.5f, 0f)
                     translationY = drag.value - (10.dp.toPx() * (1f - p) + 18.dp.toPx() * exit)
                     alpha = smoothstep(0f, 0.2f, p) * (1f - exit)
-                }
-                .drawBehind {
-                    val radius = size.minDimension / 2f
-                    val shadowBase = Color.Black.copy(alpha = if (isDark) 0.14f else 0.10f)
-                    val spread = 8.dp.toPx()
-                    val yShift = 4.dp.toPx()
-                    drawRoundRect(
-                        color = shadowBase.copy(alpha = shadowBase.alpha * 0.45f),
-                        topLeft = Offset(-spread, -spread * 0.4f + yShift),
-                        size = Size(size.width + spread * 2f, size.height + spread * 1.8f),
-                        cornerRadius = CornerRadius(radius + spread),
-                    )
-                    drawRoundRect(
-                        color = shadowBase,
-                        topLeft = Offset(-spread * 0.45f, -spread * 0.15f + yShift * 0.6f),
-                        size = Size(size.width + spread * 0.9f, size.height + spread * 0.9f),
-                        cornerRadius = CornerRadius(radius + spread * 0.45f),
-                    )
                 }
                 .clip(capsuleShape)
                 .background(containerColor)
