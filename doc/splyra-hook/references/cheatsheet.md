@@ -8,6 +8,7 @@
 ./splyra doctor [-p <pkg>]                      # 环境自检：adb/luajit/设备/su/模块/LSPosed/作用域
 ./splyra --version                              # CLI 版本（与 APK 版本相互独立）
 ./splyra update                                 # 检查 GitHub 各通道最新版本（--apply 更新 CLI / --stub 更新 Stub）
+./splyra update --app                           # ADB 直连更新手机端 Splyra App（SHA-256 校验，--force 可降级/重装）
 ./splyra uninstall --dry-run                    # 预览清理 ~/.splyra 缓存（--cache-only / --keep-keystore / -y）
 ./splyra compile a.lua -o a.luac                # 离线编译 LuaJIT 字节码（不连接设备）
 ./splyra info                                   # 框架/作用域/已附加进程

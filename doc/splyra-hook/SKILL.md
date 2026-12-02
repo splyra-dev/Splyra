@@ -3,7 +3,7 @@ name: splyra-hook
 description: Use this skill when writing or debugging Lua scripts for Splyra, an LSPosed-based Android dynamic hook framework driven by `./splyra` CLI over adb. Covers script lifecycle, Java/Native/Il2Cpp/Dex hook APIs, real-device test workflow, and log reading. Trigger when the user asks to hook an Android app method, dump dex members, patch native code, or run/test a `.lua` script on a connected device.
 metadata:
   author: splyra
-  version: 1.1.0
+  version: 1.2.0
   keywords:
   - Android
   - LSPosed
@@ -299,6 +299,10 @@ adb logcat -d -s Splyra | grep "\[mytest\]"
 ```
 Windows 下把 `./splyra` 换成 `.\splyra`（仓库根的 `splyra.bat` 自动探测 Python 3），
 或从 Releases 下载免 Python 的 `splyra-windows-x64.exe`；参数与输出编码一致。
+
+**手机端也能打包**：App → 项目 → 「打包独立 APK」在设备上完成与 `splyra build` 等价的重打包，
+Stub 模板可从 GitHub Releases 在线下载（SHA-256 校验）或从本地导入，签名用设备端 `apksig`
+v1/v2/v3 + 持久化自签证书；成品可直接安装 / 分享 / 另存为。适用于没有 PC 的场景。
 
 目标包必须已在作用域里，否则 hook 不生效。
 

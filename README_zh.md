@@ -68,6 +68,7 @@
 | **持久化管理 & 软暂停** | `./splyra scripts [list\|pause\|resume\|rm\|clear]` | 统一管控双通道持久化脚本；`pause` 保留 `.sly` 与资源缓存仅暂停启动注入，与 App「已部署」页实时同步 |
 | **隐蔽 Unix 域 REPL & JSON Eval** | `./splyra repl -p <pkg>` / `eval --json` | 仅监听 `@splyra_ipc_<processName>`（**彻底不占用 TCP `27042`** 避开端口检测）；`eval` 内置 2 亿条 VM 指令死循环看门狗 |
 | **免 Gradle 秒级打包独立 APK** | `./splyra build ./my-mod [--debug-sign --install]` | 自动改写 `:stub` 清单/图标/名称/作用域，未用到 `Dex` 自动裁剪 `libdexkit.so`，16KB 对齐并签名 |
+| **手机端应用内打包** | App → 项目 → **打包独立 APK** | 从 GitHub Releases 在线下载最新 `:stub` 模板（SHA-256 校验）或导入本地模板；设备端 `apksig` v1/v2/v3 签名 + 持久化自签证书；产物可直接安装 / 分享 / 另存为 |
 | **全链路诊断与持久日志** | `./splyra doctor -p <pkg>` / `logs show\|pull\|clean` | 一键自检 adb/luajit/su/LSPosed/ABI/IPC 链路，拉取或按保留份数清理 `.log` 会话日志 |
 | **版本检查与一键卸载** | `./splyra update [--apply] [--stub] [--app]` / `uninstall` | 检查 GitHub 各通道版本并校验 SHA-256 更新 CLI、Stub 缓存或通过 ADB 更新手机 App，或清理 `~/.splyra` 缓存 |
 | **LuaLS 补全 + AI Skill 就绪** | `./splyra init my-mod` / [SKILL.md](doc/splyra-hook/SKILL.md) | 自动生成 `.luarc.json` 与 `lua-stubs` 类型提示，内置供 AI 编程助手调用的自包含 Skill 规范 |

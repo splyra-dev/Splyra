@@ -122,13 +122,19 @@ end
 | `./splyra logs list/show/pull/clean -p <pkg>` | 持久化会话日志管理：列出 / 查看末尾若干行 / 拉取到本地 / 按保留份数清理 |
 | `./splyra scripts` | 查看并管理持久化托管脚本（覆盖 `RemoteFile` 与 `Android/media`，支持 `list` / `pause` / `resume` / `rm` / `clear`、`--media`、`--all`、`--json`） |
 | `./splyra compile <src> [-o <dst>] [--arch 32\|64]` | 离线用宿主机 LuaJIT 把 `.lua` 编译为 `.luac`（不连接设备） |
-| `./splyra update [--check] [--apply] [--stub] [--json]` | 检查 GitHub Releases 各通道（CLI / 引擎 / Skill / LuaLS 存根）最新版本；`--apply` 校验 SHA-256 后原地更新 CLI，`--stub` 下载最新 Stub 壳到 `~/.splyra/stub/` |
+| `./splyra update [--check] [--apply] [--stub] [--app] [--json]` | 检查 GitHub Releases 各通道（CLI / 引擎 / Skill / LuaLS 存根）最新版本；`--apply` 校验 SHA-256 后原地更新 CLI，`--stub` 下载最新 Stub 壳到 `~/.splyra/stub/`，`--app` 校验 SHA-256 后通过 ADB 直接安装/升级手机端 Splyra App |
 | `./splyra check-update` | `update` 的别名，仅做版本检查 |
 | `./splyra uninstall [--dry-run] [--cache-only] [--keep-keystore] [-y] [--json]` | 清理 `~/.splyra/` 缓存与本机独立 CLI；默认保留签名文件、在 Git 仓库内保护源码不被删除 |
 
 **Windows**：仓库根目录的 `splyra.bat` 会依次探测 `py -3` → `python` → `python3`，PowerShell / CMD 里直接用 `.\splyra ...` 即可；GitHub Releases 另提供免 Python 的 `splyra-windows-x64.exe`。两者与 Unix 下的 `./splyra` 接受完全相同的参数。CLI 内部统一以 UTF-8（替换非法字节）解码子进程输出，不依赖系统区域设置。
 
-**`update` 说明**：默认只检查，不修改任何文件；`--apply` 在 Git 仓库内默认拒绝覆盖源码，需显式 `--force`；所有下载都会先用 Release 里的 `SHA256SUMS.txt` 校验再落盘。
+**`update` 说明**：默认只检查，不修改任何文件；`--apply` 在 Git 仓库内默认拒绝覆盖源码，需显式 `--force`；`--app` 需要已连接的 ADB 设备，签名不一致时 CLI 会给出明确提示，`--force` 可强制重装/降级；所有下载都会先用 Release 里的 `SHA256SUMS.txt` 校验再落盘。默认检查时若设备在线，还会额外探测手机端 `com.kulipai.splyra` 的已安装版本并与远端 `v*` Release 对比（离线时静默降级，不报错）。
+
+**手机端应用内打包**：Splyra App 的「项目 → 打包独立 APK」使用同一套 `:stub` 壳在设备上完成重打包与签名，无需 PC / Gradle：
+
+- **Stub 模板**：可从 GitHub Releases 在线下载最新 `Splyra-stub-*.apk`（`SHA256SUMS.txt` 校验），也可从本地导入任意版本 `.apk`；模板保存在 `filesDir/stub_templates/`，可随时切换或删除。
+- **签名**：内置纯 Kotlin X.509 v3 自签证书生成与持久化 PKCS12 密钥，使用 `apksig` 执行 v1/v2/v3 签名并用 `ApkVerifier` 二次校验；正式发布仍建议用 CLI 的 `--keystore` 走自己的正式密钥。
+- **产物**：与 CLI `splyra build` 等价——重写包名 / authority / 名称 / 描述 / 图标 / 作用域、`LauncherAlias` 开关、DexKit 按需裁剪、`.so` 16KB 页对齐，打包后可直接安装 / 分享 / 另存为。
 
 **`uninstall` 说明**：`--dry-run` 只预览将删除的条目与体积；`--cache-only` 仅清缓存保留 CLI；`--keep-keystore` 保留 `keystore.properties` 与 `*.jks` / `*.keystore`；同样在 Git 仓库内默认不删源码，需 `--force`。
 
