@@ -822,6 +822,9 @@ fn pushPatchUserdata(L: ?*lua.lua_State, patch_val: memory.patch.MemoryPatch) c_
     ud.* = patch_val;
     _ = lua.luaL_getmetatable(L, PATCH_MT_NAME);
     _ = lua.lua_setmetatable(L, -2);
+    var addr_buf: [24]u8 = undefined;
+    const label = std.fmt.bufPrint(&addr_buf, "0x{x}", .{patch_val.address}) catch "0x0";
+    helpers.registerSessionResource(L, "memory_patch", -1, label);
     return 1;
 }
 

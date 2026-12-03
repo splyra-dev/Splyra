@@ -476,6 +476,52 @@ object JavaBridge {
     }
 
     @JvmStatic
+    fun collectFallbackClassLoaders(): Array<ClassLoader> {
+        val seen = java.util.IdentityHashMap<ClassLoader, Boolean>()
+        val result = ArrayList<ClassLoader>()
+
+        fun addChain(start: ClassLoader?) {
+            var cur = start
+            while (cur != null) {
+                if (!seen.containsKey(cur)) {
+                    seen[cur] = true
+                    result.add(cur)
+                }
+                cur = runCatching { cur.parent }.getOrNull()
+            }
+        }
+
+        addChain(runCatching { getAppClassLoader() }.getOrNull())
+        addChain(runCatching { getApplication()?.classLoader }.getOrNull())
+        addChain(runCatching { getTopActivity()?.classLoader }.getOrNull())
+        addChain(runCatching { Thread.currentThread().contextClassLoader }.getOrNull())
+        addChain(runCatching { ClassLoader.getSystemClassLoader() }.getOrNull())
+
+        runCatching {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val thread = atClass.getDeclaredMethod("currentActivityThread").invoke(null)
+            if (thread != null) {
+                for (fieldName in arrayOf("mPackages", "mResourcePackages")) {
+                    val pkgField = runCatching {
+                        atClass.getDeclaredField(fieldName).apply { isAccessible = true }
+                    }.getOrNull() ?: continue
+                    val map = pkgField.get(thread) as? Map<*, *> ?: continue
+                    for (entry in map.values) {
+                        val loadedApk = (entry as? WeakReference<*>)?.get() ?: continue
+                        val cl = runCatching {
+                            loadedApk.javaClass.getDeclaredMethod("getClassLoader").apply { isAccessible = true }
+                                .invoke(loadedApk) as? ClassLoader
+                        }.getOrNull()
+                        addChain(cl)
+                    }
+                }
+            }
+        }
+
+        return result.toTypedArray()
+    }
+
+    @JvmStatic
     fun loadDex(dexPath: String, optDir: String?): ClassLoader {
         return loadDexWithParent(dexPath, optDir, null, null)
     }

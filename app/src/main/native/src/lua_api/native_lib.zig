@@ -73,6 +73,8 @@ pub fn luaopen_native(L: ?*lua.lua_State) callconv(.c) c_int {
     lua.lua_setfield(L, t_idx, "resolve");
     lua.lua_pushcfunction(L, l_hooks);
     lua.lua_setfield(L, t_idx, "hooks");
+    lua.lua_pushcfunction(L, l_clear_onload);
+    lua.lua_setfield(L, t_idx, "_clearOnLoad");
     lua.lua_pushcfunction(L, l_hook_register_natives);
     lua.lua_setfield(L, t_idx, "hookRegisterNatives");
 
@@ -864,6 +866,9 @@ fn installHook(
 
     _ = lua.luaL_getmetatable(L, HOOK_MT_NAME);
     _ = lua.lua_setmetatable(L, -2);
+    var tbuf: [24]u8 = undefined;
+    const tlabel = std.fmt.bufPrint(&tbuf, "0x{x}", .{@intFromPtr(target)}) catch "0x0";
+    helpers.registerSessionResource(L, "native_hook", -1, tlabel);
     return 1;
 }
 
@@ -1491,6 +1496,9 @@ fn installAttach(
 
     _ = lua.luaL_getmetatable(L, HOOK_MT_NAME);
     _ = lua.lua_setmetatable(L, -2);
+    var tbuf: [24]u8 = undefined;
+    const tlabel = std.fmt.bufPrint(&tbuf, "0x{x}", .{@intFromPtr(target)}) catch "0x0";
+    helpers.registerSessionResource(L, "native_attach", -1, tlabel);
     return 1;
 }
 
@@ -1678,6 +1686,15 @@ fn installGotHook(
 
     _ = lua.luaL_getmetatable(L, HOOK_MT_NAME);
     _ = lua.lua_setmetatable(L, -2);
+    var lbuf: [192]u8 = undefined;
+    const label = std.fmt.bufPrint(&lbuf, "{s}!{s}", .{ basenameMod(mod_query), sym_name }) catch sym_name;
+    helpers.registerSessionResource(L, "native_got", -1, label);
+    return 1;
+}
+
+fn l_clear_onload(L: ?*lua.lua_State) callconv(.c) c_int {
+    const cleared = hook_manager.clearOnLoadListeners(L);
+    lua.lua_pushinteger(L, @intCast(cleared));
     return 1;
 }
 
@@ -2064,5 +2081,6 @@ fn l_hook_register_natives(L: ?*lua.lua_State) callconv(.c) c_int {
     lua.lua_setfield(L, h, "isEnabled");
     lua.lua_pushcfunction(L, l_reg_natives_is_unhooked);
     lua.lua_setfield(L, h, "isUnhooked");
+    helpers.registerSessionResource(L, "native_regnatives", h, if (filter_slice.len > 0) filter_slice else "RegisterNatives");
     return 1;
 }

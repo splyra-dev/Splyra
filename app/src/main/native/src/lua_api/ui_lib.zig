@@ -1262,8 +1262,14 @@ const LUA_UI_SCRIPT =
     \\end
     \\
     \\function Ui.closeAll()
-    \\    for _, h in pairs(activeOverlays) do h._closed = true end
+    \\    local count = 0
+    \\    for _, h in pairs(activeOverlays) do
+    \\        h._closed = true
+    \\        count = count + 1
+    \\    end
     \\    activeOverlays = {}
+    \\    pendingMounts = {}
     \\    pcall(function() getBridge().closeAllOverlays() end)
+    \\    return count
     \\end
 ;

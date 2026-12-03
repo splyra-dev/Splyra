@@ -167,6 +167,34 @@ function Java.classLoader() end
 ---@param loader any
 function Java.setClassLoader(loader) end
 
+--- 枚举当前进程内所有活跃 ClassLoader（结合 ActivityThread/LoadedApk 与 ART 堆扫描）
+---@return JavaInstance[]
+function Java.enumerateClassLoaders() end
+
+--- 自动跨全部活跃 ClassLoader 查找类（成功时返回 JavaClass 与所在 ClassLoader）
+---@param className string
+---@param opts? {setDefault?: boolean}
+---@return JavaClass, JavaInstance
+function Java.tryUseAny(className, opts) end
+
+--- 自动跨全部活跃 ClassLoader 查找类（未找到时抛出含遍历数量的错误）
+---@param className string
+---@param opts? {setDefault?: boolean}
+---@return JavaClass, JavaInstance
+function Java.useAny(className, opts) end
+
+--- 通过 ART JVMTI 扫描托管堆获取指定类的活跃运行时实例（含子类）；不支持时提示改用 Java.trackInstances
+---@param clsOrName JavaClass|string
+---@param optsOrLimit? integer|{limit?: integer, subclasses?: boolean, onMatch?: fun(inst: JavaInstance): any, onComplete?: fun(list: JavaInstance[])}
+---@return JavaInstance[]
+function Java.choose(clsOrName, optsOrLimit) end
+
+--- 纯 Java 构造器 Hook + WeakReference 活跃实例追踪器（跨 Android 版本 100% 可用的兜底方案）
+---@param clsOrName JavaClass|string
+---@param opts? {max?: integer}
+---@return {list: fun(self): JavaInstance[], count: fun(self): integer, clear: fun(self), unhook: fun(self): boolean, stop: fun(self): boolean, enable: fun(self, v?: boolean): boolean, isEnabled: fun(self): boolean, isUnhooked: fun(self): boolean}
+function Java.trackInstances(clsOrName, opts) end
+
 --- 通过 DexClassLoader 动态加载外部 DEX
 ---@param path string
 ---@param optDir? string
@@ -328,6 +356,11 @@ function JavaClass:trace(opts_or_filter) end
 ---@param opts? {maxFields?: integer, maxMethods?: integer, includeInherited?: boolean, showValues?: boolean, raw?: boolean, print?: boolean}
 ---@return string|table
 function JavaClass:inspect(opts) end
+
+--- 扫描托管堆获取该类的活跃实例（等价于 Java.choose(self, optsOrLimit)）
+---@param optsOrLimit? integer|{limit?: integer, subclasses?: boolean, onMatch?: fun(inst: JavaInstance): any, onComplete?: fun(list: JavaInstance[])}
+---@return JavaInstance[]
+function JavaClass:choose(optsOrLimit) end
 
 --- 对类下全部声明方法执行反内联
 ---@return integer

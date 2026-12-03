@@ -74,6 +74,23 @@ pub fn hasOnLoadListeners() bool {
     return @atomicLoad(usize, &g_listener_count, .acquire) > 0;
 }
 
+/// 清空所有 Native.onLoad 监听器并释放 Lua 回调引用（供 Soft Reset 使用）
+pub fn clearOnLoadListeners(L: ?*lua.lua_State) usize {
+    const count = @atomicLoad(usize, &g_listener_count, .acquire);
+    var cleared: usize = 0;
+    for (0..count) |i| {
+        if (g_listeners[i]) |item| {
+            if (L != null and item.cb_ref != 0 and item.cb_ref != lua.LUA_NOREF) {
+                lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, item.cb_ref);
+            }
+            g_listeners[i] = null;
+            cleared += 1;
+        }
+    }
+    @atomicStore(usize, &g_listener_count, 0, .release);
+    return cleared;
+}
+
 /// 在持有 g_lua_lock 时调用，向匹配的 Native.onLoad 回调分发事件
 pub fn dispatchSoLoaded(L: ?*lua.lua_State, so_name: []const u8, handle: ?*anyopaque) void {
     const count = @atomicLoad(usize, &g_listener_count, .acquire);

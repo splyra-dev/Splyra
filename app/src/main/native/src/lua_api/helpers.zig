@@ -337,3 +337,25 @@ pub fn pushBacktraceTable(L: ?*lua.lua_State, pcs: []const usize) c_int {
     }
     return 1;
 }
+
+/// 将 HookHandle / MemoryPatch 登记到全局 Splyra Session Registry（支持 .hooks / Soft Reset）
+pub fn registerSessionResource(L: ?*lua.lua_State, kind: [*:0]const u8, handle_idx: c_int, target: []const u8) void {
+    const abs_h = if (handle_idx < 0) lua.lua_gettop(L) + handle_idx + 1 else handle_idx;
+    _ = lua.lua_getglobal(L, "Splyra");
+    if (!lua.lua_istable(L, -1)) {
+        lua.lua_pop(L, 1);
+        return;
+    }
+    lua.lua_getfield(L, -1, "_register");
+    if (!lua.lua_isfunction(L, -1)) {
+        lua.lua_pop(L, 2);
+        return;
+    }
+    lua.lua_pushstring(L, kind);
+    lua.lua_pushvalue(L, abs_h);
+    lua.lua_pushlstring(L, target.ptr, target.len);
+    if (lua.lua_pcall(L, 3, 0, 0) != lua.LUA_OK) {
+        lua.lua_pop(L, 1);
+    }
+    lua.lua_pop(L, 1);
+}

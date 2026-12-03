@@ -4,6 +4,7 @@ const lua = @import("../head/luajit.zig");
 const jni = @import("../head/jni.zig");
 const log = @import("../libs/log.zig");
 const lua_engine = @import("../runtime/lua_engine.zig");
+const art_jvmti = @import("../runtime/art_jvmti.zig");
 const helpers = @import("helpers.zig");
 
 const TAG: [*:0]const u8 = "Splyra";
@@ -36,6 +37,7 @@ var g_cls_hashmap: jni.jclass = null;
 var g_cls_fnref: jni.jclass = null;
 var g_cls_throwable: jni.jclass = null;
 var g_cls_runtime_exc: jni.jclass = null;
+var g_cls_classloader: jni.jclass = null;
 var g_cls_string_arr_elem: jni.jclass = null;
 
 var mid_bool_val: jni.jmethodID = null;
@@ -106,6 +108,7 @@ var mid_object_tostring: jni.jmethodID = null;
 var mid_resolve_super_call: jni.jmethodID = null;
 var mid_prepare_exact_nonvirtual: jni.jmethodID = null;
 var mid_dump_view_tree: jni.jmethodID = null;
+var mid_collect_fallback_loaders: jni.jmethodID = null;
 
 // ChainContext instance method IDs
 var mid_chain_exec: jni.jmethodID = null;
@@ -200,6 +203,7 @@ pub fn initJniBridge(env: [*c]jni.JNIEnv, thiz: jni.jobject) void {
     g_cls_hashmap = findGlobalClass(env, "java/util/HashMap");
     g_cls_throwable = findGlobalClass(env, "java/lang/Throwable");
     g_cls_runtime_exc = findGlobalClass(env, "java/lang/RuntimeException");
+    g_cls_classloader = findGlobalClass(env, "java/lang/ClassLoader");
 
     if (g_cls_boolean != null) {
         mid_bool_val = env.*.*.GetMethodID.?(env, g_cls_boolean, "booleanValue", "()Z");
@@ -302,6 +306,7 @@ pub fn initJniBridge(env: [*c]jni.JNIEnv, thiz: jni.jobject) void {
         mid_resolve_super_call = getStaticMid(env, b, "resolveSuperCall", "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Object;)[Ljava/lang/Object;");
         mid_prepare_exact_nonvirtual = getStaticMid(env, b, "prepareExactNonvirtualCall", "(Ljava/lang/reflect/Executable;Ljava/lang/Object;[Ljava/lang/Object;)[Ljava/lang/Object;");
         mid_dump_view_tree = getStaticMid(env, b, "dumpViewTree", "(Ljava/lang/Object;IZZZLjava/lang/String;)Ljava/lang/String;");
+        mid_collect_fallback_loaders = getStaticMid(env, b, "collectFallbackClassLoaders", "()[Ljava/lang/ClassLoader;");
     }
 }
 
@@ -1862,6 +1867,120 @@ fn l_raw_dump_view_tree(L: ?*lua.lua_State) callconv(.c) c_int {
     return 1;
 }
 
+fn pushOwnedGlobalRef(L: ?*lua.lua_State, env: [*c]jni.JNIEnv, gref: jni.jobject) c_int {
+    if (gref == null) {
+        lua.lua_pushnil(L);
+        return 1;
+    }
+    const raw = lua.lua_newuserdata(L, @sizeOf(JavaRefUd)) orelse {
+        env.*.*.DeleteGlobalRef.?(env, gref);
+        return lua.luaL_error(L, "out of memory allocating JavaRef");
+    };
+    const ud: *JavaRefUd = @ptrCast(@alignCast(raw));
+    ud.* = .{ .ref = gref };
+    _ = lua.luaL_getmetatable(L, JAVA_REF_MT_NAME);
+    _ = lua.lua_setmetatable(L, -2);
+    return 1;
+}
+
+fn l_raw_choose(L: ?*lua.lua_State) callconv(.c) c_int {
+    const env = requireBridge(L);
+    _ = env.*.*.PushLocalFrame.?(env, 32);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+
+    const cls_g = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "Java.choose requires JavaClass ref");
+    const cls_local: jni.jclass = env.*.*.NewLocalRef.?(env, cls_g);
+    const limit_raw = if (lua.lua_isnoneornil(L, 2)) 64 else lua.lua_tointeger(L, 2);
+    const limit: usize = if (limit_raw <= 0) 64 else @intCast(limit_raw);
+    const include_subclasses: bool = if (lua.lua_isnoneornil(L, 3)) true else (lua.lua_toboolean(L, 3) != 0);
+
+    const alloc = std.heap.page_allocator;
+    const saved_depth = lua_engine.unlockAll();
+    const res_or_err = art_jvmti.chooseInstancesAlloc(alloc, g_jvm, env, cls_local, limit, include_subclasses);
+    lua_engine.relockAll(saved_depth);
+
+    const refs = res_or_err catch |err| {
+        lua.lua_pushnil(L);
+        if (err == error.JvmtiUnavailable) {
+            lua.lua_pushstring(L, "JVMTI unavailable on this process; use Java.trackInstances(cls) as pure-Java fallback");
+        } else {
+            lua.lua_pushstring(L, "Java.choose out of memory");
+        }
+        return 2;
+    };
+    defer alloc.free(refs);
+
+    lua.lua_createtable(L, @intCast(refs.len), 0);
+    const tbl = lua.lua_gettop(L);
+    for (refs, 0..) |gref, idx| {
+        _ = pushOwnedGlobalRef(L, env, gref);
+        lua.lua_rawseti(L, tbl, @intCast(idx + 1));
+    }
+    lua.lua_pushnil(L);
+    return 2;
+}
+
+fn l_raw_enum_classloaders(L: ?*lua.lua_State) callconv(.c) c_int {
+    const env = requireBridge(L);
+    _ = env.*.*.PushLocalFrame.?(env, 64);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+
+    const alloc = std.heap.page_allocator;
+    var merged: std.ArrayList(jni.jobject) = .empty;
+    defer merged.deinit(alloc);
+
+    if (mid_collect_fallback_loaders != null) {
+        const arr: jni.jobjectArray = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_collect_fallback_loaders);
+        if (env.*.*.ExceptionCheck.?(env) != 0) env.*.*.ExceptionClear.?(env);
+        if (arr != null) {
+            const len = env.*.*.GetArrayLength.?(env, arr);
+            var i: jni.jsize = 0;
+            while (i < len) : (i += 1) {
+                const elem = env.*.*.GetObjectArrayElement.?(env, arr, i);
+                if (elem != null) {
+                    if (env.*.*.NewGlobalRef.?(env, elem)) |gref| {
+                        merged.append(alloc, gref) catch env.*.*.DeleteGlobalRef.?(env, gref);
+                    }
+                    env.*.*.DeleteLocalRef.?(env, elem);
+                }
+            }
+        }
+    }
+
+    if (g_cls_classloader != null) {
+        const cl_cls_local: jni.jclass = env.*.*.NewLocalRef.?(env, g_cls_classloader);
+        const saved_depth = lua_engine.unlockAll();
+        const heap_refs = art_jvmti.chooseInstancesAlloc(alloc, g_jvm, env, cl_cls_local, 512, true) catch &[_]jni.jobject{};
+        lua_engine.relockAll(saved_depth);
+
+        if (heap_refs.len > 0) {
+            defer alloc.free(heap_refs);
+            for (heap_refs) |hg| {
+                var dup = false;
+                for (merged.items) |existing| {
+                    if (env.*.*.IsSameObject.?(env, hg, existing) != 0) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) {
+                    env.*.*.DeleteGlobalRef.?(env, hg);
+                } else {
+                    merged.append(alloc, hg) catch env.*.*.DeleteGlobalRef.?(env, hg);
+                }
+            }
+        }
+    }
+
+    lua.lua_createtable(L, @intCast(merged.items.len), 0);
+    const tbl = lua.lua_gettop(L);
+    for (merged.items, 0..) |gref, idx| {
+        _ = pushOwnedGlobalRef(L, env, gref);
+        lua.lua_rawseti(L, tbl, @intCast(idx + 1));
+    }
+    return 1;
+}
+
 // ==================== Lua OO 与 Luaj++ 糖衣包装脚本 ====================
 
 const LUA_JAVA_OO_SCRIPT =
@@ -2923,13 +3042,19 @@ const LUA_JAVA_OO_SCRIPT =
     \\        return cb(chain)
     \\    end
     \\    local handleRef, cbRef = Java._hookExec(execRef, gated, prio, excMode, hookId)
-    \\    return setmetatable({
+    \\    local handle = setmetatable({
     \\        _ref = handleRef,
     \\        _cbRef = cbRef,
     \\        _state = state,
     \\        _unhooked = false,
     \\        _wrapOpts = function(o) return (makeHookCallback(o)) end,
     \\    }, HookHandleMT)
+    \\    if type(Splyra) == "table" and type(Splyra._register) == "function" then
+    \\        local d = describeExecCached(execRef)
+    \\        local cname = d.declaringClass and d.declaringClass.simpleName or "?"
+    \\        Splyra._register("java_hook", handle, tostring(cname) .. "." .. tostring(d.name or "?"))
+    \\    end
+    \\    return handle
     \\end
     \\
     \\local function makeMultiHookHandle(handles)
@@ -3449,6 +3574,10 @@ const LUA_JAVA_OO_SCRIPT =
     \\    return Java.inspect(self, opts)
     \\end
     \\
+    \\function ClassMT:choose(opts_or_limit)
+    \\    return Java.choose(self, opts_or_limit)
+    \\end
+    \\
     \\function ClassMT:array(len_or_tbl)
     \\    return Java.array(self.name, len_or_tbl)
     \\end
@@ -3871,6 +4000,150 @@ const LUA_JAVA_OO_SCRIPT =
     \\    return res
     \\end
     \\
+    \\function Java.enumerateClassLoaders()
+    \\    local raw = Java._enumerateClassLoaders() or {}
+    \\    local out = {}
+    \\    for i = 1, #raw do
+    \\        out[i] = wrapInstance(raw[i])
+    \\    end
+    \\    return out
+    \\end
+    \\
+    \\function Java.tryUseAny(className, opts)
+    \\    local name = tostring(className)
+    \\    local fast = Java.tryUse(name)
+    \\    if fast then
+    \\        return fast, Java.classLoader()
+    \\    end
+    \\    opts = type(opts) == "table" and opts or {}
+    \\    local loaders = Java.enumerateClassLoaders()
+    \\    for _, loader in ipairs(loaders) do
+    \\        local cls = Java.tryUse(name, loader)
+    \\        if cls then
+    \\            if opts.setDefault == true then
+    \\                Java.setClassLoader(loader)
+    \\            end
+    \\            return cls, loader
+    \\        end
+    \\    end
+    \\    return nil, nil
+    \\end
+    \\
+    \\function Java.useAny(className, opts)
+    \\    local name = tostring(className)
+    \\    local fast = Java.tryUse(name)
+    \\    if fast then
+    \\        return fast, Java.classLoader()
+    \\    end
+    \\    opts = type(opts) == "table" and opts or {}
+    \\    local loaders = Java.enumerateClassLoaders()
+    \\    for _, loader in ipairs(loaders) do
+    \\        local cls = Java.tryUse(name, loader)
+    \\        if cls then
+    \\            if opts.setDefault == true then
+    \\                Java.setClassLoader(loader)
+    \\            end
+    \\            return cls, loader
+    \\        end
+    \\    end
+    \\    error(string.format("Java.useAny: class '%s' not found across %d ClassLoader(s)", name, #loaders), 2)
+    \\end
+    \\
+    \\function Java.choose(cls_or_name, opts_or_limit)
+    \\    local cls
+    \\    if type(cls_or_name) == "string" then
+    \\        cls = Java.tryUseAny(cls_or_name) or Java.use(cls_or_name)
+    \\    else
+    \\        cls = cls_or_name
+    \\    end
+    \\    assert(isWrapper(cls, ClassMT), "Java.choose(clsOrName, [opts]) requires a JavaClass or class name")
+    \\    local opts = type(opts_or_limit) == "table" and opts_or_limit or {}
+    \\    local limit = type(opts_or_limit) == "number" and opts_or_limit or (tonumber(opts.limit) or 64)
+    \\    local subclasses = (opts.subclasses ~= false)
+    \\    local onMatch = type(opts.onMatch) == "function" and opts.onMatch or nil
+    \\    local onComplete = type(opts.onComplete) == "function" and opts.onComplete or nil
+    \\
+    \\    local rawRefs, err = Java._choose(cls._ref, limit, subclasses)
+    \\    if not rawRefs then
+    \\        error("[Java.choose] " .. tostring(err), 2)
+    \\    end
+    \\    local list = {}
+    \\    for i = 1, #rawRefs do
+    \\        local inst = wrapInstance(rawRefs[i])
+    \\        list[i] = inst
+    \\        if onMatch then
+    \\            local ret = onMatch(inst)
+    \\            if ret == "stop" or ret == false then break end
+    \\        end
+    \\    end
+    \\    if onComplete then onComplete(list) end
+    \\    return list
+    \\end
+    \\
+    \\function Java.trackInstances(cls_or_name, opts)
+    \\    local cls
+    \\    if type(cls_or_name) == "string" then
+    \\        cls = Java.tryUseAny(cls_or_name) or Java.use(cls_or_name)
+    \\    else
+    \\        cls = cls_or_name
+    \\    end
+    \\    assert(isWrapper(cls, ClassMT), "Java.trackInstances(clsOrName, [opts]) requires a JavaClass or class name")
+    \\    opts = type(opts) == "table" and opts or {}
+    \\    local maxCap = tonumber(opts.max) or 256
+    \\    local WeakRefCls = Java.use("java.lang.ref.WeakReference")
+    \\    local weakList = {}
+    \\    local unhooked = false
+    \\
+    \\    local function pruneAndCollect()
+    \\        local live, kept = {}, {}
+    \\        for i = 1, #weakList do
+    \\            local wr = weakList[i]
+    \\            local ok, obj = pcall(function() return wr.get() end)
+    \\            if ok and obj ~= nil then
+    \\                kept[#kept + 1] = wr
+    \\                live[#live + 1] = obj
+    \\            end
+    \\        end
+    \\        weakList = kept
+    \\        return live
+    \\    end
+    \\
+    \\    local ctors = cls:constructors()
+    \\    local hookHandle = ctors:hookAll({
+    \\        after = function(param)
+    \\            local obj = param.this
+    \\            if obj == nil then return end
+    \\            local ok, wr = pcall(function() return WeakRefCls(obj) end)
+    \\            if ok and wr then
+    \\                weakList[#weakList + 1] = wr
+    \\                if #weakList > maxCap then
+    \\                    pruneAndCollect()
+    \\                    while #weakList > maxCap do table.remove(weakList, 1) end
+    \\                end
+    \\            end
+    \\        end,
+    \\    })
+    \\
+    \\    local tracker = {}
+    \\    function tracker:list() return pruneAndCollect() end
+    \\    function tracker:count() return #pruneAndCollect() end
+    \\    function tracker:clear() weakList = {} end
+    \\    function tracker:isEnabled() return (not unhooked) and hookHandle:isEnabled() end
+    \\    function tracker:isUnhooked() return unhooked or hookHandle:isUnhooked() end
+    \\    function tracker:enable(v)
+    \\        if unhooked then return false end
+    \\        return hookHandle:enable(v)
+    \\    end
+    \\    function tracker:unhook()
+    \\        if unhooked then return false end
+    \\        unhooked = true
+    \\        weakList = {}
+    \\        return hookHandle:unhook()
+    \\    end
+    \\    tracker.stop = tracker.unhook
+    \\    return tracker
+    \\end
+    \\
     \\function Java.array(typeName, len_or_tbl)
     \\    if type(len_or_tbl) == "table" then
     \\        return wrapInstance(Java._newArray(tostring(typeName), #len_or_tbl, len_or_tbl))
@@ -4022,6 +4295,8 @@ fn luaopen_java(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "_callSuper", .func = l_raw_call_super },
         .{ .name = "_callNonvirtualExact", .func = l_raw_call_nonvirtual_exact },
         .{ .name = "_dumpViewTree", .func = l_raw_dump_view_tree },
+        .{ .name = "_choose", .func = l_raw_choose },
+        .{ .name = "_enumerateClassLoaders", .func = l_raw_enum_classloaders },
     };
 
     for (entries) |e| {

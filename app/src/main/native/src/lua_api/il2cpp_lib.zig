@@ -1470,6 +1470,9 @@ const LUA_IL2CPP_OO_SCRIPT =
     \\        end
     \\        return true
     \\    end
+    \\    if type(Splyra) == "table" and type(Splyra._register) == "function" then
+    \\        Splyra._register("il2cpp_vtable", handle, tostring(owner_cls.fullName or owner_cls.name or "?") .. "." .. tostring(self.name or "?"))
+    \\    end
     \\    return handle
     \\end
     \\

@@ -1616,6 +1616,40 @@ class SplyraCliTests(unittest.TestCase):
         finally:
             splyra.reset_runtime_caches()
 
+    def test_watch_helpers_and_long_bracket_quoting(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            single = os.path.join(tmpd, "hook.lua")
+            tricky_code = "local s = [[hello]]\nlocal s2 = [=[world]=]\nprint(s .. s2)]\n"
+            with open(single, "w", encoding="utf-8") as f:
+                f.write(tricky_code)
+
+            quoted = splyra.lua_quote_long(tricky_code)
+            self.assertTrue(quoted.startswith("[==[") or quoted.startswith("[===["))
+            lua_payload = splyra.build_hot_reload_lua_single(single)
+            self.assertIn("Splyra.reloadScript(", lua_payload)
+            self.assertIn("hook.lua", lua_payload)
+
+            proj = os.path.join(tmpd, "proj")
+            os.makedirs(os.path.join(proj, "src", "sub"))
+            with open(os.path.join(proj, "splyra.json"), "w", encoding="utf-8") as f:
+                json.dump({"name": "demo", "package": "com.example.demo", "entry": "src/main.lua"}, f)
+            with open(os.path.join(proj, "src", "main.lua"), "w", encoding="utf-8") as f:
+                f.write("local u = require('sub.util')\n")
+            with open(os.path.join(proj, "src", "sub", "util.lua"), "w", encoding="utf-8") as f:
+                f.write("return { ok = true }\n")
+
+            proj_payload = splyra.build_hot_reload_lua_project(proj)
+            self.assertIn("Splyra.reloadProject(files,", proj_payload)
+            self.assertIn("src/main.lua", proj_payload)
+            self.assertIn("src/sub/util.lua", proj_payload)
+
+            s_snap = splyra.scan_watch_state(single, is_project=False)
+            self.assertIn("hook.lua", s_snap)
+            p_snap = splyra.scan_watch_state(proj, is_project=True)
+            self.assertIn("splyra.json", p_snap)
+            self.assertIn("src/main.lua", p_snap)
+            self.assertIn("src/sub/util.lua", p_snap)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

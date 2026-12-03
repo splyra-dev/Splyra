@@ -143,11 +143,11 @@ def _log_stream():
 def _safe_print(text, stream=None):
     target = _log_stream() if stream is None else stream
     try:
-        print(text, file=target)
+        print(text, file=target, flush=True)
     except UnicodeEncodeError:
         enc = getattr(target, "encoding", None) or "utf-8"
         safe_text = str(text).encode(enc, errors="replace").decode(enc, errors="replace")
-        print(safe_text, file=target)
+        print(safe_text, file=target, flush=True)
 
 
 def log_info(msg):
@@ -229,6 +229,7 @@ def run_argv(argv, capture=True, check=True, timeout=None):
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=timeout,
@@ -378,6 +379,7 @@ def read_remote_file_text(name):
     try:
         res = subprocess.run(
             ["adb", "shell", "content", "read", "--uri", uri],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=10,
@@ -3096,9 +3098,9 @@ def cmd_repl(args):
     stop_event = threading.Event()
     log_proc = None
 
-    print(f"{Color.BOLD}{Color.CYAN}=== Splyra Interactive Lua REPL (port {port}) ==={Color.RESET}")
+    print(f"{Color.BOLD}{Color.CYAN}=== Splyra Interactive Lua REPL (port {port}) ==={Color.RESET}", flush=True)
     log_hint = f"后台日志实时开启 (Tags: {', '.join(tags)})" if live_log else "后台日志已关闭 (--no-log)"
-    print(f"{Color.GRAY}直接输入 Lua 代码回车执行；.help 查看命令，.exit 退出；{log_hint}。{Color.RESET}\n")
+    print(f"{Color.GRAY}直接输入 Lua 代码回车执行；.help 查看命令，.exit 退出；{log_hint}。{Color.RESET}\n", flush=True)
 
     if live_log:
         tail_lines = None if cleared_during_launch else 15
@@ -3134,15 +3136,17 @@ def cmd_repl(args):
         threading.Thread(target=_log_reader, daemon=True).start()
 
     try:
+        is_tty = sys.stdin.isatty()
         while True:
             try:
                 with io_lock:
-                    prompt_state["active"] = True
-                line = input(prompt_str)
+                    prompt_state["active"] = is_tty
+                line = input(prompt_str if is_tty else "")
             except (EOFError, KeyboardInterrupt):
                 with io_lock:
                     prompt_state["active"] = False
-                print("\n")
+                if is_tty:
+                    print("\n", flush=True)
                 log_info("退出 REPL")
                 break
             finally:
@@ -3157,14 +3161,46 @@ def cmd_repl(args):
             if cmd == ".help":
                 with io_lock:
                     print(
-                        "  .file <path>   读取本地 .lua/.luac 文件并在目标进程立刻执行\n"
-                        "  .log [n]       显示最近 n 条 Splyra 日志（默认 30 条）\n"
-                        "  .reload [pkg]  触发 API 102 热重载\n"
-                        "  .exit          退出交互终端\n"
-                        "  其它任何输入    直接发送给目标进程 LuaJIT 执行 (如: return require('Sys').pid())"
+                        "  .hooks           查看 Java/Native/Il2Cpp 活跃 Hook 与 Patch 列表\n"
+                        "  .unhook all      一键永久摘除全部会话内活跃 Hook\n"
+                        "  .reset           执行引擎 Soft Reset（清 Hook/Patch/Overlay/定时任务）\n"
+                        "  .views [filter]  导出当前界面 View 树（可选按关键字过滤）\n"
+                        "  .cl              枚举当前进程全部活跃 ClassLoader\n"
+                        "  .file <path>     读取本地 .lua/.luac 文件并在目标进程立刻执行\n"
+                        "  .log [n]         显示最近 n 条 Splyra 日志（默认 30 条）\n"
+                        "  .reload [pkg]    触发 API 102 热重载\n"
+                        "  .exit            退出交互终端\n"
+                        "  其它任何输入      直接发送给目标进程 LuaJIT 执行 (如: Java.topActivity())",
+                        flush=True,
                     )
                 continue
-            if cmd.startswith(".log"):
+            if cmd == ".hooks":
+                cmd = "return Splyra._formatHooks()"
+            elif cmd == ".unhook all":
+                cmd = "return string.format('已摘除 %d 个活跃 Hook', Splyra.unhookAll())"
+            elif cmd == ".reset":
+                cmd = "local r = Splyra.reset(); return string.format('Soft Reset 完成: hooks=%d, patches=%d, overlays=%d, onLoads=%d', r.hooks, r.patches, r.overlays, r.onLoads)"
+            elif cmd == ".views" or cmd.startswith(".views "):
+                filt = cmd[6:].strip()
+                if filt:
+                    cmd = f"return require('Java').dumpViewTree({{ visibleOnly = true, filter = {json.dumps(filt)} }})"
+                else:
+                    cmd = "return require('Java').dumpViewTree({ visibleOnly = true })"
+            elif cmd == ".cl":
+                cmd = (
+                    "local cl = require('Java').enumerateClassLoaders(); "
+                    "local out = { string.format('ClassLoaders (%d):', #cl) }; "
+                    "for i, l in ipairs(cl) do "
+                    "local ok, desc = pcall(tostring, l); "
+                    "if not ok then "
+                    "local okc, cn = pcall(function() return l.getClass().getName() end); "
+                    "desc = (okc and cn or 'ClassLoader') .. ' (<toString NPE>)'; "
+                    "end; "
+                    "out[#out+1] = string.format('  [%d] %s', i, tostring(desc)) "
+                    "end; "
+                    "return table.concat(out, '\\n')"
+                )
+            elif cmd.startswith(".log"):
                 parts = cmd.split(maxsplit=1)
                 count = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 30
                 if live_log and recent_logs:
@@ -3178,7 +3214,7 @@ def cmd_repl(args):
                     ]
                 with io_lock:
                     for item in lines_to_show:
-                        print(format_log_line(item))
+                        print(format_log_line(item), flush=True)
                 continue
             if cmd.startswith(".file "):
                 fpath = cmd[6:].strip()
@@ -3197,7 +3233,7 @@ def cmd_repl(args):
                     "com.kulipai.splyra.ACTION_RELOAD", {"package": target_pkg} if target_pkg else {}
                 )
                 with io_lock:
-                    print(res or "")
+                    print(res or "", flush=True)
                 continue
 
             try:
@@ -3205,9 +3241,9 @@ def cmd_repl(args):
                 with io_lock:
                     if status == 0:
                         if output:
-                            print(output)
+                            print(output, flush=True)
                     else:
-                        print(f"{Color.RED}{output}{Color.RESET}")
+                        print(f"{Color.RED}{output}{Color.RESET}", flush=True)
             except (TimeoutError, socket.timeout):
                 with io_lock:
                     print_eval_timeout_error(60.0)
@@ -3221,6 +3257,250 @@ def cmd_repl(args):
             except Exception as e:
                 with io_lock:
                     log_error(f"执行异常: {e}")
+    finally:
+        stop_event.set()
+        if log_proc is not None:
+            try:
+                log_proc.terminate()
+            except Exception:
+                pass
+
+
+# ==================== 脚本保存自动热重载 (`splyra watch`) ====================
+
+def lua_quote_long(text):
+    """用 Lua 长括号安全转义任意源码字符串（自动避开嵌套 ]=]... ] 冲突）。"""
+    eq = 1
+    while (f"]{ '=' * eq }]" in text) or text.endswith(f"]{ '=' * eq }"):
+        eq += 1
+    eqs = "=" * eq
+    if text.startswith("\n"):
+        # Lua 会忽略长括号开头的第一个换行符，前置一个相同换行以原样保留首行空行
+        return f"[{eqs}[\n{text}]{eqs}]"
+    return f"[{eqs}[{text}]{eqs}]"
+
+
+def _collect_project_lua_files(project_dir):
+    proj_abs = os.path.abspath(project_dir)
+    manifest_path = os.path.join(proj_abs, "splyra.json")
+    entry = "src/main.lua"
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+            raw_entry = str(manifest.get("entry") or "").strip().replace("\\", "/").lstrip("/")
+            if raw_entry:
+                entry = raw_entry
+        except Exception:
+            pass
+
+    files = {}
+    for root, dirs, filenames in os.walk(proj_abs):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("build", "dist", "__pycache__"))
+        for fname in sorted(filenames):
+            if not fname.endswith(".lua"):
+                continue
+            full = os.path.join(root, fname)
+            rel = os.path.relpath(full, proj_abs).replace("\\", "/")
+            if rel == entry or rel.startswith("src/"):
+                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    files[rel] = f.read()
+
+    if entry not in files:
+        entry_full = os.path.join(proj_abs, entry)
+        if os.path.isfile(entry_full):
+            with open(entry_full, "r", encoding="utf-8", errors="replace") as f:
+                files[entry] = f.read()
+        else:
+            raise FileNotFoundError(f"项目入口脚本不存在: {entry_full}")
+    return entry, files
+
+
+def build_hot_reload_lua_single(script_path):
+    with open(script_path, "r", encoding="utf-8", errors="replace") as f:
+        code = f.read()
+    name = os.path.basename(script_path)
+    return (
+        f"local r = Splyra.reloadScript({lua_quote_long(code)}, {lua_quote_long(name)})\n"
+        f"return string.format('hooks=%d patches=%d overlays=%d onLoads=%d', r.hooks, r.patches, r.overlays, r.onLoads)"
+    )
+
+
+def build_hot_reload_lua_project(project_dir):
+    entry, files = _collect_project_lua_files(project_dir)
+    lines = ["local files = {}"]
+    for rel in sorted(files.keys()):
+        lines.append(f"files[{lua_quote_long(rel)}] = {lua_quote_long(files[rel])}")
+    lines.append(f"local r = Splyra.reloadProject(files, {lua_quote_long(entry)})")
+    lines.append("return string.format('hooks=%d patches=%d overlays=%d onLoads=%d', r.hooks, r.patches, r.overlays, r.onLoads)")
+    return "\n".join(lines)
+
+
+def scan_watch_state(target_path, is_project):
+    snap = {}
+    if not is_project:
+        if os.path.isfile(target_path):
+            st = os.stat(target_path)
+            snap[os.path.basename(target_path)] = (st.st_mtime_ns, st.st_size)
+        return snap
+
+    proj_abs = os.path.abspath(target_path)
+    for root, dirs, filenames in os.walk(proj_abs):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("build", "dist", "__pycache__"))
+        for fname in sorted(filenames):
+            if not (fname.endswith(".lua") or fname == "splyra.json"):
+                continue
+            full = os.path.join(root, fname)
+            try:
+                st = os.stat(full)
+                rel = os.path.relpath(full, proj_abs).replace("\\", "/")
+                snap[rel] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
+    return snap
+
+
+def _persist_watch_target(args, pkg, script_path, project_dir):
+    if not pkg:
+        return
+    if project_dir:
+        try:
+            _, code_bytes, _ = pack_project_bundles(project_dir, compile_luac=False, arch="64", keep_debug=True)
+            b_code, _, _ = remote_bundle_names(pkg)
+            push_via_remote_file(code_bytes, b_code)
+        except Exception as e:
+            log_warn(f"--push 同步项目失败: {e}")
+    elif script_path:
+        try:
+            with open(script_path, "rb") as f:
+                raw = f.read()
+            rname = remote_script_name(pkg, is_luac=False)
+            push_via_remote_file(raw, rname)
+        except Exception as e:
+            log_warn(f"--push 同步脚本失败: {e}")
+
+
+def cmd_watch(args):
+    """监听本地脚本或项目保存变化，自动 Soft Reset + 增量热重载（免冷重启 App）。"""
+    script_path = getattr(args, "script", None)
+    project_dir = getattr(args, "project", None)
+    target = getattr(args, "target", None)
+    if target and not script_path and not project_dir:
+        if os.path.isdir(target):
+            project_dir = target
+        else:
+            script_path = target
+
+    if not script_path and not project_dir:
+        log_error("watch 需要指定脚本文件 (`-s/-l <file.lua>`) 或项目目录 (`-P <dir>`)")
+        sys.exit(1)
+    if script_path and project_dir:
+        log_error("-s/-l 与 -P 不能同时指定")
+        sys.exit(1)
+
+    is_project = bool(project_dir)
+    watch_root = os.path.abspath(project_dir if is_project else script_path)
+    if is_project and not os.path.isdir(watch_root):
+        log_error(f"项目目录不存在: {watch_root}")
+        sys.exit(1)
+    if not is_project and not os.path.isfile(watch_root):
+        log_error(f"脚本文件不存在: {watch_root}")
+        sys.exit(1)
+
+    package = getattr(args, "package", None)
+    if not package and is_project:
+        package = _resolve_project_pkg_spec(args, watch_root)
+    pkg = resolve_package(package) if package else None
+    if pkg:
+        validate_target_package(pkg, require_scope=True, force=bool(getattr(args, "force", False)))
+
+    port = getattr(args, "port", DEFAULT_REPL_PORT)
+    remote = f"localabstract:splyra_ipc_{pkg}" if pkg else "localabstract:splyra_repl"
+    if not setup_adb_forward(port, remote):
+        sys.exit(1)
+
+    if not wait_for_repl(port, timeout_sec=3.0, remote=remote):
+        target_hint = f"-p {pkg}" if pkg else ""
+        log_error(
+            f"目标进程 REPL 暂未就绪 ({remote})。\n"
+            f"    请先启动目标应用（例如 `./splyra {target_hint} -l ...` 或手动打开 App），然后再运行 `splyra watch`。"
+        )
+        sys.exit(1)
+
+    interval = max(0.1, float(getattr(args, "interval", 0.5)))
+    live_log = not getattr(args, "no_log", False)
+    tag_arg = getattr(args, "tag", None)
+    tags = tag_arg.split(",") if tag_arg else DEFAULT_LOG_TAGS
+    stop_event = threading.Event()
+    log_proc = None
+
+    print(f"{Color.BOLD}{Color.CYAN}=== Splyra Watch (Soft Reset Hot-Reload) ==={Color.RESET}", flush=True)
+    log_info(f"监听目标: {watch_root} (间隔 {interval:.2f}s) -> {remote}")
+
+    if live_log:
+        log_proc = subprocess.Popen(
+            build_logcat_cmd(tags, tail_lines=10),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+        def _watch_log_reader():
+            try:
+                for raw in log_proc.stdout:
+                    if stop_event.is_set():
+                        break
+                    s = raw.strip()
+                    if not s or s.startswith("--------- beginning"):
+                        continue
+                    print(format_log_line(s), flush=True)
+            except Exception:
+                pass
+
+        threading.Thread(target=_watch_log_reader, daemon=True).start()
+
+    def _trigger_reload(reason):
+        t0 = time.monotonic()
+        try:
+            payload = build_hot_reload_lua_project(watch_root) if is_project else build_hot_reload_lua_single(watch_root)
+            status, out = send_lua_eval(port, payload, remote=remote if pkg else None)
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            if status == 0:
+                log_success(f"[{reason}] 热重载完成 ({dt_ms:.0f}ms) | {out.strip()}")
+                if getattr(args, "push", False):
+                    _persist_watch_target(args, pkg, None if is_project else watch_root, watch_root if is_project else None)
+            else:
+                print(f"{Color.RED}[-] [{reason}] 热重载失败 ({dt_ms:.0f}ms):\n{out}{Color.RESET}", flush=True)
+        except Exception as e:
+            log_error(f"[{reason}] 发送热重载失败: {e}")
+
+    try:
+        if not getattr(args, "no_initial", False):
+            _trigger_reload("initial")
+
+        prev_snap = scan_watch_state(watch_root, is_project)
+        log_info("等待文件保存以自动触发热重载... (Ctrl+C 退出)")
+        while True:
+            time.sleep(interval)
+            cur_snap = scan_watch_state(watch_root, is_project)
+            if cur_snap == prev_snap:
+                continue
+            # 短暂防抖，避免编辑器原子写入/重命名过程中读取半截文件
+            time.sleep(0.15)
+            cur_snap = scan_watch_state(watch_root, is_project)
+            changed = [
+                k for k in sorted(set(prev_snap.keys()) | set(cur_snap.keys()))
+                if prev_snap.get(k) != cur_snap.get(k)
+            ]
+            prev_snap = cur_snap
+            if changed:
+                label = ", ".join(changed[:3]) + (f" (+{len(changed) - 3})" if len(changed) > 3 else "")
+                _trigger_reload(f"changed: {label}")
+    except KeyboardInterrupt:
+        print()
+        log_info("已停止 watch 热重载")
     finally:
         stop_event.set()
         if log_proc is not None:
@@ -5074,6 +5354,19 @@ def main():
     p_repl.add_argument("-t", "--tag", default=argparse.SUPPRESS, help="日志 Tag (逗号分隔)")
     p_repl.add_argument("--port", type=int, default=argparse.SUPPRESS, help="REPL 端口")
 
+    p_watch = subparsers.add_parser("watch", help="监听脚本/项目修改并通过 Soft Reset 实时热重载")
+    p_watch.add_argument("target", nargs="?", help="本地 .lua 脚本文件或项目目录")
+    p_watch.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名或片段")
+    p_watch.add_argument("-s", "-l", "--script", "--lua", default=argparse.SUPPRESS, help="本地 Lua 脚本文件路径")
+    p_watch.add_argument("-P", "--project", default=argparse.SUPPRESS, help="本地 Splyra 项目目录路径")
+    p_watch.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help="REPL 本地转发端口")
+    p_watch.add_argument("--interval", type=float, default=0.5, help="文件轮询间隔秒数（默认 0.5）")
+    p_watch.add_argument("--no-log", action="store_true", default=argparse.SUPPRESS, help="关闭实时后台 Logcat 输出")
+    p_watch.add_argument("--no-initial", action="store_true", help="启动 watch 时不立即重载，仅在首次保存后触发")
+    p_watch.add_argument("--push", action="store_true", help="每次热重载同时持久化写入手机端 RemoteFile（供下次冷启动保留）")
+    p_watch.add_argument("--force", action="store_true", default=argparse.SUPPRESS, help="强制跳过作用域校验")
+    p_watch.add_argument("-t", "--tag", default=argparse.SUPPRESS, help="日志 Tag (逗号分隔)")
+
     args = parser.parse_args()
     set_json_mode(getattr(args, "json", False))
 
@@ -5101,7 +5394,7 @@ def main():
         cmd_uninstall(args)
         return
 
-    if args.subcommand in ("info", "reload", "scope", "push", "scripts", "log", "logs", "run", "eval", "repl") or args.top_eval or args.package or args.script or getattr(args, "project", None):
+    if args.subcommand in ("info", "reload", "scope", "push", "scripts", "log", "logs", "run", "eval", "repl", "watch") or args.top_eval or args.package or args.script or getattr(args, "project", None):
         ensure_device()
 
     if args.subcommand == "info":
@@ -5126,6 +5419,8 @@ def main():
         cmd_eval(args)
     elif args.subcommand == "repl":
         cmd_repl(args)
+    elif args.subcommand == "watch":
+        cmd_watch(args)
     elif args.top_eval:
         args.code = args.top_eval
         args.file = None

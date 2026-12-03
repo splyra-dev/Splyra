@@ -94,6 +94,7 @@ pub fn luaopen_sys(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "onMain", .func = l_on_main },
         .{ .name = "backtrace", .func = l_backtrace },
         .{ .name = "lastError", .func = l_last_error },
+        .{ .name = "_cancelAllAsync", .func = l_cancel_all_async },
     };
     for (funcs) |entry| {
         lua.lua_pushcfunction(L, entry.func);
@@ -305,15 +306,25 @@ fn l_sleep(L: ?*lua.lua_State) callconv(.c) c_int {
     return 0;
 }
 
+var g_async_epoch = std.atomic.Value(u32).init(0);
+
 const AsyncTask = struct {
     cb_ref: c_int,
     delay_ms: i64,
+    epoch: u32,
 };
+
+fn l_cancel_all_async(L: ?*lua.lua_State) callconv(.c) c_int {
+    _ = g_async_epoch.fetchAdd(1, .acq_rel);
+    lua.lua_pushboolean(L, 1);
+    return 1;
+}
 
 fn asyncWorker(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
     const task: *AsyncTask = @ptrCast(@alignCast(raw orelse return null));
     const cb_ref = task.cb_ref;
     const delay_ms = task.delay_ms;
+    const epoch = task.epoch;
     std.heap.page_allocator.destroy(task);
 
     // 延迟阶段在锁外休眠，避免阻塞 Hook 与 REPL
@@ -323,6 +334,10 @@ fn asyncWorker(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
     defer lua_engine.unlock();
 
     const L = lua_engine.getState() orelse return null;
+    if (epoch != g_async_epoch.load(.acquire)) {
+        lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cb_ref);
+        return null;
+    }
     lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, cb_ref);
     lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cb_ref);
 
@@ -368,6 +383,7 @@ fn l_async(L: ?*lua.lua_State) callconv(.c) c_int {
     task.* = .{
         .cb_ref = cb_ref,
         .delay_ms = delay_ms,
+        .epoch = g_async_epoch.load(.acquire),
     };
 
     var tid: usize = 0;

@@ -109,19 +109,23 @@ pub fn evalLuaCode(L: ?*lua.lua_State, allocator: std.mem.Allocator, code: []con
 
     const top_after = lua.lua_gettop(L);
     if (top_after > top_before) {
-        _ = lua.lua_getglobal(L, "tostring");
-        const tostring_idx = lua.lua_gettop(L);
+        _ = lua.lua_getglobal(L, "__SPLYRA_REPL_FORMAT");
+        if (!lua.lua_isfunction(L, -1)) {
+            lua.lua_pop(L, 1);
+            _ = lua.lua_getglobal(L, "tostring");
+        }
+        const fmt_idx = lua.lua_gettop(L);
         var i: c_int = top_before + 1;
         while (i <= top_after) : (i += 1) {
             if (i > top_before + 1) appendOut(&out, allocator, "\t");
-            lua.lua_pushvalue(L, tostring_idx);
+            lua.lua_pushvalue(L, fmt_idx);
             lua.lua_pushvalue(L, i);
             if (lua.lua_pcall(L, 1, 1, 0) == lua.LUA_OK) {
                 var rlen: usize = 0;
                 const rptr = lua.lua_tolstring(L, -1, &rlen);
                 if (rptr != null) appendOut(&out, allocator, rptr[0..rlen]);
             }
-            lua.lua_settop(L, tostring_idx);
+            lua.lua_settop(L, fmt_idx);
         }
     }
 

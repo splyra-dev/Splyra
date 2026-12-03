@@ -112,6 +112,7 @@ end
 | `./splyra repl -p 0x8` | 通过按进程隔离的抽象域 Unix 套接字 `@splyra_ipc_<processName>` 连接交互式 LuaJIT REPL（无 `-p` 时回退主进程全局 `@splyra_repl`；彻底不监听 TCP `27042` 以避开反 Frida 端口检测） |
 | `./splyra repl -p <pkg> -l my_test.lua` | 推脚本、重启目标并进入交互式 REPL，同时实时滚动打印后台 Logcat |
 | `./splyra repl --no-log` | 进入 REPL 但关闭后台实时日志输出 |
+| `./splyra watch -p <pkg> -s hook.lua` / `-P <dir>` | **脚本保存自动热重载**：监听本地 `.lua` 或多文件项目目录，保存后自动执行 `Splyra.reloadScript` / `reloadProject`（先 Soft Reset 清理旧 Hook/Patch/Overlay/定时任务再重跑并重触发生命周期），全程免强杀重启 App；可选 `--no-log`、`--push`、`--interval` |
 | `./splyra eval -p <pkg> "return require('Sys').pid()"` | 按包 IPC 向指定运行中目标进程发送 Lua 表达式求值并打印结果（也可 `./splyra -e "..."`） |
 | `./splyra eval -p <pkg> -f my_test.lua` | 单次执行本地 Lua 文件并回显输出 |
 | `./splyra log -c -t Splyra` | 清空缓冲区并监听指定 Tag 日志 |
@@ -187,7 +188,7 @@ eval aborted: exceeded 200M Lua VM instructions (possible infinite loop)
 
 钩子退出后会恢复 JIT 引擎与原有 hook，同一进程可立即继续执行后续 eval。这使 `--timeout`（默认 60s）不再是死循环的唯一防线——纯计算型死循环通常在 1~2 秒内被拦下，且不会污染 VM 状态。
 
-REPL 内置指令：`.file <path>`（加载本地脚本执行）、`.log [n]`（查看最近 `n` 条日志）、`.reload [pkg]`（热重载）、`.help`、`.exit`。
+REPL 内置指令：`.hooks`（查看所有层活跃 Hook 与 Patch）、`.unhook all`（一键摘除全部活跃 Hook）、`.reset`（执行 Soft Reset）、`.views [filter]`（导出当前界面 View 树）、`.cl`（枚举全部 ClassLoader）、`.file <path>`（加载本地脚本执行）、`.log [n]`（查看最近 `n` 条日志）、`.reload [pkg]`（模块热重载）、`.help`、`.exit`。且 REPL 返回值遇到普通 `table` 时会自动调用 `dump(val, 3)` 做摘要展示（上限 `2048 B`）。
 
 ---
 
@@ -201,6 +202,14 @@ REPL 内置指令：`.file <path>`（加载本地脚本执行）、`.log [n]`（
 local s = dump({ a = 1, arr = { 10, 20, 30 }, mod = Native.module("libc.so") })
 print(s)
 ```
+
+### 全局会话注册表与热重载 (`Splyra`)
+引擎自动把 `Java`、`Native`（含 `hook`/`attach`/`gotHook`/`hookRegisterNatives`）、`Il2Cpp`（`hookVTable`）、`MemoryPatch` 与 `Ui.Overlay` 收入全局 `Splyra` 会话表：
+- `Splyra.hooks() -> table[]`：列出所有活跃条目（`{ id, kind, target, enabled }`）
+- `Splyra.unhookAll() -> integer`：永久摘除所有活跃 Hook 并返回数量
+- `Splyra.onReset(fn)`：注册自定义清理函数（在下次 `Soft Reset` 时优先执行）
+- `Splyra.reset() -> { hooks, patches, overlays, onLoads }`：执行一次 **Soft Reset**（取消挂起 `Sys.async`、`Native` `onLoad` 监听、全部活跃 Hook、已应用 `MemoryPatch`、打开中的 `Ui.Overlay`、用户模块缓存与生命周期回调）
+- `Splyra.reloadScript(code, [chunkName])` / `Splyra.reloadProject(filesTbl, [entry])`：`splyra watch` 底层调用的增量热重载原语
 
 ---
 
@@ -574,6 +583,10 @@ h:unhook()
 | `Java.array(type, len_or_tbl)` / `Cls:array(...)` | 创建强类型 Java 数组（如 `"byte"`, `"String"`, `"android.view.View"`） |
 | `Java.proxy(ifaces, fn_or_tbl, [loader])` | `java.lang.reflect.Proxy` 动态代理（此外在调用方法或 `onClick=` 赋值时也可直接传 function / table 自动转代理） |
 | `Java.backtrace([tag])` | 打印当前 Java 栈帧到 Logcat 并返回栈帧字符串数组 |
+| `Java.enumerateClassLoaders()` | 枚举进程内全部活跃 `ClassLoader`（合并 `ActivityThread`/`LoadedApk`、父链与 ART 堆扫描结果） |
+| `Java.tryUseAny(name, [opts])` / `Java.useAny(name, [opts])` | 自动跨全部活跃 `ClassLoader` 查找目标类，返回 `cls, loader`（`opts.setDefault = true` 时顺带切为默认 Loader） |
+| `Java.choose(clsOrName, [opts_or_limit])` | 通过 ART JVMTI 扫描托管堆并返回活跃 `JavaInstance[]`（`opts` 支持 `limit=64`、`subclasses=true`、`onMatch(inst)`、`onComplete(list)`） |
+| `Java.trackInstances(clsOrName, [opts])` | 纯 Java 构造器 Hook + `WeakReference` 活跃实例追踪器（跨版本兜底，支持 `:list()` / `:count()` / `:clear()` / `:unhook()`） |
 | `Java.inspect(target, [opts])` | 一键自省 `JavaInstance` / `JavaClass` / 类名（继承链、接口、注解、构造、字段值与方法签名）；`opts` 支持 `maxFields`/`maxMethods`/`includeInherited`/`showValues`/`raw`/`print` |
 | `Java.dumpViewTree([target,] [opts])` | 递归导出当前 `Activity` / 指定 `View` / 全部窗口的控件层级、`R.id`、可见性、坐标、文本与 `onClick`/`onTouch`/`onLongClick`/`onChecked` 真实类名；`opts` 支持 `maxDepth`/`visibleOnly`/`allWindows`/`fullNames`/`filter`/`print` |
 | `Java.callSuper(obj, superClsOrName, methodName, ...)` | 封装 JNI `CallNonvirtual*Method`，跳过子类重写直接调用父类（或指定祖先类）实现；传 `nil` 默认直接父类 |
@@ -603,6 +616,7 @@ h:unhook()
 | `cls:hookAll([name,] fn_or_opts)` | 批量 Hook 指定方法所有重载或整类方法，返回多句柄（含 `handles` 及统一 `:enable([bool])`/`:isEnabled()`/`:unhook()`/`:isUnhooked()`） |
 | `cls:trace([opts_or_filter])` | 批量追踪类下方法入参、返回值、耗时与线程（支持子串/`fn` `filter`、`exclude`、默认过滤 `Object` 噪音、`scope = "declared"\|"super"\|"all"` 与防递归守卫），返回含 `.count` 的组句柄 |
 | `cls:inspect([opts])` | 类结构自省快捷方法，等价于 `Java.inspect(cls, opts)` |
+| `cls:choose([opts_or_limit])` | 扫描托管堆获取该类的活跃实例（等价于 `Java.choose(cls, opts_or_limit)`） |
 
 - **`JavaMethod`**：由 `cls.foo`、`cls:method(...)`、`cls:findMethod(...)`、`cls:constructors()` 或 `chain.executable` 返回：
   - 属性：`name`、`returnType`、`modifiers`、`isStatic`、`isConstructor`、`declaringClass`（`JavaClass | nil`）、`paramTypes`（`string[]`）、`paramCount`、`isPublic`/`isPrivate`/`isProtected`/`isFinal`/`isSynchronized`/`isBridge`/`isVarArgs`/`isNative`/`isAbstract`/`isSynthetic`、`overloads`（底层 `Executable` 引用数组）。
