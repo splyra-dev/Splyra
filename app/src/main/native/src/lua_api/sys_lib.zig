@@ -87,6 +87,7 @@ pub fn luaopen_sys(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "prop", .func = l_prop },
         .{ .name = "getenv", .func = l_getenv },
         .{ .name = "timeMs", .func = l_time_ms },
+        .{ .name = "timeUs", .func = l_time_us },
         .{ .name = "sleep", .func = l_sleep },
         .{ .name = "async", .func = l_async },
         .{ .name = "setTimeout", .func = l_async },
@@ -271,6 +272,17 @@ fn l_time_ms(L: ?*lua.lua_State) callconv(.c) c_int {
     return 1;
 }
 
+fn l_time_us(L: ?*lua.lua_State) callconv(.c) c_int {
+    var ts: bionic.Timespec = undefined;
+    if (bionic.clock_gettime(bionic.CLOCK_MONOTONIC, &ts) != 0) {
+        lua.lua_pushnumber(L, 0);
+        return 1;
+    }
+    const us: i64 = @as(i64, @intCast(ts.tv_sec)) * 1_000_000 + @divFloor(@as(i64, @intCast(ts.tv_nsec)), 1000);
+    lua.lua_pushnumber(L, @floatFromInt(us));
+    return 1;
+}
+
 fn sleepMs(ms: i64) void {
     if (ms <= 0) return;
     var req = bionic.Timespec{
@@ -285,6 +297,10 @@ fn sleepMs(ms: i64) void {
 
 fn l_sleep(L: ?*lua.lua_State) callconv(.c) c_int {
     const ms: i64 = @intCast(lua.luaL_checkinteger(L, 1));
+    if (ms <= 0) return 0;
+    // 休眠期间释放全局 Lua 锁，避免阻塞其他线程的 Hook 与 REPL
+    const saved_depth = lua_engine.unlockAll();
+    defer lua_engine.relockAll(saved_depth);
     sleepMs(ms);
     return 0;
 }

@@ -286,7 +286,7 @@ fn hookProxyWrapper(L: ?*lua.lua_State) callconv(.c) c_int {
             var err_len: usize = 0;
             const err_ptr = lua.lua_tolstring(L, -1, &err_len);
             const err: []const u8 = if (err_ptr != null) err_ptr[0..err_len] else "unknown error";
-            log.e(TAG, "Lua orig callback error: {s}", .{err});
+            log.eThrottled(TAG, "Lua orig callback error", err);
             lua.lua_pop(L, 1);
             return 0;
         }
@@ -306,7 +306,7 @@ fn hookProxyWrapper(L: ?*lua.lua_State) callconv(.c) c_int {
         var err_len: usize = 0;
         const err_ptr = lua.lua_tolstring(L, -1, &err_len);
         const err: []const u8 = if (err_ptr != null) err_ptr[0..err_len] else "unknown error";
-        log.e(TAG, "Lua hook callback error: {s}", .{err});
+        log.eThrottled(TAG, "Lua hook callback error", err);
         lua.lua_pop(L, 1);
         return 0;
     }
@@ -523,7 +523,11 @@ fn l_hook_enable(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_rawgeti(L, ctx_idx, 4); // ffi
         lua.lua_getfield(L, -1, "cast");
         lua.lua_rawgeti(L, ctx_idx, 3); // sig
-        lua.lua_pushlightuserdata(L, backup_dest.*);
+        const orig_target: ?*anyopaque = if (h.slot_idx) |sid|
+            (if (hook_trampoline.getOrigStubPtr(sid)) |ostub| @constCast(ostub) else backup_dest.*)
+        else
+            backup_dest.*;
+        lua.lua_pushlightuserdata(L, orig_target);
         if (lua.lua_pcall(L, 2, 1, 0) != lua.LUA_OK) {
             var err_len: usize = 0;
             const err_ptr = lua.lua_tolstring(L, -1, &err_len);
@@ -817,10 +821,14 @@ fn installHook(
         return lua.luaL_error(L, "lsp.hook_func failed with code: %d", res);
     }
 
-    // 将 orig 函数指针 cast 为对应签名并放入 ctx[2]
+    // 将 orig 函数指针 cast 为对应签名并放入 ctx[2]（ARM64/x86_64 通过 orig_stubs 在调用原函数期间释放全局 Lua 锁）
     lua.lua_getfield(L, ffi_idx, "cast");
     lua.lua_pushvalue(L, sig_idx);
-    lua.lua_pushlightuserdata(L, backup_dest.*);
+    const orig_target: ?*anyopaque = if (slot_idx) |sid|
+        (if (hook_trampoline.getOrigStubPtr(sid)) |ostub| @constCast(ostub) else backup_dest.*)
+    else
+        backup_dest.*;
+    lua.lua_pushlightuserdata(L, orig_target);
     if (lua.lua_pcall(L, 2, 1, 0) != lua.LUA_OK) {
         if (lsp.unhook_func) |unhook_fn| {
             _ = unhook_fn(target);
@@ -1308,7 +1316,7 @@ fn onAttachEnterLua(
         var err_len: usize = 0;
         const err_ptr = lua.lua_tolstring(L, -1, &err_len);
         const err: []const u8 = if (err_ptr != null) err_ptr[0..err_len] else "unknown error";
-        log.e(TAG, "Native.attach onEnter error: {s}", .{err});
+        log.eThrottled(TAG, "Native.attach onEnter error", err);
     }
 }
 
@@ -1353,7 +1361,7 @@ fn onAttachLeaveLua(
         var err_len: usize = 0;
         const err_ptr = lua.lua_tolstring(L, -1, &err_len);
         const err: []const u8 = if (err_ptr != null) err_ptr[0..err_len] else "unknown error";
-        log.e(TAG, "Native.attach onLeave error: {s}", .{err});
+        log.eThrottled(TAG, "Native.attach onLeave error", err);
     }
 }
 
@@ -1605,7 +1613,11 @@ fn installGotHook(
 
     lua.lua_getfield(L, ffi_idx, "cast");
     lua.lua_pushvalue(L, sig_idx);
-    lua.lua_pushlightuserdata(L, @ptrFromInt(orig_addr));
+    const orig_target: ?*anyopaque = if (slot_idx) |sid|
+        (if (hook_trampoline.getOrigStubPtr(sid)) |ostub| @constCast(ostub) else @ptrFromInt(orig_addr))
+    else
+        @ptrFromInt(orig_addr);
+    lua.lua_pushlightuserdata(L, orig_target);
     if (lua.lua_pcall(L, 2, 1, 0) != lua.LUA_OK) {
         if (slot_idx) |sid| hook_trampoline.freeSlot(sid);
         return lua.luaL_error(L, "ffi.cast(sig, orig) failed: %s", lua.lua_tolstring(L, -1, null));
@@ -1901,7 +1913,7 @@ fn regNativesProxy(
         var err_len: usize = 0;
         const err_ptr = lua.lua_tolstring(L, -1, &err_len);
         const err = if (err_ptr != null and err_len > 0) err_ptr[0..err_len] else "unknown";
-        log.e(TAG, "[Native.hookRegisterNatives] callback error: {s}", .{err});
+        log.eThrottled(TAG, "[Native.hookRegisterNatives] callback error", err);
     }
     return rc;
 }

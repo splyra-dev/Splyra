@@ -59,6 +59,9 @@ object UiBridge {
 
     internal fun hasOverlays(): Boolean = overlays.isNotEmpty()
 
+    internal fun isOwnOverlayHost(view: View): Boolean =
+        overlays.values.any { it.hostContainer === view }
+
     internal fun postRescueAllOnMain(act: Activity) {
         mainHandler.post { rescueAllOnMain(act) }
     }

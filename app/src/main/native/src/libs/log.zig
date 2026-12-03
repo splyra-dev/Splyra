@@ -1,5 +1,8 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const sync = @import("../core/sync.zig");
+
+const is_android = builtin.abi == .android or builtin.abi == .androideabi;
 
 pub const PRIO_VERBOSE: c_int = 2;
 pub const PRIO_DEBUG: c_int = 3;
@@ -14,8 +17,10 @@ const allocator = std.heap.page_allocator;
 // ==================== 线程安全日志环形缓冲区（供 Ui.LogView 实时读取与启动早日志回放） ====================
 
 const RING_CAP: usize = 512;
-const RING_LINE_MAX: usize = 512;
+const RING_LINE_MAX: usize = 2048;
 const MAX_LOG_FILE_BYTES: usize = 16 * 1024 * 1024;
+const LOGCAT_CHUNK_MAX: usize = 3600;
+const LOGCAT_MAX_CHUNKS: usize = 64;
 
 const RingSlot = struct {
     seq: u64 = 0,
@@ -389,37 +394,57 @@ fn sanitizeNul(msg: []const u8) SanitizedMsg {
     return .{ .slice = buf[0..out_i], .owned = buf };
 }
 
+fn writeAndroidLogLine(priority: c_int, tag: [*:0]const u8, text: []const u8) void {
+    if (!is_android) return;
+    var stack_buf: [4096]u8 = undefined;
+    if (text.len < stack_buf.len) {
+        @memcpy(stack_buf[0..text.len], text);
+        stack_buf[text.len] = 0;
+        _ = __android_log_print(priority, tag, "%s", @as([*:0]const u8, @ptrCast(stack_buf[0..].ptr)));
+        return;
+    }
+    const heap_msg = allocator.dupeSentinel(u8, text, 0) catch return;
+    defer allocator.free(heap_msg);
+    _ = __android_log_print(priority, tag, "%s", heap_msg.ptr);
+}
+
 pub fn printRaw(priority: c_int, tag: [*:0]const u8, msg: []const u8) void {
     const san = sanitizeNul(msg);
     defer san.deinit();
     const clean = san.slice;
 
     pushRingLine(priority, tag, clean);
+    if (!is_android) return;
 
-    const LOGCAT_SAFE_MAX: usize = 940;
-    const LOGCAT_TRUNC_SUFFIX = " ... [logcat truncated; see session .log]";
-
-    if (clean.len > LOGCAT_SAFE_MAX) {
-        const buf = allocator.allocSentinel(u8, LOGCAT_SAFE_MAX + LOGCAT_TRUNC_SUFFIX.len, 0) catch return;
-        defer allocator.free(buf);
-        @memcpy(buf[0..LOGCAT_SAFE_MAX], clean[0..LOGCAT_SAFE_MAX]);
-        @memcpy(buf[LOGCAT_SAFE_MAX..][0..LOGCAT_TRUNC_SUFFIX.len], LOGCAT_TRUNC_SUFFIX);
-        _ = __android_log_print(priority, tag, "%s", buf.ptr);
+    if (clean.len <= LOGCAT_CHUNK_MAX) {
+        writeAndroidLogLine(priority, tag, clean);
         return;
     }
 
-    var stack_buf: [1024]u8 = undefined;
-    if (clean.len < stack_buf.len) {
-        const dst = stack_buf[0..];
-        @memcpy(dst[0..clean.len], clean);
-        dst[clean.len] = 0;
-        _ = __android_log_print(priority, tag, "%s", @as([*:0]const u8, @ptrCast(dst.ptr)));
-        return;
+    var offset: usize = 0;
+    var chunks: usize = 0;
+    while (offset < clean.len) {
+        if (chunks >= LOGCAT_MAX_CHUNKS) {
+            writeAndroidLogLine(priority, tag, "... [logcat chunk limit reached; full output in session .log]");
+            break;
+        }
+        const remaining = clean.len - offset;
+        if (remaining <= LOGCAT_CHUNK_MAX) {
+            writeAndroidLogLine(priority, tag, clean[offset..]);
+            break;
+        }
+        var cut = LOGCAT_CHUNK_MAX;
+        const window = clean[offset .. offset + LOGCAT_CHUNK_MAX];
+        if (std.mem.lastIndexOfScalar(u8, window[LOGCAT_CHUNK_MAX / 2 ..], '\n')) |rel_nl| {
+            cut = LOGCAT_CHUNK_MAX / 2 + rel_nl;
+            writeAndroidLogLine(priority, tag, clean[offset .. offset + cut]);
+            offset += cut + 1;
+        } else {
+            writeAndroidLogLine(priority, tag, clean[offset .. offset + cut]);
+            offset += cut;
+        }
+        chunks += 1;
     }
-
-    const heap_msg = allocator.dupeSentinel(u8, clean, 0) catch return;
-    defer allocator.free(heap_msg);
-    _ = __android_log_print(priority, tag, "%s", heap_msg.ptr);
 }
 
 fn _log_(
@@ -442,6 +467,7 @@ fn _log_(
     const clean = san.slice;
 
     pushRingLine(priority, tag, clean);
+    if (!is_android) return;
 
     const z_msg = allocator.dupeSentinel(u8, clean, 0) catch return;
     defer allocator.free(z_msg);
@@ -472,4 +498,167 @@ pub fn w(tag: [*:0]const u8, comptime fmt: []const u8, args: anytype) void {
 
 pub fn e(tag: [*:0]const u8, comptime fmt: []const u8, args: anytype) void {
     _log_(PRIO_ERROR, tag, fmt, args);
+}
+
+// ==================== 高频 Hook 报错折叠节流 ====================
+
+const ERROR_BUCKETS: usize = 16;
+const FOLD_WINDOW_MS: i64 = 5000;
+const FOLD_MAX_SUPPRESSED: u32 = 1000;
+
+const ErrorBucket = struct {
+    in_use: bool = false,
+    hash: u64 = 0,
+    count: u64 = 0,
+    suppressed: u32 = 0,
+    last_emit_ms: i64 = 0,
+    last_seen_seq: u64 = 0,
+};
+
+const ErrorThrottleAction = enum {
+    emit_full,
+    emit_folding_notice,
+    suppress,
+    emit_summary,
+};
+
+const ErrorThrottleResult = struct {
+    action: ErrorThrottleAction,
+    suppressed_count: u32 = 0,
+    total_count: u64 = 0,
+};
+
+var g_err_throttle_lock: sync.SpinLock = .{};
+var g_err_buckets: [ERROR_BUCKETS]ErrorBucket = @splat(.{});
+var g_err_seen_seq: u64 = 0;
+
+fn hashErrorKey(source: []const u8, err_msg: []const u8) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (source) |b| {
+        h ^= b;
+        h *%= 0x100000001b3;
+    }
+    h ^= 0xff;
+    h *%= 0x100000001b3;
+    const prefix = err_msg[0..@min(err_msg.len, 256)];
+    for (prefix) |b| {
+        h ^= b;
+        h *%= 0x100000001b3;
+    }
+    return h;
+}
+
+fn decideThrottle(
+    buckets: []ErrorBucket,
+    seq_counter: *u64,
+    hash: u64,
+    now_ms: i64,
+) ErrorThrottleResult {
+    seq_counter.* += 1;
+    const seq = seq_counter.*;
+
+    var target_idx: ?usize = null;
+    var empty_idx: ?usize = null;
+    var oldest_idx: usize = 0;
+    var oldest_seq: u64 = std.math.maxInt(u64);
+
+    for (buckets, 0..) |b, idx| {
+        if (b.in_use) {
+            if (b.hash == hash) {
+                target_idx = idx;
+                break;
+            }
+            if (b.last_seen_seq < oldest_seq) {
+                oldest_seq = b.last_seen_seq;
+                oldest_idx = idx;
+            }
+        } else if (empty_idx == null) {
+            empty_idx = idx;
+        }
+    }
+
+    const slot_idx = target_idx orelse (empty_idx orelse oldest_idx);
+    var b = &buckets[slot_idx];
+    if (!b.in_use or b.hash != hash) {
+        b.* = .{
+            .in_use = true,
+            .hash = hash,
+            .count = 0,
+            .suppressed = 0,
+            .last_emit_ms = now_ms,
+            .last_seen_seq = seq,
+        };
+    }
+
+    b.count += 1;
+    b.last_seen_seq = seq;
+
+    if (b.count <= 3) {
+        b.last_emit_ms = now_ms;
+        return .{ .action = .emit_full, .total_count = b.count };
+    }
+    if (b.count == 4) {
+        b.last_emit_ms = now_ms;
+        return .{ .action = .emit_folding_notice, .total_count = b.count };
+    }
+
+    b.suppressed += 1;
+    if ((now_ms - b.last_emit_ms) >= FOLD_WINDOW_MS or b.suppressed >= FOLD_MAX_SUPPRESSED) {
+        const sup = b.suppressed;
+        b.suppressed = 0;
+        b.last_emit_ms = now_ms;
+        return .{
+            .action = .emit_summary,
+            .suppressed_count = sup,
+            .total_count = b.count,
+        };
+    }
+    return .{ .action = .suppress, .total_count = b.count };
+}
+
+fn firstLinePreview(msg: []const u8) []const u8 {
+    const nl = std.mem.indexOfAny(u8, msg, "\r\n") orelse msg.len;
+    return msg[0..@min(nl, 160)];
+}
+
+pub fn eThrottled(tag: [*:0]const u8, source: []const u8, err_msg: []const u8) void {
+    const h = hashErrorKey(source, err_msg);
+    const now_ms = nowRealtimeMs();
+
+    g_err_throttle_lock.lock();
+    const res = decideThrottle(&g_err_buckets, &g_err_seen_seq, h, now_ms);
+    g_err_throttle_lock.unlock();
+
+    switch (res.action) {
+        .emit_full => e(tag, "{s}: {s}", .{ source, err_msg }),
+        .emit_folding_notice => e(tag, "{s}: {s} [repeated 4x; folding identical errors for 5s]", .{ source, err_msg }),
+        .emit_summary => {
+            const preview = firstLinePreview(err_msg);
+            e(tag, "{s}: (folded {d} identical error(s), total={d}) {s}", .{
+                source,
+                res.suppressed_count,
+                res.total_count,
+                preview,
+            });
+        },
+        .suppress => {},
+    }
+}
+
+test "log error throttle folds repeated identical errors" {
+    var buckets: [ERROR_BUCKETS]ErrorBucket = @splat(.{});
+    var seq: u64 = 0;
+    const h = hashErrorKey("Java hook error", "attempt to index nil value\nstack traceback:\n\tfoo:1");
+
+    try std.testing.expectEqual(ErrorThrottleAction.emit_full, decideThrottle(&buckets, &seq, h, 1000).action);
+    try std.testing.expectEqual(ErrorThrottleAction.emit_full, decideThrottle(&buckets, &seq, h, 1010).action);
+    try std.testing.expectEqual(ErrorThrottleAction.emit_full, decideThrottle(&buckets, &seq, h, 1020).action);
+    try std.testing.expectEqual(ErrorThrottleAction.emit_folding_notice, decideThrottle(&buckets, &seq, h, 1030).action);
+    try std.testing.expectEqual(ErrorThrottleAction.suppress, decideThrottle(&buckets, &seq, h, 1500).action);
+    try std.testing.expectEqual(ErrorThrottleAction.suppress, decideThrottle(&buckets, &seq, h, 2000).action);
+
+    const summary = decideThrottle(&buckets, &seq, h, 6500);
+    try std.testing.expectEqual(ErrorThrottleAction.emit_summary, summary.action);
+    try std.testing.expectEqual(@as(u32, 3), summary.suppressed_count);
+    try std.testing.expectEqual(@as(u64, 7), summary.total_count);
 }

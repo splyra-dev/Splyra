@@ -40,12 +40,61 @@ pub const RecursiveMutex = struct {
             self.mutex.unlock(self.io_threaded.io());
         }
     }
+
+    /// 释放当前线程持有的全部可重入层并记录深度（供阻塞等待 / 原函数执行前临时放锁）
+    pub fn unlockAll(self: *RecursiveMutex) usize {
+        const tid: usize = @intCast(std.Thread.getCurrentId());
+        if (self.owner.load(.acquire) != tid or self.depth == 0) {
+            return 0;
+        }
+        const saved = self.depth;
+        self.depth = 0;
+        self.owner.store(0, .release);
+        self.mutex.unlock(self.io_threaded.io());
+        return saved;
+    }
+
+    /// 恢复此前通过 unlockAll() 释放的可重入锁深度
+    pub fn relockAll(self: *RecursiveMutex, saved: usize) void {
+        if (saved == 0) return;
+        const tid: usize = @intCast(std.Thread.getCurrentId());
+        self.mutex.lockUncancelable(self.io_threaded.io());
+        self.owner.store(tid, .release);
+        self.depth = saved;
+    }
 };
 
 test "RecursiveMutex reentrant lock and unlock" {
     var m: RecursiveMutex = .{};
     m.lock();
     m.lock();
+    try std.testing.expectEqual(@as(usize, 2), m.depth);
+    m.unlock();
+    try std.testing.expectEqual(@as(usize, 1), m.depth);
+    m.unlock();
+    try std.testing.expectEqual(@as(usize, 0), m.depth);
+}
+
+test "RecursiveMutex unlockAll and relockAll across threads" {
+    var m: RecursiveMutex = .{};
+    m.lock();
+    m.lock();
+    try std.testing.expectEqual(@as(usize, 2), m.depth);
+
+    const saved = m.unlockAll();
+    try std.testing.expectEqual(@as(usize, 2), saved);
+    try std.testing.expectEqual(@as(usize, 0), m.depth);
+
+    const Worker = struct {
+        fn run(mtx: *RecursiveMutex) void {
+            mtx.lock();
+            mtx.unlock();
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Worker.run, .{&m});
+    th.join();
+
+    m.relockAll(saved);
     try std.testing.expectEqual(@as(usize, 2), m.depth);
     m.unlock();
     try std.testing.expectEqual(@as(usize, 1), m.depth);

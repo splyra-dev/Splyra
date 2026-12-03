@@ -42,7 +42,10 @@ function Sys.getenv(name) end
 ---@return integer 单调时钟毫秒数
 function Sys.timeMs() end
 
---- 当前线程阻塞休眠（会持有当前锁；延时逻辑优先用 Sys.async）
+---@return number 单调时钟微秒数
+function Sys.timeUs() end
+
+--- 当前线程休眠（休眠期间会自动释放全局 Lua 锁；注意切勿在 Android 主线程阻塞休眠）
 ---@param ms integer
 function Sys.sleep(ms) end
 

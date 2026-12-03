@@ -41,6 +41,7 @@ var g_cls_string_arr_elem: jni.jclass = null;
 var mid_bool_val: jni.jmethodID = null;
 var mid_char_val: jni.jmethodID = null;
 var mid_long_val: jni.jmethodID = null;
+var mid_float_val: jni.jmethodID = null;
 var mid_double_val: jni.jmethodID = null;
 var mid_bool_valueof: jni.jmethodID = null;
 var mid_long_valueof: jni.jmethodID = null;
@@ -102,6 +103,9 @@ var mid_invoke_origin: jni.jmethodID = null;
 var mid_new_typed_val: jni.jmethodID = null;
 var mid_is_instance: jni.jmethodID = null;
 var mid_object_tostring: jni.jmethodID = null;
+var mid_resolve_super_call: jni.jmethodID = null;
+var mid_prepare_exact_nonvirtual: jni.jmethodID = null;
+var mid_dump_view_tree: jni.jmethodID = null;
 
 // ChainContext instance method IDs
 var mid_chain_exec: jni.jmethodID = null;
@@ -206,6 +210,7 @@ pub fn initJniBridge(env: [*c]jni.JNIEnv, thiz: jni.jobject) void {
     }
     if (g_cls_number != null) {
         mid_long_val = env.*.*.GetMethodID.?(env, g_cls_number, "longValue", "()J");
+        mid_float_val = env.*.*.GetMethodID.?(env, g_cls_number, "floatValue", "()F");
         mid_double_val = env.*.*.GetMethodID.?(env, g_cls_number, "doubleValue", "()D");
     }
     if (g_cls_long != null) {
@@ -294,6 +299,9 @@ pub fn initJniBridge(env: [*c]jni.JNIEnv, thiz: jni.jobject) void {
         mid_new_typed_val = getStaticMid(env, b, "newTypedValue", "(Ljava/lang/String;Ljava/lang/Object;)Lcom/kulipai/splyra/bridge/TypedValue;");
         mid_is_instance = getStaticMid(env, b, "isInstance", "(Ljava/lang/Class;Ljava/lang/Object;)Z");
         mid_object_tostring = getStaticMid(env, b, "objectToString", "(Ljava/lang/Object;)Ljava/lang/String;");
+        mid_resolve_super_call = getStaticMid(env, b, "resolveSuperCall", "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Object;)[Ljava/lang/Object;");
+        mid_prepare_exact_nonvirtual = getStaticMid(env, b, "prepareExactNonvirtualCall", "(Ljava/lang/reflect/Executable;Ljava/lang/Object;[Ljava/lang/Object;)[Ljava/lang/Object;");
+        mid_dump_view_tree = getStaticMid(env, b, "dumpViewTree", "(Ljava/lang/Object;IZZZLjava/lang/String;)Ljava/lang/String;");
     }
 }
 
@@ -727,12 +735,14 @@ pub fn onNativeInvokeHook(env: [*c]jni.JNIEnv, hook_id: i64, chain_ctx: jni.jobj
     _ = pushJavaGlobalRef(L, env, chain_ctx);
 
     if (lua.lua_pcall(L, 2, 1, 0) != lua.LUA_OK) {
-        const eptr = lua.lua_tolstring(L, -1, null);
-        const emsg: [*:0]const u8 = if (eptr != null) @ptrCast(eptr) else "Lua hook error";
-        log.e(TAG, "Java hook error: {s}", .{std.mem.span(emsg)});
+        var elen: usize = 0;
+        const eptr = lua.lua_tolstring(L, -1, &elen);
+        const emsg: []const u8 = if (eptr != null) eptr[0..elen] else "Lua hook error";
+        const cmsg: [*:0]const u8 = if (eptr != null) @ptrCast(eptr) else "Lua hook error";
+        log.eThrottled(TAG, "Java hook error", emsg);
         _ = env.*.*.PopLocalFrame.?(env, null);
         if (g_cls_runtime_exc != null) {
-            _ = env.*.*.ThrowNew.?(env, g_cls_runtime_exc, emsg);
+            _ = env.*.*.ThrowNew.?(env, g_cls_runtime_exc, cmsg);
         }
         return null;
     }
@@ -762,12 +772,14 @@ pub fn onNativeInvokeProxy(env: [*c]jni.JNIEnv, callback_id: i64, jmethod_name: 
     _ = pushJObjectArrayToLua(L, env, jargs, false);
 
     if (lua.lua_pcall(L, 3, 1, 0) != lua.LUA_OK) {
-        const eptr = lua.lua_tolstring(L, -1, null);
-        const emsg: [*:0]const u8 = if (eptr != null) @ptrCast(eptr) else "Lua proxy error";
-        log.e(TAG, "Java proxy error: {s}", .{std.mem.span(emsg)});
+        var elen: usize = 0;
+        const eptr = lua.lua_tolstring(L, -1, &elen);
+        const emsg: []const u8 = if (eptr != null) eptr[0..elen] else "Lua proxy error";
+        const cmsg: [*:0]const u8 = if (eptr != null) @ptrCast(eptr) else "Lua proxy error";
+        log.eThrottled(TAG, "Java proxy error", emsg);
         _ = env.*.*.PopLocalFrame.?(env, null);
         if (g_cls_runtime_exc != null) {
-            _ = env.*.*.ThrowNew.?(env, g_cls_runtime_exc, emsg);
+            _ = env.*.*.ThrowNew.?(env, g_cls_runtime_exc, cmsg);
         }
         return null;
     }
@@ -1541,10 +1553,14 @@ fn l_raw_invoke_origin(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
     _ = env.*.*.PushLocalFrame.?(env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const exec = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Executable ref");
-    const target = extractJavaRef(L, 2);
+    const exec_g = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Executable ref");
+    const target_g = extractJavaRef(L, 2);
+    const exec_local = env.*.*.NewLocalRef.?(env, exec_g);
+    const target_local = if (target_g != null) env.*.*.NewLocalRef.?(env, target_g) else null;
     const jargs = luaTableToObjectArray(L, env, 3);
-    const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_invoke_origin, exec, target, jargs);
+    const saved_depth = lua_engine.unlockAll();
+    const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_invoke_origin, exec_local, target_local, jargs);
+    lua_engine.relockAll(saved_depth);
     raiseJavaExceptionIfAny(L, env);
     return pushJavaObject(L, env, res, false);
 }
@@ -1573,15 +1589,19 @@ fn l_raw_chain_proceed(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
     _ = env.*.*.PushLocalFrame.?(env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const chain = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "Chain expired");
+    const chain_g = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "Chain expired");
+    const chain_local = env.*.*.NewLocalRef.?(env, chain_g);
 
     const has_custom_args = !lua.lua_isnoneornil(L, 2);
+    const jargs = if (has_custom_args) luaTableToObjectArray(L, env, 2) else null;
+
+    const saved_depth = lua_engine.unlockAll();
     const res = if (!has_custom_args)
-        env.*.*.CallObjectMethod.?(env, chain, mid_chain_proceed)
-    else blk: {
-        const jargs = luaTableToObjectArray(L, env, 2);
-        break :blk env.*.*.CallObjectMethod.?(env, chain, mid_chain_proceed_args, jargs);
-    };
+        env.*.*.CallObjectMethod.?(env, chain_local, mid_chain_proceed)
+    else
+        env.*.*.CallObjectMethod.?(env, chain_local, mid_chain_proceed_args, jargs);
+    lua_engine.relockAll(saved_depth);
+
     raiseJavaExceptionIfAny(L, env);
     return pushJavaObject(L, env, res, false);
 }
@@ -1590,12 +1610,256 @@ fn l_raw_chain_proceed_with(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
     _ = env.*.*.PushLocalFrame.?(env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const chain = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "Chain expired");
-    const this_obj = extractJavaRef(L, 2) orelse return lua.luaL_error(L, "proceedWith requires Java thisObject");
+    const chain_g = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "Chain expired");
+    const this_g = extractJavaRef(L, 2) orelse return lua.luaL_error(L, "proceedWith requires Java thisObject");
+    const chain_local = env.*.*.NewLocalRef.?(env, chain_g);
+    const this_local = env.*.*.NewLocalRef.?(env, this_g);
     const jargs = luaTableToObjectArray(L, env, 3);
-    const res = env.*.*.CallObjectMethod.?(env, chain, mid_chain_proceed_with, this_obj, jargs);
+
+    const saved_depth = lua_engine.unlockAll();
+    const res = env.*.*.CallObjectMethod.?(env, chain_local, mid_chain_proceed_with, this_local, jargs);
+    lua_engine.relockAll(saved_depth);
+
     raiseJavaExceptionIfAny(L, env);
     return pushJavaObject(L, env, res, false);
+}
+
+fn executeNonvirtualFromPack(
+    L: ?*lua.lua_State,
+    env: [*c]jni.JNIEnv,
+    target_local: jni.jobject,
+    pack_arr: jni.jobjectArray,
+) c_int {
+    const method_obj = env.*.*.GetObjectArrayElement.?(env, pack_arr, 0);
+    const decl_cls: jni.jclass = env.*.*.GetObjectArrayElement.?(env, pack_arr, 1);
+    const ret_jstr: jni.jstring = env.*.*.GetObjectArrayElement.?(env, pack_arr, 2);
+    const params_jstr: jni.jstring = env.*.*.GetObjectArrayElement.?(env, pack_arr, 3);
+    const coerced_arr: jni.jobjectArray = env.*.*.GetObjectArrayElement.?(env, pack_arr, 4);
+
+    if (method_obj == null or decl_cls == null or ret_jstr == null) {
+        return lua.luaL_error(L, "callSuper resolution returned invalid metadata");
+    }
+    const mid = env.*.*.FromReflectedMethod.?(env, method_obj) orelse {
+        return lua.luaL_error(L, "FromReflectedMethod failed for callSuper");
+    };
+
+    var ret_code: u8 = 'L';
+    if (env.*.*.GetStringUTFChars.?(env, ret_jstr, null)) |rc_ptr| {
+        ret_code = rc_ptr[0];
+        env.*.*.ReleaseStringUTFChars.?(env, ret_jstr, rc_ptr);
+    }
+
+    var param_stack: [64]u8 = undefined;
+    var param_len: usize = 0;
+    if (params_jstr != null) {
+        if (env.*.*.GetStringUTFChars.?(env, params_jstr, null)) |pc_ptr| {
+            const span = std.mem.span(@as([*:0]const u8, @ptrCast(pc_ptr)));
+            param_len = @min(span.len, param_stack.len);
+            if (param_len > 0) @memcpy(param_stack[0..param_len], span[0..param_len]);
+            env.*.*.ReleaseStringUTFChars.?(env, params_jstr, pc_ptr);
+        }
+    }
+
+    const arg_count: usize = if (coerced_arr != null)
+        @intCast(env.*.*.GetArrayLength.?(env, coerced_arr))
+    else
+        0;
+    if (arg_count > param_stack.len) {
+        return lua.luaL_error(L, "callSuper supports at most 64 parameters");
+    }
+
+    var jvals_buf: [64]jni.jvalue = undefined;
+    for (0..arg_count) |i| {
+        const elem = env.*.*.GetObjectArrayElement.?(env, coerced_arr, @intCast(i));
+        const code: u8 = if (i < param_len) param_stack[i] else 'L';
+        switch (code) {
+            'Z' => {
+                jvals_buf[i] = .{ .z = if (elem != null and mid_bool_val != null)
+                    env.*.*.CallBooleanMethod.?(env, elem, mid_bool_val)
+                else
+                    0 };
+                if (elem != null) env.*.*.DeleteLocalRef.?(env, elem);
+            },
+            'B' => {
+                jvals_buf[i] = .{ .b = if (elem != null and mid_long_val != null)
+                    @truncate(env.*.*.CallLongMethod.?(env, elem, mid_long_val))
+                else
+                    0 };
+                if (elem != null) env.*.*.DeleteLocalRef.?(env, elem);
+            },
+            'C' => {
+                jvals_buf[i] = .{ .c = if (elem != null and mid_char_val != null)
+                    env.*.*.CallCharMethod.?(env, elem, mid_char_val)
+                else
+                    0 };
+                if (elem != null) env.*.*.DeleteLocalRef.?(env, elem);
+            },
+            'S' => {
+                jvals_buf[i] = .{ .s = if (elem != null and mid_long_val != null)
+                    @truncate(env.*.*.CallLongMethod.?(env, elem, mid_long_val))
+                else
+                    0 };
+                if (elem != null) env.*.*.DeleteLocalRef.?(env, elem);
+            },
+            'I' => {
+                jvals_buf[i] = .{ .i = if (elem != null and mid_long_val != null)
+                    @truncate(env.*.*.CallLongMethod.?(env, elem, mid_long_val))
+                else
+                    0 };
+                if (elem != null) env.*.*.DeleteLocalRef.?(env, elem);
+            },
+            'J' => {
+                jvals_buf[i] = .{ .j = if (elem != null and mid_long_val != null)
+                    env.*.*.CallLongMethod.?(env, elem, mid_long_val)
+                else
+                    0 };
+                if (elem != null) env.*.*.DeleteLocalRef.?(env, elem);
+            },
+            'F' => {
+                jvals_buf[i] = .{ .f = if (elem != null and mid_float_val != null)
+                    env.*.*.CallFloatMethod.?(env, elem, mid_float_val)
+                else
+                    0 };
+                if (elem != null) env.*.*.DeleteLocalRef.?(env, elem);
+            },
+            'D' => {
+                jvals_buf[i] = .{ .d = if (elem != null and mid_double_val != null)
+                    env.*.*.CallDoubleMethod.?(env, elem, mid_double_val)
+                else
+                    0 };
+                if (elem != null) env.*.*.DeleteLocalRef.?(env, elem);
+            },
+            else => {
+                jvals_buf[i] = .{ .l = elem };
+            },
+        }
+    }
+
+    const args_ptr: [*c]const jni.jvalue = if (arg_count > 0) @ptrCast(&jvals_buf) else null;
+
+    var res_z: jni.jboolean = 0;
+    var res_i64: i64 = 0;
+    var res_f64: f64 = 0;
+    var res_obj: jni.jobject = null;
+
+    const saved_depth = lua_engine.unlockAll();
+    switch (ret_code) {
+        'V' => env.*.*.CallNonvirtualVoidMethodA.?(env, target_local, decl_cls, mid, args_ptr),
+        'Z' => res_z = env.*.*.CallNonvirtualBooleanMethodA.?(env, target_local, decl_cls, mid, args_ptr),
+        'B' => res_i64 = env.*.*.CallNonvirtualByteMethodA.?(env, target_local, decl_cls, mid, args_ptr),
+        'C' => res_i64 = env.*.*.CallNonvirtualCharMethodA.?(env, target_local, decl_cls, mid, args_ptr),
+        'S' => res_i64 = env.*.*.CallNonvirtualShortMethodA.?(env, target_local, decl_cls, mid, args_ptr),
+        'I' => res_i64 = env.*.*.CallNonvirtualIntMethodA.?(env, target_local, decl_cls, mid, args_ptr),
+        'J' => res_i64 = env.*.*.CallNonvirtualLongMethodA.?(env, target_local, decl_cls, mid, args_ptr),
+        'F' => res_f64 = env.*.*.CallNonvirtualFloatMethodA.?(env, target_local, decl_cls, mid, args_ptr),
+        'D' => res_f64 = env.*.*.CallNonvirtualDoubleMethodA.?(env, target_local, decl_cls, mid, args_ptr),
+        else => res_obj = env.*.*.CallNonvirtualObjectMethodA.?(env, target_local, decl_cls, mid, args_ptr),
+    }
+    lua_engine.relockAll(saved_depth);
+
+    raiseJavaExceptionIfAny(L, env);
+
+    switch (ret_code) {
+        'V' => {
+            lua.lua_pushnil(L);
+            return 1;
+        },
+        'Z' => {
+            lua.lua_pushboolean(L, if (res_z != 0) 1 else 0);
+            return 1;
+        },
+        'B', 'C', 'S', 'I', 'J' => {
+            pushI64AsLuaNumber(L, res_i64);
+            return 1;
+        },
+        'F', 'D' => {
+            lua.lua_pushnumber(L, res_f64);
+            return 1;
+        },
+        else => return pushJavaObject(L, env, res_obj, false),
+    }
+}
+
+fn l_raw_call_super(L: ?*lua.lua_State) callconv(.c) c_int {
+    const env = requireBridge(L);
+    _ = env.*.*.PushLocalFrame.?(env, 128);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+
+    const target_g = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "Java.callSuper(obj, ...) requires target instance");
+    const target_local = env.*.*.NewLocalRef.?(env, target_g);
+    const super_g = extractJavaRef(L, 2);
+    const super_local: jni.jclass = if (super_g != null) env.*.*.NewLocalRef.?(env, super_g) else null;
+    const jname = optJString(L, env, 3) orelse return lua.luaL_error(L, "Java.callSuper requires method name");
+    const jargs = luaTableToObjectArray(L, env, 4);
+
+    const pack: jni.jobjectArray = env.*.*.CallStaticObjectMethod.?(
+        env,
+        g_bridge_cls,
+        mid_resolve_super_call,
+        target_local,
+        super_local,
+        jname,
+        jargs,
+    );
+    raiseJavaExceptionIfAny(L, env);
+    if (pack == null) return lua.luaL_error(L, "resolveSuperCall returned null");
+    return executeNonvirtualFromPack(L, env, target_local, pack);
+}
+
+fn l_raw_call_nonvirtual_exact(L: ?*lua.lua_State) callconv(.c) c_int {
+    const env = requireBridge(L);
+    _ = env.*.*.PushLocalFrame.?(env, 128);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+
+    const exec_g = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Executable ref");
+    const target_g = extractJavaRef(L, 2) orelse return lua.luaL_error(L, "method:callSuper(obj, ...) requires target instance");
+    const exec_local = env.*.*.NewLocalRef.?(env, exec_g);
+    const target_local = env.*.*.NewLocalRef.?(env, target_g);
+    const jargs = luaTableToObjectArray(L, env, 3);
+
+    const pack: jni.jobjectArray = env.*.*.CallStaticObjectMethod.?(
+        env,
+        g_bridge_cls,
+        mid_prepare_exact_nonvirtual,
+        exec_local,
+        target_local,
+        jargs,
+    );
+    raiseJavaExceptionIfAny(L, env);
+    if (pack == null) return lua.luaL_error(L, "prepareExactNonvirtualCall returned null");
+    return executeNonvirtualFromPack(L, env, target_local, pack);
+}
+
+fn l_raw_dump_view_tree(L: ?*lua.lua_State) callconv(.c) c_int {
+    const env = requireBridge(L);
+    _ = env.*.*.PushLocalFrame.?(env, 32);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+
+    const target_g = extractJavaRef(L, 1);
+    const target_local = if (target_g != null) env.*.*.NewLocalRef.?(env, target_g) else null;
+    const max_depth: jni.jint = if (lua.lua_isnoneornil(L, 2)) 0 else @intCast(lua.lua_tointeger(L, 2));
+    const visible_only: jni.jboolean = if (!lua.lua_isnoneornil(L, 3) and lua.lua_toboolean(L, 3) != 0) 1 else 0;
+    const all_windows: jni.jboolean = if (!lua.lua_isnoneornil(L, 4) and lua.lua_toboolean(L, 4) != 0) 1 else 0;
+    const full_names: jni.jboolean = if (!lua.lua_isnoneornil(L, 5) and lua.lua_toboolean(L, 5) != 0) 1 else 0;
+    const jfilter = optJString(L, env, 6);
+
+    const saved_depth = lua_engine.unlockAll();
+    const res: jni.jstring = env.*.*.CallStaticObjectMethod.?(
+        env,
+        g_bridge_cls,
+        mid_dump_view_tree,
+        target_local,
+        max_depth,
+        visible_only,
+        all_windows,
+        full_names,
+        jfilter,
+    );
+    lua_engine.relockAll(saved_depth);
+
+    raiseJavaExceptionIfAny(L, env);
+    pushJStringToLua(L, env, res);
+    return 1;
 }
 
 // ==================== Lua OO 与 Luaj++ 糖衣包装脚本 ====================
@@ -1604,6 +1868,25 @@ const LUA_JAVA_OO_SCRIPT =
     \\local Java = ...
     \\local Log = require("Log")
     \\local bit = require("bit")
+    \\local _Sys = nil
+    \\local function getSys()
+    \\    if not _Sys then _Sys = require("Sys") end
+    \\    return _Sys
+    \\end
+    \\
+    \\local traceDepthByTid = {}
+    \\local traceFormattingByTid = {}
+    \\local DEFAULT_TRACE_EXCLUDE = {
+    \\    toString = true,
+    \\    hashCode = true,
+    \\    equals = true,
+    \\    finalize = true,
+    \\    clone = true,
+    \\    getClass = true,
+    \\    wait = true,
+    \\    notify = true,
+    \\    notifyAll = true,
+    \\}
     \\
     \\local ClassMT = {}
     \\local MethodMT = {}
@@ -2748,6 +3031,147 @@ const LUA_JAVA_OO_SCRIPT =
     \\    return wrapResult(Java._invokeOrigin(execRef, thisObj_or_firstArg, args))
     \\end
     \\
+    \\function MethodMT:callSuper(thisObj, ...)
+    \\    local execRef = self:_singleExec()
+    \\    local target = getRef(thisObj)
+    \\    assert(target ~= nil, "method:callSuper(obj, ...) requires target instance")
+    \\    local n = select("#", ...)
+    \\    local args = { n = n }
+    \\    for i = 1, n do args[i] = select(i, ...) end
+    \\    return wrapResult(Java._callNonvirtualExact(execRef, target, args))
+    \\end
+    \\
+    \\local function truncateTraceStr(s, maxLen)
+    \\    s = s:gsub("\r", "\\r"):gsub("\n", "\\n")
+    \\    if #s > maxLen then
+    \\        return s:sub(1, maxLen) .. "..."
+    \\    end
+    \\    return s
+    \\end
+    \\
+    \\local function formatTraceValue(v, maxLen)
+    \\    if v == nil then return "nil" end
+    \\    local t = type(v)
+    \\    if t == "boolean" or t == "number" then return tostring(v) end
+    \\    if t == "string" then return '"' .. truncateTraceStr(v, maxLen) .. '"' end
+    \\    local ok, str = pcall(tostring, v)
+    \\    return truncateTraceStr(ok and tostring(str) or ("<" .. t .. ">"), maxLen)
+    \\end
+    \\
+    \\function MethodMT:trace(opts)
+    \\    opts = type(opts) == "table" and opts or {}
+    \\    local showArgs = (opts.args ~= false)
+    \\    local showRet = (opts.retval ~= false)
+    \\    local showTiming = (opts.timing ~= false)
+    \\    local showThread = (opts.thread ~= false)
+    \\    local showBt = (opts.backtrace == true)
+    \\    local btLimit = tonumber(opts.backtraceLimit) or 8
+    \\    local doLog = (opts.log ~= false)
+    \\    local tag = tostring(opts.tag or "[Trace]")
+    \\    local maxLen = tonumber(opts.maxArgLen) or 120
+    \\    local filterFn = type(opts.filter) == "function" and opts.filter or nil
+    \\    local onEnterFn = type(opts.onEnter) == "function" and opts.onEnter or nil
+    \\    local onLeaveFn = type(opts.onLeave) == "function" and opts.onLeave or nil
+    \\
+    \\    local d = describeExecCached(self._execs[1])
+    \\    local clsName = (self._owner and self._owner.simpleName) or (d.declaringClass and d.declaringClass.simpleName) or "?"
+    \\    local methodLabel = string.format("%s.%s", clsName, tostring(self._name or d.name or "?"))
+    \\
+    \\    local tracer = function(chain)
+    \\        local sys = getSys()
+    \\        local tid = sys.tid()
+    \\        if traceFormattingByTid[tid] then
+    \\            return chain:proceed()
+    \\        end
+    \\        if filterFn then
+    \\            traceFormattingByTid[tid] = true
+    \\            local fOk, fRes = pcall(filterFn, chain)
+    \\            traceFormattingByTid[tid] = nil
+    \\            if not fOk then
+    \\                Log.e(tag .. " filter error:", tostring(fRes))
+    \\            elseif not fRes then
+    \\                return chain:proceed()
+    \\            end
+    \\        end
+    \\
+    \\        local depth = (traceDepthByTid[tid] or 0) + 1
+    \\        traceDepthByTid[tid] = depth
+    \\        local indent = string.rep("  ", math.min(depth - 1, 16))
+    \\        local tidTag = showThread and string.format("[tid=%d] ", tid) or ""
+    \\
+    \\        if doLog then
+    \\            traceFormattingByTid[tid] = true
+    \\            local fmtOk, errMsg = pcall(function()
+    \\                local argStr = ""
+    \\                if showArgs then
+    \\                    local parts = {}
+    \\                    for i = 1, chain._argc do
+    \\                        parts[i] = formatTraceValue(chain.args[i], maxLen)
+    \\                    end
+    \\                    argStr = table.concat(parts, ", ")
+    \\                else
+    \\                    argStr = chain._argc > 0 and string.format("<%d args>", chain._argc) or ""
+    \\                end
+    \\                local prefix = chain.this and (formatTraceValue(chain.this, 48) .. ".") or (clsName .. ".")
+    \\                Log.i(string.format("%s %s%s-> %s%s(%s)", tag, tidTag, indent, prefix, tostring(self._name or "?"), argStr))
+    \\                if showBt then
+    \\                    local frames = Java._backtrace(nil)
+    \\                    local nFrames = math.min(#frames, btLimit)
+    \\                    for fi = 1, nFrames do
+    \\                        Log.i(string.format("%s %s%s   at %s", tag, tidTag, indent, tostring(frames[fi])))
+    \\                    end
+    \\                end
+    \\            end)
+    \\            traceFormattingByTid[tid] = nil
+    \\            if not fmtOk then
+    \\                Log.e(tag .. " format enter error:", tostring(errMsg))
+    \\            end
+    \\        end
+    \\
+    \\        if onEnterFn then
+    \\            onEnterFn(chain)
+    \\        end
+    \\
+    \\        local t0 = showTiming and sys.timeUs() or 0
+    \\        local ok, res = pcall(function() return chain:proceed() end)
+    \\        local dtUs = showTiming and (sys.timeUs() - t0) or 0
+    \\
+    \\        if doLog then
+    \\            traceFormattingByTid[tid] = true
+    \\            local fmtOk, errMsg = pcall(function()
+    \\                local timeStr = showTiming and string.format(" (%.3fms)", dtUs / 1000.0) or ""
+    \\                if ok then
+    \\                    local retStr = showRet and formatTraceValue(res, maxLen) or "<hidden>"
+    \\                    Log.i(string.format("%s %s%s<- %s = %s%s", tag, tidTag, indent, methodLabel, retStr, timeStr))
+    \\                else
+    \\                    Log.w(string.format("%s %s%s!! %s THREW %s%s", tag, tidTag, indent, methodLabel, tostring(res), timeStr))
+    \\                end
+    \\            end)
+    \\            traceFormattingByTid[tid] = nil
+    \\            if not fmtOk then
+    \\                Log.e(tag .. " format leave error:", tostring(errMsg))
+    \\            end
+    \\        end
+    \\
+    \\        if onLeaveFn then
+    \\            onLeaveFn(chain, res, ok, dtUs)
+    \\        end
+    \\
+    \\        if depth <= 1 then
+    \\            traceDepthByTid[tid] = nil
+    \\        else
+    \\            traceDepthByTid[tid] = depth - 1
+    \\        end
+    \\
+    \\        if not ok then
+    \\            error(res, 0)
+    \\        end
+    \\        return res
+    \\    end
+    \\
+    \\    return self:hookAll(tracer, opts)
+    \\end
+    \\
     \\function MethodMT:annotations()
     \\    local execs = rawget(self, "_execs")
     \\    local first = execs and execs[1]
@@ -2959,6 +3383,70 @@ const LUA_JAVA_OO_SCRIPT =
     \\        if ok and h then handles[#handles + 1] = h end
     \\    end
     \\    return makeMultiHookHandle(handles)
+    \\end
+    \\
+    \\function ClassMT:trace(opts_or_filter)
+    \\    local opts = type(opts_or_filter) == "string" and { filter = opts_or_filter } or (type(opts_or_filter) == "table" and opts_or_filter or {})
+    \\    local nameFilter = opts.filter
+    \\    local includeNoise = (opts.includeNoise == true)
+    \\    local includeSynthetic = (opts.includeSynthetic == true)
+    \\    local includeCtors = (opts.includeConstructors == true)
+    \\    local scopeSpec = opts.scope or "declared"
+    \\    local excludeSet = {}
+    \\    if not includeNoise then
+    \\        for k, v in pairs(DEFAULT_TRACE_EXCLUDE) do excludeSet[k] = v end
+    \\    end
+    \\    if type(opts.exclude) == "table" then
+    \\        for k, v in pairs(opts.exclude) do
+    \\            if type(k) == "number" then
+    \\                excludeSet[tostring(v)] = true
+    \\            elseif v then
+    \\                excludeSet[tostring(k)] = true
+    \\            end
+    \\        end
+    \\    end
+    \\
+    \\    local findOpts = {}
+    \\    if scopeSpec == "super" or scopeSpec == "superclass" or scopeSpec == true then
+    \\        findOpts.superclass = true
+    \\    elseif scopeSpec == "all" or scopeSpec == "interfaces" then
+    \\        findOpts.superclass = "interfaces"
+    \\    end
+    \\
+    \\    local candidates = self:methods(findOpts)
+    \\    if includeCtors then
+    \\        for _, ctor in ipairs(self:findConstructors()) do
+    \\            candidates[#candidates + 1] = ctor
+    \\        end
+    \\    end
+    \\
+    \\    local handles = {}
+    \\    for _, m in ipairs(candidates) do
+    \\        local mname = tostring(m._name or "")
+    \\        local skip = excludeSet[mname] or m.isAbstract or (not includeSynthetic and (m.isSynthetic or m.isBridge))
+    \\        if not skip and nameFilter ~= nil then
+    \\            if type(nameFilter) == "string" then
+    \\                if not mname:lower():find(nameFilter:lower(), 1, true) then skip = true end
+    \\            elseif type(nameFilter) == "function" then
+    \\                if not nameFilter(m) then skip = true end
+    \\            end
+    \\        end
+    \\        if not skip then
+    \\            local ok, h = pcall(function() return m:trace(opts) end)
+    \\            if ok and h then
+    \\                handles[#handles + 1] = h
+    \\            elseif not ok and opts.quiet ~= true then
+    \\                Log.w("[Trace] skip " .. tostring(self.simpleName) .. "." .. mname .. ": " .. tostring(h))
+    \\            end
+    \\        end
+    \\    end
+    \\    local multi = makeMultiHookHandle(handles)
+    \\    multi.count = #handles
+    \\    return multi
+    \\end
+    \\
+    \\function ClassMT:inspect(opts)
+    \\    return Java.inspect(self, opts)
     \\end
     \\
     \\function ClassMT:array(len_or_tbl)
@@ -3237,6 +3725,152 @@ const LUA_JAVA_OO_SCRIPT =
     \\    return map
     \\end
     \\
+    \\function Java.callSuper(obj, superClsOrName, methodName, ...)
+    \\    local target = getRef(obj)
+    \\    assert(target ~= nil, "Java.callSuper(obj, superClsOrName, methodName, ...) requires target instance")
+    \\    local superRef = nil
+    \\    if type(superClsOrName) == "string" then
+    \\        superRef = Java.use(superClsOrName)._ref
+    \\    elseif superClsOrName ~= nil then
+    \\        superRef = getRef(superClsOrName)
+    \\    end
+    \\    local n = select("#", ...)
+    \\    local args = { n = n }
+    \\    for i = 1, n do args[i] = select(i, ...) end
+    \\    return wrapResult(Java._callSuper(target, superRef, tostring(methodName), args))
+    \\end
+    \\
+    \\function Java.inspect(target, opts)
+    \\    assert(target ~= nil, "Java.inspect(target, [opts]) requires a JavaInstance, JavaClass, or class name")
+    \\    opts = type(opts) == "table" and opts or {}
+    \\    local maxFields = tonumber(opts.maxFields) or 32
+    \\    local maxMethods = tonumber(opts.maxMethods) or 40
+    \\    local includeInherited = (opts.includeInherited == true)
+    \\    local showValues = (opts.showValues ~= false)
+    \\
+    \\    local clsObj, instObj
+    \\    if type(target) == "string" then
+    \\        clsObj = Java.use(target)
+    \\    elseif isWrapper(target, ClassMT) then
+    \\        clsObj = target
+    \\    else
+    \\        instObj = target
+    \\        clsObj = Java.classOf(target)
+    \\    end
+    \\
+    \\    local superNames = {}
+    \\    for i, sc in ipairs(clsObj:superChain()) do
+    \\        superNames[i] = sc.name
+    \\    end
+    \\    local ifaceNames = {}
+    \\    for i, ic in ipairs(clsObj:interfaces()) do
+    \\        ifaceNames[i] = ic.name
+    \\    end
+    \\    local annots = clsObj:annotations()
+    \\
+    \\    local scopeFilter = includeInherited and { superclass = true } or {}
+    \\    local allFields = clsObj:fields(scopeFilter)
+    \\    local allMethods = clsObj:methods(scopeFilter)
+    \\    local ctors = clsObj:findConstructors()
+    \\
+    \\    local fieldsOut = {}
+    \\    local fCap = (maxFields > 0) and math.min(#allFields, maxFields) or #allFields
+    \\    for i = 1, fCap do
+    \\        local f = allFields[i]
+    \\        local entry = {
+    \\            name = f.name,
+    \\            type = jvmNameToCanonical(f.type),
+    \\            modifiers = f.modifiers,
+    \\            isStatic = f.isStatic,
+    \\            signature = f:signature(),
+    \\        }
+    \\        if showValues and (f.isStatic or instObj ~= nil) then
+    \\            local ok, v = pcall(function() return f:get(f.isStatic and nil or instObj) end)
+    \\            entry.valuePreview = ok and formatTraceValue(v, 96) or ("<err: " .. tostring(v) .. ">")
+    \\        end
+    \\        fieldsOut[i] = entry
+    \\    end
+    \\
+    \\    local methodsOut = {}
+    \\    local mCap = (maxMethods > 0) and math.min(#allMethods, maxMethods) or #allMethods
+    \\    for i = 1, mCap do
+    \\        methodsOut[i] = allMethods[i]:signature()
+    \\    end
+    \\
+    \\    if opts.raw == true then
+    \\        return {
+    \\            className = clsObj.name,
+    \\            isInstance = instObj ~= nil,
+    \\            instanceString = instObj and formatTraceValue(instObj, 120) or nil,
+    \\            superChain = superNames,
+    \\            interfaces = ifaceNames,
+    \\            annotations = annots,
+    \\            fieldCount = #allFields,
+    \\            methodCount = #allMethods,
+    \\            constructorCount = #ctors,
+    \\            fields = fieldsOut,
+    \\            methods = methodsOut,
+    \\            truncated = (#allFields > fCap) or (#allMethods > mCap),
+    \\        }
+    \\    end
+    \\
+    \\    local lines = {}
+    \\    if instObj then
+    \\        lines[#lines + 1] = string.format("=== JavaInstance<%s> : %s ===", tostring(clsObj.name), formatTraceValue(instObj, 120))
+    \\    else
+    \\        lines[#lines + 1] = string.format("=== JavaClass<%s> ===", tostring(clsObj.name))
+    \\    end
+    \\    if #superNames > 0 then
+    \\        lines[#lines + 1] = "Extends: " .. table.concat(superNames, " -> ")
+    \\    end
+    \\    if #ifaceNames > 0 then
+    \\        lines[#lines + 1] = "Implements: " .. table.concat(ifaceNames, ", ")
+    \\    end
+    \\    if #annots > 0 then
+    \\        lines[#lines + 1] = "Annotations: @" .. table.concat(annots, ", @")
+    \\    end
+    \\    lines[#lines + 1] = string.format("Constructors (%d):", #ctors)
+    \\    for i = 1, math.min(#ctors, 12) do
+    \\        lines[#lines + 1] = "  " .. ctors[i]:signature()
+    \\    end
+    \\    lines[#lines + 1] = string.format("Fields (%d%s):", #allFields, (#allFields > fCap) and string.format(", showing %d", fCap) or "")
+    \\    for i = 1, #fieldsOut do
+    \\        local f = fieldsOut[i]
+    \\        if f.valuePreview ~= nil then
+    \\            lines[#lines + 1] = string.format("  %s = %s", f.signature, f.valuePreview)
+    \\        else
+    \\            lines[#lines + 1] = "  " .. f.signature
+    \\        end
+    \\    end
+    \\    lines[#lines + 1] = string.format("Methods (%d%s):", #allMethods, (#allMethods > mCap) and string.format(", showing %d", mCap) or "")
+    \\    for i = 1, #methodsOut do
+    \\        lines[#lines + 1] = "  " .. methodsOut[i]
+    \\    end
+    \\    local text = table.concat(lines, "\n")
+    \\    if opts.print == true then Log.i(text) end
+    \\    return text
+    \\end
+    \\
+    \\function Java.dumpViewTree(target_or_opts, maybe_opts)
+    \\    local target = nil
+    \\    local opts = {}
+    \\    if type(target_or_opts) == "table" and maybe_opts == nil then
+    \\        opts = target_or_opts
+    \\    else
+    \\        target = target_or_opts
+    \\        if type(maybe_opts) == "table" then opts = maybe_opts end
+    \\    end
+    \\    local targetRef = target ~= nil and getRef(target) or nil
+    \\    local maxDepth = tonumber(opts.maxDepth) or 0
+    \\    local visibleOnly = (opts.visibleOnly == true)
+    \\    local allWindows = (opts.allWindows == true)
+    \\    local fullNames = (opts.fullNames == true)
+    \\    local filter = opts.filter and tostring(opts.filter) or nil
+    \\    local res = Java._dumpViewTree(targetRef, maxDepth, visibleOnly, allWindows, fullNames, filter)
+    \\    if opts.print == true then Log.i(res) end
+    \\    return res
+    \\end
+    \\
     \\function Java.array(typeName, len_or_tbl)
     \\    if type(len_or_tbl) == "table" then
     \\        return wrapInstance(Java._newArray(tostring(typeName), #len_or_tbl, len_or_tbl))
@@ -3385,6 +4019,9 @@ fn luaopen_java(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "_chainInfo", .func = l_raw_chain_info },
         .{ .name = "_chainProceed", .func = l_raw_chain_proceed },
         .{ .name = "_chainProceedWith", .func = l_raw_chain_proceed_with },
+        .{ .name = "_callSuper", .func = l_raw_call_super },
+        .{ .name = "_callNonvirtualExact", .func = l_raw_call_nonvirtual_exact },
+        .{ .name = "_dumpViewTree", .func = l_raw_dump_view_tree },
     };
 
     for (entries) |e| {

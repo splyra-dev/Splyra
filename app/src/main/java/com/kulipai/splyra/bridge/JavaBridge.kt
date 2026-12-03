@@ -6,8 +6,15 @@ import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.util.Log
+import android.view.View
+import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.CompoundButton
+import android.widget.TextView
 import androidx.annotation.Keep
 import dalvik.system.DexClassLoader
 import dalvik.system.InMemoryDexClassLoader
@@ -26,6 +33,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.regex.Pattern
 
@@ -1167,5 +1176,406 @@ object JavaBridge {
     @JvmStatic
     fun objectToString(obj: Any?): String {
         return obj?.toString() ?: "null"
+    }
+
+    // ==================== Non-virtual (callSuper) 与 View 树导出 ====================
+
+    private fun jvmTypeCode(cls: Class<*>): Char = when (cls) {
+        Void.TYPE -> 'V'
+        java.lang.Boolean.TYPE -> 'Z'
+        java.lang.Byte.TYPE -> 'B'
+        java.lang.Character.TYPE -> 'C'
+        java.lang.Short.TYPE -> 'S'
+        Integer.TYPE -> 'I'
+        java.lang.Long.TYPE -> 'J'
+        java.lang.Float.TYPE -> 'F'
+        java.lang.Double.TYPE -> 'D'
+        else -> 'L'
+    }
+
+    private fun buildParamCodes(types: Array<Class<*>>): String {
+        if (types.isEmpty()) return ""
+        val sb = StringBuilder(types.size)
+        for (t in types) sb.append(jvmTypeCode(t))
+        return sb.toString()
+    }
+
+    @JvmStatic
+    fun resolveSuperCall(
+        target: Any,
+        superCls: Class<*>?,
+        methodName: String,
+        rawArgs: Array<Any?>?,
+    ): Array<Any?> {
+        val baseCls = superCls ?: target.javaClass.superclass
+            ?: throw NoSuchMethodException("${target.javaClass.name} has no superclass")
+        if (!baseCls.isInstance(target)) {
+            throw IllegalArgumentException("${target.javaClass.name} is not an instance of ${baseCls.name}")
+        }
+        val args = rawArgs ?: emptyArray()
+        val candidates = ArrayList<Method>()
+        var cur: Class<*>? = baseCls
+        while (cur != null) {
+            for (m in safeDeclaredMethods(cur)) {
+                val mods = m.modifiers
+                if (m.name == methodName && !Modifier.isStatic(mods) && !Modifier.isAbstract(mods)) {
+                    candidates.add(m)
+                }
+            }
+            cur = cur.superclass
+        }
+        var best: Method? = null
+        var bestScore = -1
+        for (m in candidates) {
+            val s = TypeCodec.matchScore(m.parameterTypes, m.isVarArgs, args)
+            if (s > bestScore) {
+                bestScore = s
+                best = m
+            }
+        }
+        if (best == null) {
+            val sigs = candidates.joinToString("; ") { m ->
+                m.parameterTypes.joinToString(", ") { it.simpleName }
+            }
+            throw NoSuchMethodException("No matching non-virtual method ${baseCls.name}.$methodName for ${args.size} arg(s). Available: [$sigs]")
+        }
+        best.isAccessible = true
+        val coerced = TypeCodec.coerceArgs(best.parameterTypes, best.isVarArgs, args)
+        return arrayOf(
+            best,
+            best.declaringClass,
+            jvmTypeCode(best.returnType).toString(),
+            buildParamCodes(best.parameterTypes),
+            coerced,
+        )
+    }
+
+    @JvmStatic
+    fun prepareExactNonvirtualCall(
+        exec: Executable,
+        target: Any,
+        rawArgs: Array<Any?>?,
+    ): Array<Any?> {
+        if (exec !is Method) {
+            throw IllegalArgumentException("callSuper only supports methods, got $exec")
+        }
+        val mods = exec.modifiers
+        if (Modifier.isStatic(mods)) {
+            throw IllegalArgumentException("callSuper cannot be used on static method ${exec.declaringClass.name}.${exec.name}")
+        }
+        if (Modifier.isAbstract(mods)) {
+            throw IllegalArgumentException("callSuper cannot be used on abstract method ${exec.declaringClass.name}.${exec.name}")
+        }
+        if (!exec.declaringClass.isInstance(target)) {
+            throw IllegalArgumentException("${target.javaClass.name} is not an instance of ${exec.declaringClass.name}")
+        }
+        exec.isAccessible = true
+        val args = rawArgs ?: emptyArray()
+        val coerced = TypeCodec.coerceArgs(exec.parameterTypes, exec.isVarArgs, args)
+        return arrayOf(
+            exec,
+            exec.declaringClass,
+            jvmTypeCode(exec.returnType).toString(),
+            buildParamCodes(exec.parameterTypes),
+            coerced,
+        )
+    }
+
+    private object ViewReflectCache {
+        val listenerInfoField: Field? by lazy {
+            runCatching { View::class.java.getDeclaredField("mListenerInfo").apply { isAccessible = true } }.getOrNull()
+        }
+        val listenerClass: Class<*>? by lazy {
+            listenerInfoField?.type ?: runCatching { Class.forName("android.view.View\$ListenerInfo") }.getOrNull()
+        }
+        val onClickField: Field? by lazy {
+            runCatching { listenerClass?.getDeclaredField("mOnClickListener")?.apply { isAccessible = true } }.getOrNull()
+        }
+        val onLongClickField: Field? by lazy {
+            runCatching { listenerClass?.getDeclaredField("mOnLongClickListener")?.apply { isAccessible = true } }.getOrNull()
+        }
+        val onTouchField: Field? by lazy {
+            runCatching { listenerClass?.getDeclaredField("mOnTouchListener")?.apply { isAccessible = true } }.getOrNull()
+        }
+        val onFocusField: Field? by lazy {
+            runCatching { listenerClass?.getDeclaredField("mOnFocusChangeListener")?.apply { isAccessible = true } }.getOrNull()
+        }
+        val checkedListenerField: Field? by lazy {
+            runCatching { CompoundButton::class.java.getDeclaredField("mOnCheckedChangeListener").apply { isAccessible = true } }.getOrNull()
+        }
+    }
+
+    private fun isOwnSplyraView(view: View): Boolean {
+        if (runCatching { com.kulipai.splyra.bridge.ui.UiBridge.isOwnOverlayHost(view) }.getOrDefault(false)) {
+            return true
+        }
+        return view.javaClass.name.startsWith("com.kulipai.splyra.")
+    }
+
+    private fun listWindowManagerViews(): List<View> {
+        return runCatching {
+            val wmgCls = Class.forName("android.view.WindowManagerGlobal")
+            val getInst = wmgCls.getDeclaredMethod("getInstance").apply { isAccessible = true }
+            val wmg = getInst.invoke(null) ?: return emptyList()
+            val mViewsField = wmgCls.getDeclaredField("mViews").apply { isAccessible = true }
+            val raw = mViewsField.get(wmg)
+            val list = ArrayList<View>()
+            when (raw) {
+                is List<*> -> for (item in raw) {
+                    if (item is View && !isOwnSplyraView(item)) list.add(item)
+                }
+                is Array<*> -> for (item in raw) {
+                    if (item is View && !isOwnSplyraView(item)) list.add(item)
+                }
+            }
+            list
+        }.getOrDefault(emptyList())
+    }
+
+    private fun formatShortText(cs: CharSequence?): String? {
+        if (cs == null) return null
+        val s = cs.toString()
+        if (s.isEmpty()) return null
+        val sb = StringBuilder(minOf(s.length, 64))
+        for (ch in s) {
+            if (sb.length >= 60) {
+                sb.append("...")
+                break
+            }
+            when (ch) {
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                '"' -> sb.append("\\\"")
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun formatViewNodeLine(view: View, fullNames: Boolean): String {
+        val sb = StringBuilder(96)
+        val clsName = view.javaClass.name
+        val isStdWidget = clsName.startsWith("android.widget.") ||
+            clsName.startsWith("android.view.") ||
+            clsName.startsWith("com.android.internal.") ||
+            clsName.startsWith("androidx.")
+        sb.append(if (fullNames || !isStdWidget) clsName else view.javaClass.simpleName.ifEmpty { clsName })
+
+        if (view.id != View.NO_ID) {
+            val idStr = runCatching { "R.id.${view.resources.getResourceEntryName(view.id)}" }
+                .getOrElse { "0x${Integer.toHexString(view.id)}" }
+            sb.append(" id=").append(idStr)
+        }
+
+        val vis = when (view.visibility) {
+            View.VISIBLE -> "V"
+            View.INVISIBLE -> "I"
+            else -> "G"
+        }
+        sb.append(' ').append(vis)
+
+        runCatching {
+            val loc = IntArray(2)
+            view.getLocationOnScreen(loc)
+            sb.append(" [").append(loc[0]).append(',').append(loc[1])
+                .append(' ').append(view.width).append('x').append(view.height).append(']')
+        }
+
+        if (!view.isEnabled) sb.append(" disabled")
+
+        if (view is TextView) {
+            formatShortText(runCatching { view.text }.getOrNull())?.let {
+                sb.append(" text=\"").append(it).append('"')
+            }
+            formatShortText(runCatching { view.hint }.getOrNull())?.let {
+                sb.append(" hint=\"").append(it).append('"')
+            }
+        }
+        formatShortText(runCatching { view.contentDescription }.getOrNull())?.let {
+            sb.append(" desc=\"").append(it).append('"')
+        }
+
+        runCatching {
+            val li = ViewReflectCache.listenerInfoField?.get(view)
+            if (li != null) {
+                ViewReflectCache.onClickField?.get(li)?.let {
+                    sb.append(" onClick=").append(it.javaClass.name)
+                }
+                ViewReflectCache.onLongClickField?.get(li)?.let {
+                    sb.append(" onLongClick=").append(it.javaClass.name)
+                }
+                ViewReflectCache.onTouchField?.get(li)?.let {
+                    sb.append(" onTouch=").append(it.javaClass.name)
+                }
+                ViewReflectCache.onFocusField?.get(li)?.let {
+                    sb.append(" onFocus=").append(it.javaClass.name)
+                }
+            }
+        }
+        if (view is CompoundButton) {
+            runCatching { ViewReflectCache.checkedListenerField?.get(view) }.getOrNull()?.let {
+                sb.append(" onChecked=").append(it.javaClass.name)
+            }
+        }
+        if (view is AdapterView<*>) {
+            runCatching { view.onItemClickListener }.getOrNull()?.let {
+                sb.append(" onItemClick=").append(it.javaClass.name)
+            }
+        }
+
+        return sb.toString()
+    }
+
+    private data class ViewTreeNode(
+        val line: String,
+        val children: MutableList<ViewTreeNode> = ArrayList(),
+        var keep: Boolean = true,
+    )
+
+    private fun buildViewTreeNode(
+        view: View,
+        depth: Int,
+        maxDepth: Int,
+        visibleOnly: Boolean,
+        fullNames: Boolean,
+        counter: IntArray,
+    ): ViewTreeNode? {
+        if (isOwnSplyraView(view)) return null
+        if (visibleOnly && view.visibility != View.VISIBLE) return null
+        counter[0]++
+        val node = ViewTreeNode(formatViewNodeLine(view, fullNames))
+        if (depth < maxDepth && view is ViewGroup) {
+            val childCount = runCatching { view.childCount }.getOrDefault(0)
+            for (i in 0 until childCount) {
+                val child = runCatching { view.getChildAt(i) }.getOrNull() ?: continue
+                buildViewTreeNode(child, depth + 1, maxDepth, visibleOnly, fullNames, counter)?.let {
+                    node.children.add(it)
+                }
+            }
+        }
+        return node
+    }
+
+    private fun markFilterMatches(node: ViewTreeNode, needleLower: String): Boolean {
+        val selfMatched = node.line.lowercase(Locale.ROOT).contains(needleLower)
+        var childMatched = false
+        for (c in node.children) {
+            if (markFilterMatches(c, needleLower)) childMatched = true
+        }
+        node.keep = selfMatched || childMatched
+        return node.keep
+    }
+
+    private fun appendRenderedTree(node: ViewTreeNode, prefix: String, isLast: Boolean, isRoot: Boolean, sb: StringBuilder) {
+        if (!node.keep) return
+        if (isRoot) {
+            sb.append(node.line).append('\n')
+        } else {
+            sb.append(prefix).append(if (isLast) "└─ " else "├─ ").append(node.line).append('\n')
+        }
+        val visibleChildren = node.children.filter { it.keep }
+        val nextPrefix = if (isRoot) "" else prefix + (if (isLast) "   " else "│  ")
+        for (i in visibleChildren.indices) {
+            appendRenderedTree(visibleChildren[i], nextPrefix, i == visibleChildren.lastIndex, false, sb)
+        }
+    }
+
+    private fun dumpViewTreeOnCallerThread(
+        target: Any?,
+        maxDepth: Int,
+        visibleOnly: Boolean,
+        allWindows: Boolean,
+        fullNames: Boolean,
+        filter: String?,
+    ): String {
+        val depthLimit = if (maxDepth <= 0) Int.MAX_VALUE else maxDepth
+        val roots = ArrayList<Pair<String, View>>()
+
+        when (target) {
+            is View -> roots.add("View(${target.javaClass.name})" to target)
+            is Activity -> {
+                val decor = runCatching { target.window?.decorView }.getOrNull()
+                    ?: return "[dumpViewTree] Activity ${target.javaClass.name} has no decorView"
+                roots.add("Activity=${target.javaClass.name}" to decor)
+            }
+            else -> {
+                if (allWindows) {
+                    val wins = listWindowManagerViews()
+                    for ((idx, v) in wins.withIndex()) {
+                        roots.add("Window#${idx + 1}(${v.javaClass.simpleName})" to v)
+                    }
+                } else {
+                    val act = getTopActivity()
+                    val decor = runCatching { act?.window?.decorView }.getOrNull()
+                    if (act != null && decor != null) {
+                        roots.add("Activity=${act.javaClass.name}" to decor)
+                    } else {
+                        val wins = listWindowManagerViews()
+                        if (wins.isNotEmpty()) {
+                            val top = wins.last()
+                            roots.add("Window(${top.javaClass.simpleName})" to top)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (roots.isEmpty()) {
+            return "[dumpViewTree] No active Activity or Window found"
+        }
+
+        val needle = filter?.trim()?.takeIf { it.isNotEmpty() }?.lowercase(Locale.ROOT)
+        val out = StringBuilder(1024)
+        for ((idx, pair) in roots.withIndex()) {
+            val (label, rootView) = pair
+            val counter = IntArray(1)
+            val tree = buildViewTreeNode(rootView, 0, depthLimit, visibleOnly, fullNames, counter)
+            if (tree == null) continue
+            if (needle != null) {
+                markFilterMatches(tree, needle)
+            }
+            if (idx > 0) out.append('\n')
+            out.append("=== ").append(label).append(" (views=").append(counter[0]).append(") ===\n")
+            if (tree.keep) {
+                appendRenderedTree(tree, "", true, true, out)
+            } else {
+                out.append("  <no views matching \"").append(filter).append("\">\n")
+            }
+        }
+        return out.toString().trimEnd('\n')
+    }
+
+    @JvmStatic
+    fun dumpViewTree(
+        target: Any?,
+        maxDepth: Int,
+        visibleOnly: Boolean,
+        allWindows: Boolean,
+        fullNames: Boolean,
+        filter: String?,
+    ): String {
+        val mainLooper = Looper.getMainLooper()
+        if (mainLooper == null || Looper.myLooper() === mainLooper) {
+            return dumpViewTreeOnCallerThread(target, maxDepth, visibleOnly, allWindows, fullNames, filter)
+        }
+        var result: String? = null
+        var error: Throwable? = null
+        val latch = CountDownLatch(1)
+        Handler(mainLooper).post {
+            try {
+                result = dumpViewTreeOnCallerThread(target, maxDepth, visibleOnly, allWindows, fullNames, filter)
+            } catch (t: Throwable) {
+                error = t
+            } finally {
+                latch.countDown()
+            }
+        }
+        val completed = runCatching { latch.await(3, TimeUnit.SECONDS) }.getOrDefault(false)
+        if (!completed) {
+            return dumpViewTreeOnCallerThread(target, maxDepth, visibleOnly, allWindows, fullNames, filter)
+        }
+        error?.let { throw it }
+        return result ?: "[dumpViewTree] empty result"
     }
 }

@@ -31,8 +31,16 @@ const RetEntry = struct {
     guarded: bool,
 };
 
+const OrigRetEntry = struct {
+    lr: usize,
+    saved_depth: usize,
+};
+
 threadlocal var tl_ret_stack: [64]RetEntry = undefined;
 threadlocal var tl_ret_top: usize = 0;
+
+threadlocal var tl_orig_stack: [64]OrigRetEntry = undefined;
+threadlocal var tl_orig_top: usize = 0;
 
 const PreResult = extern struct {
     target: usize,
@@ -58,6 +66,11 @@ pub fn allocSlot(fake_ptr: ?*anyopaque, use_libc_guard: bool) ?usize {
 pub fn getStubPtr(slot_idx: usize) ?*const anyopaque {
     if (!use_trampoline or slot_idx >= MAX_HOOK_SLOTS) return null;
     return stubs[slot_idx];
+}
+
+pub fn getOrigStubPtr(slot_idx: usize) ?*const anyopaque {
+    if (!use_trampoline or slot_idx >= MAX_HOOK_SLOTS) return null;
+    return orig_stubs[slot_idx];
 }
 
 pub fn getBackupSlotPtr(slot_idx: usize) *?*anyopaque {
@@ -126,6 +139,33 @@ fn postHookLeave() callconv(.c) usize {
     const entry = tl_ret_stack[tl_ret_top];
     if (entry.guarded) hook_manager.leaveLibcBypass();
     lua_engine.unlock();
+    return entry.lr;
+}
+
+fn preOrigEnter(slot_idx: usize, orig_lr: usize) callconv(.c) PreResult {
+    const target = @intFromPtr(g_slots[slot_idx].backup_ptr);
+    if (tl_orig_top < tl_orig_stack.len) {
+        const saved_depth = lua_engine.unlockAll();
+        tl_orig_stack[tl_orig_top] = .{
+            .lr = orig_lr,
+            .saved_depth = saved_depth,
+        };
+        tl_orig_top += 1;
+        return .{
+            .target = target,
+            .new_lr = @intFromPtr(&commonOrigPostTrampoline),
+        };
+    }
+    return .{
+        .target = target,
+        .new_lr = orig_lr,
+    };
+}
+
+fn postOrigLeave() callconv(.c) usize {
+    tl_orig_top -= 1;
+    const entry = tl_orig_stack[tl_orig_top];
+    lua_engine.relockAll(entry.saved_depth);
     return entry.lr;
 }
 
@@ -270,6 +310,151 @@ const stubs: [MAX_HOOK_SLOTS]*const anyopaque = blk: {
     var arr: [MAX_HOOK_SLOTS]*const anyopaque = undefined;
     for (0..MAX_HOOK_SLOTS) |i| {
         arr[i] = makeStub(i);
+    }
+    break :blk arr;
+};
+
+fn commonOrigPreTrampoline() callconv(.naked) void {
+    if (builtin.cpu.arch == .aarch64) {
+        asm volatile (
+            \\ sub sp, sp, #0xd0
+            \\ stp x0, x1, [sp, #0x00]
+            \\ stp x2, x3, [sp, #0x10]
+            \\ stp x4, x5, [sp, #0x20]
+            \\ stp x6, x7, [sp, #0x30]
+            \\ str x8, [sp, #0x40]
+            \\ stp q0, q1, [sp, #0x50]
+            \\ stp q2, q3, [sp, #0x70]
+            \\ stp q4, q5, [sp, #0x90]
+            \\ stp q6, q7, [sp, #0xb0]
+            \\ mov x0, x16
+            \\ mov x1, x30
+            \\ bl %[enter]
+            \\ mov x17, x0
+            \\ mov x30, x1
+            \\ ldp q6, q7, [sp, #0xb0]
+            \\ ldp q4, q5, [sp, #0x90]
+            \\ ldp q2, q3, [sp, #0x70]
+            \\ ldp q0, q1, [sp, #0x50]
+            \\ ldr x8, [sp, #0x40]
+            \\ ldp x6, x7, [sp, #0x30]
+            \\ ldp x4, x5, [sp, #0x20]
+            \\ ldp x2, x3, [sp, #0x10]
+            \\ ldp x0, x1, [sp, #0x00]
+            \\ add sp, sp, #0xd0
+            \\ br x17
+            :
+            : [enter] "X" (&preOrigEnter),
+        );
+    } else if (builtin.cpu.arch == .x86_64) {
+        asm volatile (
+            \\ sub $0xc8, %%rsp
+            \\ movq %%rax, 0x00(%%rsp)
+            \\ movq %%rdi, 0x08(%%rsp)
+            \\ movq %%rsi, 0x10(%%rsp)
+            \\ movq %%rdx, 0x18(%%rsp)
+            \\ movq %%rcx, 0x20(%%rsp)
+            \\ movq %%r8,  0x28(%%rsp)
+            \\ movq %%r9,  0x30(%%rsp)
+            \\ movups %%xmm0, 0x40(%%rsp)
+            \\ movups %%xmm1, 0x50(%%rsp)
+            \\ movups %%xmm2, 0x60(%%rsp)
+            \\ movups %%xmm3, 0x70(%%rsp)
+            \\ movups %%xmm4, 0x80(%%rsp)
+            \\ movups %%xmm5, 0x90(%%rsp)
+            \\ movups %%xmm6, 0xa0(%%rsp)
+            \\ movups %%xmm7, 0xb0(%%rsp)
+            \\ mov %%r10, %%rdi
+            \\ movq 0xc8(%%rsp), %%rsi
+            \\ call %[enter:P]
+            \\ mov %%rax, %%r11
+            \\ movq %%rdx, 0xc8(%%rsp)
+            \\ movups 0xb0(%%rsp), %%xmm7
+            \\ movups 0xa0(%%rsp), %%xmm6
+            \\ movups 0x90(%%rsp), %%xmm5
+            \\ movups 0x80(%%rsp), %%xmm4
+            \\ movups 0x70(%%rsp), %%xmm3
+            \\ movups 0x60(%%rsp), %%xmm2
+            \\ movups 0x50(%%rsp), %%xmm1
+            \\ movups 0x40(%%rsp), %%xmm0
+            \\ movq 0x30(%%rsp), %%r9
+            \\ movq 0x28(%%rsp), %%r8
+            \\ movq 0x20(%%rsp), %%rcx
+            \\ movq 0x18(%%rsp), %%rdx
+            \\ movq 0x10(%%rsp), %%rsi
+            \\ movq 0x08(%%rsp), %%rdi
+            \\ movq 0x00(%%rsp), %%rax
+            \\ add $0xc8, %%rsp
+            \\ jmp *%%r11
+            :
+            : [enter] "X" (&preOrigEnter),
+        );
+    }
+}
+
+fn commonOrigPostTrampoline() callconv(.naked) void {
+    if (builtin.cpu.arch == .aarch64) {
+        asm volatile (
+            \\ sub sp, sp, #0x50
+            \\ stp x0, x1, [sp, #0x00]
+            \\ stp q0, q1, [sp, #0x10]
+            \\ stp q2, q3, [sp, #0x30]
+            \\ bl %[leave]
+            \\ mov x30, x0
+            \\ ldp q2, q3, [sp, #0x30]
+            \\ ldp q0, q1, [sp, #0x10]
+            \\ ldp x0, x1, [sp, #0x00]
+            \\ add sp, sp, #0x50
+            \\ ret
+            :
+            : [leave] "X" (&postOrigLeave),
+        );
+    } else if (builtin.cpu.arch == .x86_64) {
+        asm volatile (
+            \\ sub $0x40, %%rsp
+            \\ movq %%rax, 0x00(%%rsp)
+            \\ movq %%rdx, 0x08(%%rsp)
+            \\ movups %%xmm0, 0x10(%%rsp)
+            \\ movups %%xmm1, 0x20(%%rsp)
+            \\ call %[leave:P]
+            \\ mov %%rax, %%r11
+            \\ movups 0x20(%%rsp), %%xmm1
+            \\ movups 0x10(%%rsp), %%xmm0
+            \\ movq 0x08(%%rsp), %%rdx
+            \\ movq 0x00(%%rsp), %%rax
+            \\ add $0x40, %%rsp
+            \\ jmp *%%r11
+            :
+            : [leave] "X" (&postOrigLeave),
+        );
+    }
+}
+
+fn makeOrigStub(comptime slot: usize) *const anyopaque {
+    const H = struct {
+        fn entry() callconv(.naked) void {
+            if (builtin.cpu.arch == .aarch64) {
+                asm volatile ("mov x16, %[idx]\n b %[p]"
+                    :
+                    : [idx] "i" (slot),
+                      [p] "X" (&commonOrigPreTrampoline),
+                );
+            } else if (builtin.cpu.arch == .x86_64) {
+                asm volatile ("mov %[idx], %%r10d\n jmp %[p:P]"
+                    :
+                    : [idx] "i" (slot),
+                      [p] "X" (&commonOrigPreTrampoline),
+                );
+            }
+        }
+    };
+    return @ptrCast(&H.entry);
+}
+
+const orig_stubs: [MAX_HOOK_SLOTS]*const anyopaque = blk: {
+    var arr: [MAX_HOOK_SLOTS]*const anyopaque = undefined;
+    for (0..MAX_HOOK_SLOTS) |i| {
+        arr[i] = makeOrigStub(i);
     }
     break :blk arr;
 };

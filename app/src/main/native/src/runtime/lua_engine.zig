@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const lua = @import("../head/luajit.zig");
 const log = @import("../libs/log.zig");
 const sync = @import("../core/sync.zig");
@@ -6,6 +7,8 @@ const hook_manager = @import("hook_manager.zig");
 const repl_eval = @import("../repl/eval.zig");
 
 const TAG: [*:0]const u8 = "Splyra";
+const is_android = builtin.abi == .android or builtin.abi == .androideabi;
+const MAX_PRINT_BYTES: usize = 2 * 1024 * 1024;
 
 var g_lua_lock: sync.RecursiveMutex = .{};
 var g_L: ?*lua.struct_lua_State = null;
@@ -28,6 +31,14 @@ pub fn lock() void {
 
 pub fn unlock() void {
     g_lua_lock.unlock();
+}
+
+pub fn unlockAll() usize {
+    return g_lua_lock.unlockAll();
+}
+
+pub fn relockAll(saved: usize) void {
+    g_lua_lock.relockAll(saved);
 }
 
 pub fn getState() ?*lua.lua_State {
@@ -82,14 +93,15 @@ pub fn runStartupScriptNamed(L: ?*lua.lua_State, script: []const u8, chunk_name:
     }
 }
 
-/// 替换 Lua 全局 print()，同时输出到 Android Logcat 与当前线程的 REPL 捕获缓冲区
+/// 替换 Lua 全局 print()，同时输出到 Android Logcat（自动分段）、会话日志文件与当前线程的 REPL 捕获缓冲区
 fn luaPrint(L: ?*lua.struct_lua_State) callconv(.c) c_int {
-    // print() 内部会调用 __android_log_print / std.Io.Writer，防止在已 Hook libc 函数（如 strcmp/strlen）时无限递归
+    // print() 内部会调用 __android_log_print / page_allocator，防止在已 Hook libc 函数时无限递归
     hook_manager.enterLibcBypass();
     defer hook_manager.leaveLibcBypass();
 
-    var buffer: [4096]u8 = undefined;
-    var pos: usize = 0;
+    const allocator = std.heap.page_allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
     var truncated = false;
 
     const n: usize = @intCast(lua.lua_gettop(L) + 1);
@@ -98,29 +110,30 @@ fn luaPrint(L: ?*lua.struct_lua_State) callconv(.c) c_int {
     for (1..n) |i| {
         lua.lua_pushvalue(L, -1);
         lua.lua_pushvalue(L, @intCast(i));
-        _ = lua.lua_pcall(L, 1, 1, 0);
+        const call_ok = lua.lua_pcall(L, 1, 1, 0) == lua.LUA_OK;
 
         var len: usize = 0;
-        const str = lua.lua_tolstring(L, -1, &len);
-        // 固定缓冲区写满时截断并标记，绝不能提前 break：否则下方的栈清理会错位（double-pop）
+        const str = if (call_ok) lua.lua_tolstring(L, -1, &len) else null;
+        // 即使达到安全上限也必须继续完成栈清理，避免 double-pop
         const piece: []const u8 = if (str != null) str[0..len] else "<non-string>";
-        const space = buffer.len - pos;
-        if (piece.len <= space) {
-            if (piece.len > 0) {
-                @memcpy(buffer[pos..][0..piece.len], piece);
-                pos += piece.len;
+        if (!truncated) {
+            const avail = MAX_PRINT_BYTES -| out.items.len;
+            if (piece.len <= avail) {
+                out.appendSlice(allocator, piece) catch {
+                    truncated = true;
+                };
+            } else {
+                if (avail > 0) {
+                    out.appendSlice(allocator, piece[0..avail]) catch {};
+                }
+                truncated = true;
             }
-        } else {
-            if (space > 0) {
-                @memcpy(buffer[pos..][0..space], piece[0..space]);
-                pos = buffer.len;
-            }
-            truncated = true;
         }
-        if (i + 1 < n) {
-            if (pos < buffer.len) {
-                buffer[pos] = ' ';
-                pos += 1;
+        if (i + 1 < n and !truncated) {
+            if (out.items.len < MAX_PRINT_BYTES) {
+                out.append(allocator, ' ') catch {
+                    truncated = true;
+                };
             } else {
                 truncated = true;
             }
@@ -131,13 +144,10 @@ fn luaPrint(L: ?*lua.struct_lua_State) callconv(.c) c_int {
 
     lua.lua_pop(L, 1);
     if (truncated) {
-        const suf = "... [truncated]";
-        if (pos >= suf.len) {
-            @memcpy(buffer[pos - suf.len .. pos], suf);
-        }
+        out.appendSlice(allocator, "... [truncated at 2MB]") catch {};
     }
-    const msg = buffer[0..pos];
-    log.d(TAG, "{s}", .{msg});
+    const msg = out.items;
+    if (is_android) log.printRaw(log.PRIO_DEBUG, TAG, msg);
     repl_eval.capturePrint(msg);
     return 0;
 }

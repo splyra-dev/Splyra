@@ -211,6 +211,26 @@ function Java.call(obj, k, ...) end
 ---@return table<string, any>
 function Java.dumpFields(obj) end
 
+--- 非虚调用指定父类实现（JNI CallNonvirtual*Method）
+---@param obj JavaInstance
+---@param superClsOrName? JavaClass|string
+---@param methodName string
+---@vararg any
+---@return any
+function Java.callSuper(obj, superClsOrName, methodName, ...) end
+
+--- 一键自省 JavaClass / JavaInstance / 类名（输出继承链、接口、注解、构造、字段值与方法签名）
+---@param target JavaInstance|JavaClass|string
+---@param opts? {maxFields?: integer, maxMethods?: integer, includeInherited?: boolean, showValues?: boolean, raw?: boolean, print?: boolean}
+---@return string|table
+function Java.inspect(target, opts) end
+
+--- 递归导出当前窗口 / Activity / View 的控件树、ID、可见性、坐标、文本与 Listener 绑定类名
+---@param target? JavaInstance|table Activity、View 或直接传 opts 表
+---@param opts? {maxDepth?: integer, visibleOnly?: boolean, allWindows?: boolean, fullNames?: boolean, filter?: string, print?: boolean}
+---@return string
+function Java.dumpViewTree(target, opts) end
+
 -- ==================== JavaClass ====================
 
 ---@class JavaClass
@@ -299,6 +319,16 @@ function JavaClass:tryFindConstructor(filter) end
 ---@return JavaHookGroup
 function JavaClass:hookAll(name, fn_or_opts) end
 
+--- 批量追踪类下方法调用（自动打印入参、返回值、耗时、线程，内置 Object 噪音排除与防递归守卫）
+---@param opts_or_filter? string|{filter?: string|fun(m: JavaMethod): boolean, exclude?: string[]|table<string, boolean>, includeNoise?: boolean, includeSynthetic?: boolean, includeConstructors?: boolean, scope?: "declared"|"super"|"all", quiet?: boolean, args?: boolean, retval?: boolean, timing?: boolean, thread?: boolean, backtrace?: boolean, backtraceLimit?: integer, tag?: string, maxArgLen?: integer, log?: boolean}
+---@return JavaHookGroup
+function JavaClass:trace(opts_or_filter) end
+
+--- 输出类结构自省信息（等价于 Java.inspect(self, opts)）
+---@param opts? {maxFields?: integer, maxMethods?: integer, includeInherited?: boolean, showValues?: boolean, raw?: boolean, print?: boolean}
+---@return string|table
+function JavaClass:inspect(opts) end
+
 --- 对类下全部声明方法执行反内联
 ---@return integer
 function JavaClass:deoptimizeAll() end
@@ -367,6 +397,17 @@ function JavaMethod:deoptimize() end
 ---@vararg any
 ---@return any
 function JavaMethod:invokeOrigin(obj, ...) end
+
+--- 非虚调用该方法所属类实现（跳过子类重写）
+---@param obj JavaInstance
+---@vararg any
+---@return any
+function JavaMethod:callSuper(obj, ...) end
+
+--- 追踪该方法（含全部重载）的入参、返回值、耗时与线程
+---@param opts? {args?: boolean, retval?: boolean, timing?: boolean, thread?: boolean, backtrace?: boolean, backtraceLimit?: integer, tag?: string, filter?: fun(chain: JavaChain): boolean, onEnter?: fun(chain: JavaChain), onLeave?: fun(chain: JavaChain, res_or_err: any, ok: boolean, durUs: number), maxArgLen?: integer, log?: boolean, priority?: integer}
+---@return JavaHookGroup
+function JavaMethod:trace(opts) end
 
 --- 注解全名数组
 ---@return string[]

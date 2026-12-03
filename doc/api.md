@@ -234,7 +234,7 @@ print(s)
 | `Native.call(mod_name, sym, sig, ...args)` | 按模块名 + 符号名直接调用原生函数 | 原生返回值 |
 | `Native.fn(target, sig)` / `Native.fn(mod_name, sym, sig)` | 缓存 `ffi.cast` 签名并返回可高频复用的 Lua 函数 | `function` |
 
-> 说明：`guard_libc` 省略时自动识别目标是否位于 `libc.so`；为 `true` 时会启用线程级防递归守卫，避免日志/FFI 内部调用 `strcmp`、`fopen` 等触发死循环。
+> 说明：`guard_libc` 省略时自动识别目标是否位于 `libc.so`；为 `true` 时会启用线程级防递归守卫，避免日志/FFI 内部调用 `strcmp`、`fopen` 等触发死循环。在 ARM64/x86_64 Android 下，`Native.hook` 回调里调用 `orig(...)` 与 `Native.attach` 一样会自动临时释放全局 Lua 锁并在返回后恢复，避免跨线程阻塞或死锁；回调内发生的 Lua 运行时异常均会对同源高频报错自动折叠节流（前 3 次全栈输出，第 4 次起提示折叠并在 5 秒窗口内汇总计数）。
 
 ### 4.3 内存读写、权限、扫描与 Patch
 
@@ -361,12 +361,14 @@ Splyra 全端（`Native` 的 `hook`/`attach`/`gotHook`、`Il2Cpp` 的 `mock`/`ho
 | 通道 | 容量 | 超限行为 |
 | :--- | :--- | :--- |
 | 会话 `.log` 文件 | 单文件 16 MB | **保留完整原文**，超限后停止写入并在末尾追加提示 |
-| 环形缓冲（UI `Log` 面板） | 单条 512 B | 截断并附加 `... [truncated]` |
-| Logcat | 单条约 940 B（避开 liblog ~1 KB 缓冲区静默截断） | 截断并附加 ` ... [logcat truncated; see session .log]` |
+| 环形缓冲（UI `Log` 面板） | 单条 2048 B | 截断并附加 `... [truncated]` |
+| Logcat | 单条最大 3600 B | 超过 `3600 B` 时自动按换行边界分片连续输出（最多 64 片；全部原文同步写入会话 `.log` 文件） |
 
-因此当你在 Logcat 里看到 `[logcat truncated; see session .log]` 时，**完整内容一定在会话日志文件中**，用 `./splyra logs show -p <pkg>` 或 `logs pull` 取回。
+因此即便单条日志超过几 KB，也能直接在 Logcat 和会话日志文件中查看完整内容，完整会话历史仍可通过 `./splyra logs show -p <pkg>` 或 `logs pull` 取回。
 
-`print()` 的 4096 字节固定缓冲写满时同样在尾部追加 `... [truncated]`。
+`print()` 现改用动态缓冲（安全上限 `2 MB`），长文本与大对象在 REPL 和会话日志中均可完整输出，Logcat 同步自动分片。
+
+**Hook 回调异常折叠**：Java / Native Hook 回调内若发生高频 Lua 异常，引擎按报错来源与堆栈前缀做节流：前 3 次打印完整报错，第 4 次提示进入折叠，之后每 5 秒（或每 1000 次）汇总输出一条计数摘要，避免刷爆日志或拖慢宿主。
 
 **内嵌 NUL 字节**：字符串中出现 `\0`（例如从内存里读出的二进制数据）时，三个通道都会转义为字面量 `\0` 再输出，避免日志被 C 字符串语义提前截断。
 
@@ -387,7 +389,8 @@ Splyra 全端（`Native` 的 `hook`/`attach`/`gotHook`、`Il2Cpp` 的 `mock`/`ho
 | `Sys.prop(key, [default=""])` | 读取 Android 系统属性（`__system_property_get`） | `string` |
 | `Sys.getenv(name)` | 读取环境变量 | `string \| nil` |
 | `Sys.timeMs()` | 单调递增时钟毫秒数（`CLOCK_MONOTONIC`） | `integer` |
-| `Sys.sleep(ms)` | 当前线程阻塞休眠（会持有当前锁，延时逻辑优先用 `Sys.async`） | 无 |
+| `Sys.timeUs()` | 单调递增时钟微秒数（`CLOCK_MONOTONIC`） | `number` |
+| `Sys.sleep(ms)` | 当前线程休眠（**休眠期间会自动释放全局 Lua 锁**，不阻塞其他线程 Hook 与 REPL；但仍勿在 Android 主线程阻塞休眠） | 无 |
 | `Sys.async(fn, [delay_ms=0])` | 在独立 Bionic 后台线程延时后加锁执行 `fn()`（也可用 `Sys.setTimeout` 别名） | `boolean` |
 | `Sys.onMain(fn)` | 通过 `Looper.getMainLooper()` 投递到 Android 主线程执行 | `boolean`（失败返回 `false, err`） |
 | `Sys.backtrace([max=16])` | 基于当前线程 FP 链回溯调用栈 | `ResolvedAddr[]` |
@@ -571,6 +574,9 @@ h:unhook()
 | `Java.array(type, len_or_tbl)` / `Cls:array(...)` | 创建强类型 Java 数组（如 `"byte"`, `"String"`, `"android.view.View"`） |
 | `Java.proxy(ifaces, fn_or_tbl, [loader])` | `java.lang.reflect.Proxy` 动态代理（此外在调用方法或 `onClick=` 赋值时也可直接传 function / table 自动转代理） |
 | `Java.backtrace([tag])` | 打印当前 Java 栈帧到 Logcat 并返回栈帧字符串数组 |
+| `Java.inspect(target, [opts])` | 一键自省 `JavaInstance` / `JavaClass` / 类名（继承链、接口、注解、构造、字段值与方法签名）；`opts` 支持 `maxFields`/`maxMethods`/`includeInherited`/`showValues`/`raw`/`print` |
+| `Java.dumpViewTree([target,] [opts])` | 递归导出当前 `Activity` / 指定 `View` / 全部窗口的控件层级、`R.id`、可见性、坐标、文本与 `onClick`/`onTouch`/`onLongClick`/`onChecked` 真实类名；`opts` 支持 `maxDepth`/`visibleOnly`/`allWindows`/`fullNames`/`filter`/`print` |
+| `Java.callSuper(obj, superClsOrName, methodName, ...)` | 封装 JNI `CallNonvirtual*Method`，跳过子类重写直接调用父类（或指定祖先类）实现；传 `nil` 默认直接父类 |
 | `Java.application()` / `Java.topActivity()` / `Java.context()` | 自动通过 `ActivityLifecycleCallbacks` + `ActivityThread` 追踪宿主 `Application` 与顶层 `Activity` |
 | `Java.synchronized(obj, fn)` | 基于 JNI `MonitorEnter` / `MonitorExit` 对任意 Java 对象加锁执行 |
 | `Java.xposedInfo()` | 读取 LibXposed 框架名、API 版本、能力标志等元信息 |
@@ -595,6 +601,8 @@ h:unhook()
 | `cls:array(len_or_tbl)` | 创建该类强类型 Java 数组（等价于 `Java.array(cls.name, ...)`） |
 | `cls:deoptimizeAll()` | 对类下全部声明方法执行反内联，返回成功数量 |
 | `cls:hookAll([name,] fn_or_opts)` | 批量 Hook 指定方法所有重载或整类方法，返回多句柄（含 `handles` 及统一 `:enable([bool])`/`:isEnabled()`/`:unhook()`/`:isUnhooked()`） |
+| `cls:trace([opts_or_filter])` | 批量追踪类下方法入参、返回值、耗时与线程（支持子串/`fn` `filter`、`exclude`、默认过滤 `Object` 噪音、`scope = "declared"\|"super"\|"all"` 与防递归守卫），返回含 `.count` 的组句柄 |
+| `cls:inspect([opts])` | 类结构自省快捷方法，等价于 `Java.inspect(cls, opts)` |
 
 - **`JavaMethod`**：由 `cls.foo`、`cls:method(...)`、`cls:findMethod(...)`、`cls:constructors()` 或 `chain.executable` 返回：
   - 属性：`name`、`returnType`、`modifiers`、`isStatic`、`isConstructor`、`declaringClass`（`JavaClass | nil`）、`paramTypes`（`string[]`）、`paramCount`、`isPublic`/`isPrivate`/`isProtected`/`isFinal`/`isSynchronized`/`isBridge`/`isVarArgs`/`isNative`/`isAbstract`/`isSynthetic`、`overloads`（底层 `Executable` 引用数组）。
@@ -608,6 +616,8 @@ h:unhook()
 | `m:replaceReturn(val, [opts])` / `m:nop([opts])` | 快捷 Hook 直接返回常量或 `nil`，返回 `HookHandle` |
 | `m:deoptimize()` | 对所有重载触发 `deoptimizeExecutable`，防止内联导致 Hook 失效 |
 | `m:invokeOrigin([obj,] ...)` | 绕过所有 Hook 直接调用原方法实现（需先完成 Hook） |
+| `m:callSuper(obj, ...)` | 非虚调用当前 `JavaMethod` 声明类对应的实现（跳过子类重写） |
+| `m:trace([opts])` | 追踪该方法（含全部重载）的入参、返回值、耗时（微秒精度）、线程与可选调用栈；`opts` 支持 `args`/`retval`/`timing`/`thread`/`backtrace`/`backtraceLimit`/`tag`/`filter`/`onEnter`/`onLeave`/`maxArgLen`/`log`/`priority` |
 | `m:annotations()` / `m:signature()` | 返回方法/构造注解全名数组（`string[]`）与人类可读完整签名字符串 |
 
 - **`JavaField`**：由 `cls:field(name)`、`cls:findField(...)` 或 `cls:fields()` 返回：
