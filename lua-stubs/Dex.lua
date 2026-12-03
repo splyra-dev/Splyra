@@ -46,6 +46,26 @@ function Dex.cacheInfo() end
 ---@return table
 function Dex.exportDex(outDir, opts) end
 
+--- 拦截动态 DEX 加载（DexClassLoader / PathClassLoader / InMemoryDexClassLoader / DexFile.loadDex）
+---@param cb? fun(info: DexDynamicLoadInfo)
+---@param opts? {dumpDir?: string, autoSetClassLoader?: boolean, includePathClassLoader?: boolean, includeDexFile?: boolean, callback?: fun(info: DexDynamicLoadInfo)}
+---@return {unhook: fun(self): boolean, stop: fun(self): boolean, enable: fun(self, v?: boolean): boolean, isEnabled: fun(self): boolean, isUnhooked: fun(self): boolean, count: fun(self): integer}
+function Dex.hookDynamicLoad(cb, opts) end
+
+---@class DexDynamicLoadInfo
+---@field seq integer 捕获序号
+---@field kind "DexClassLoader"|"PathClassLoader"|"InMemoryDexClassLoader"|"DexFile"
+---@field loader? any 新建的 ClassLoader JavaInstance
+---@field path? string 文件路径
+---@field parent? any 父 ClassLoader
+---@field dexFile? any DexFile.loadDex 返回对象
+---@field bufferCount integer 内存 ByteBuffer 数量
+---@field bufferSizes integer[] 各 ByteBuffer 字节数
+---@field dumpedPaths string[] 自动 dump 输出路径（配置 dumpDir 时）
+---@field readBuffer fun(idx?: integer): string|nil 读取指定 ByteBuffer 的原始字节串
+---@field saveTo fun(destDirOrFile: string): string[] 将 DEX/ByteBuffer 保存到目标路径
+---@field openDex fun(openOpts?: table): DexSession 一键基于当前 loader/内存字节打开 DexKit 会话
+
 --- 关闭默认共享会话
 ---@return boolean
 function Dex.close() end

@@ -1551,5 +1551,287 @@ const LUA_DEX_SCRIPT =
     \\    return ensureDefaultSession():exportDex(outDir)
     \\end
     \\
+    \\-- ==================== 动态加载拦截 Dex.hookDynamicLoad ====================
+    \\function Dex.hookDynamicLoad(callback_or_opts, maybe_opts)
+    \\    local cb, opts
+    \\    if type(callback_or_opts) == "function" then
+    \\        cb = callback_or_opts
+    \\        opts = type(maybe_opts) == "table" and maybe_opts or {}
+    \\    elseif type(callback_or_opts) == "table" and maybe_opts == nil then
+    \\        opts = callback_or_opts
+    \\        cb = type(opts.callback) == "function" and opts.callback or nil
+    \\    elseif callback_or_opts == nil then
+    \\        opts = type(maybe_opts) == "table" and maybe_opts or {}
+    \\    else
+    \\        error("Dex.hookDynamicLoad(cb, [opts]) expects callback function or options table")
+    \\    end
+    \\
+    \\    local Java = getJava()
+    \\    local Fs = require("Fs")
+    \\    local Log = require("Log")
+    \\    local Crypto = require("Crypto")
+    \\    local dumpDir = type(opts.dumpDir) == "string" and #opts.dumpDir > 0 and opts.dumpDir or nil
+    \\    local autoSetCL = (opts.autoSetClassLoader == true)
+    \\    local includePathCL = (opts.includePathClassLoader ~= false)
+    \\    local includeDexFile = (opts.includeDexFile ~= false)
+    \\
+    \\    if dumpDir then
+    \\        pcall(function() Fs.mkdir(dumpDir, true) end)
+    \\    end
+    \\
+    \\    local seq = 0
+    \\    local handles = {}
+    \\    local enabled = true
+    \\    local unhooked = false
+    \\    local reentrant = false
+    \\
+    \\    local Base64Cls = nil
+    \\    local ByteBufferCls = nil
+    \\    local function readByteBufferSnapshot(dup)
+    \\        if dup == nil then return nil end
+    \\        local ok, data = pcall(function()
+    \\            if not Base64Cls then Base64Cls = Java.use("android.util.Base64") end
+    \\            local savedPos = dup.position()
+    \\            local rem = dup.remaining()
+    \\            if rem <= 0 then return "" end
+    \\            local jbytes = Java.array("byte", rem)
+    \\            dup.get(jbytes)
+    \\            dup.position(savedPos)
+    \\            local b64 = Base64Cls.encodeToString(jbytes, 2) -- Base64.NO_WRAP
+    \\            local raw, err = Crypto.base64Decode(b64)
+    \\            if not raw then error(err or "base64Decode failed") end
+    \\            return raw
+    \\        end)
+    \\        return ok and data or nil
+    \\    end
+    \\
+    \\    local function snapshotInMemoryBuffers(arg1)
+    \\        local snaps = {}
+    \\        local sizes = {}
+    \\        if arg1 == nil then return snaps, sizes end
+    \\        if not ByteBufferCls then ByteBufferCls = Java.tryUse("java.nio.ByteBuffer") end
+    \\        if ByteBufferCls and Java.instanceOf(arg1, ByteBufferCls) then
+    \\            local ok, dup = pcall(function() return arg1.duplicate() end)
+    \\            if ok and dup then
+    \\                snaps[1] = dup
+    \\                sizes[1] = dup.remaining()
+    \\            end
+    \\        else
+    \\            local okLen, len = pcall(function() return #arg1 end)
+    \\            if okLen and type(len) == "number" and len > 0 then
+    \\                for i = 0, len - 1 do
+    \\                    local bb = arg1[i]
+    \\                    if bb ~= nil then
+    \\                        local ok, dup = pcall(function() return bb.duplicate() end)
+    \\                        if ok and dup then
+    \\                            snaps[#snaps + 1] = dup
+    \\                            sizes[#sizes + 1] = dup.remaining()
+    \\                        end
+    \\                    end
+    \\                end
+    \\            end
+    \\        end
+    \\        return snaps, sizes
+    \\    end
+    \\
+    \\    local function sanitizeFileName(name)
+    \\        return (tostring(name):gsub("[^%w%._%-]", "_"))
+    \\    end
+    \\
+    \\    local function saveInfoTo(info, snaps, targetDirOrFile)
+    \\        local written = {}
+    \\        if #snaps > 0 then
+    \\            local isSingleFile = (#snaps == 1 and targetDirOrFile:sub(-1) ~= "/" and not Fs.isDir(targetDirOrFile))
+    \\            if not isSingleFile then
+    \\                Fs.mkdir(targetDirOrFile, true)
+    \\            end
+    \\            for idx, dup in ipairs(snaps) do
+    \\                local data = readByteBufferSnapshot(dup)
+    \\                if data and #data > 0 then
+    \\                    local dest = isSingleFile and targetDirOrFile or string.format("%s/inmem_%d_%d.dex", targetDirOrFile:gsub("/+$", ""), info.seq, idx)
+    \\                    if Fs.write(dest, data) then
+    \\                        written[#written + 1] = dest
+    \\                    end
+    \\                end
+    \\            end
+    \\            return written
+    \\        end
+    \\
+    \\        if type(info.path) == "string" and #info.path > 0 then
+    \\            local parts = {}
+    \\            for part in info.path:gmatch("[^:]+") do
+    \\                if #part > 0 then parts[#parts + 1] = part end
+    \\            end
+    \\            local isSingleFile = (#parts == 1 and targetDirOrFile:sub(-1) ~= "/" and not Fs.isDir(targetDirOrFile))
+    \\            if not isSingleFile then
+    \\                Fs.mkdir(targetDirOrFile, true)
+    \\            end
+    \\            for idx, srcPath in ipairs(parts) do
+    \\                local data = Fs.readBytes(srcPath)
+    \\                if data and #data > 0 then
+    \\                    local base = srcPath:match("([^/]+)$") or string.format("dex_%d.dex", idx)
+    \\                    local dest = isSingleFile and targetDirOrFile or string.format("%s/%d_%d_%s", targetDirOrFile:gsub("/+$", ""), info.seq, idx, sanitizeFileName(base))
+    \\                    if Fs.write(dest, data) then
+    \\                        written[#written + 1] = dest
+    \\                    end
+    \\                end
+    \\            end
+    \\        end
+    \\        return written
+    \\    end
+    \\
+    \\    local function dispatchEvent(info, snaps)
+    \\        if not enabled or unhooked or reentrant then return end
+    \\        reentrant = true
+    \\        local ok, err = pcall(function()
+    \\            if autoSetCL and info.loader ~= nil then
+    \\                pcall(function() Java.setClassLoader(info.loader) end)
+    \\            end
+    \\            if dumpDir then
+    \\                info.dumpedPaths = saveInfoTo(info, snaps, dumpDir)
+    \\            end
+    \\            if cb then
+    \\                cb(info)
+    \\            else
+    \\                Log.i(string.format("[Dex.hookDynamicLoad] #%d kind=%s path=%s buffers=%d dumped=%d",
+    \\                    info.seq, tostring(info.kind), tostring(info.path or "<memory>"),
+    \\                    info.bufferCount or 0, info.dumpedPaths and #info.dumpedPaths or 0))
+    \\            end
+    \\        end)
+    \\        reentrant = false
+    \\        if not ok then
+    \\            Log.e("[Dex.hookDynamicLoad] callback error:", tostring(err))
+    \\        end
+    \\    end
+    \\
+    \\    local function makeInfo(kind, loader, path, parent, dexFile, snaps, sizes)
+    \\        seq = seq + 1
+    \\        local info = {
+    \\            seq = seq,
+    \\            kind = kind,
+    \\            loader = loader,
+    \\            path = path,
+    \\            parent = parent,
+    \\            dexFile = dexFile,
+    \\            bufferCount = #snaps,
+    \\            bufferSizes = sizes,
+    \\            dumpedPaths = {},
+    \\        }
+    \\        function info.readBuffer(idx)
+    \\            local i = tonumber(idx) or 1
+    \\            return readByteBufferSnapshot(snaps[i])
+    \\        end
+    \\        function info.saveTo(dest)
+    \\            assert(type(dest) == "string" and #dest > 0, "info.saveTo(destDirOrFile) requires a path")
+    \\            return saveInfoTo(info, snaps, dest)
+    \\        end
+    \\        function info.openDex(openOpts)
+    \\            local o = {}
+    \\            if type(openOpts) == "table" then
+    \\                for k, v in pairs(openOpts) do o[k] = v end
+    \\            end
+    \\            if info.loader ~= nil and o.classLoader == nil and o.loader == nil then
+    \\                o.classLoader = info.loader
+    \\            elseif #snaps == 1 and o.bytes == nil and o.apk == nil then
+    \\                local data = readByteBufferSnapshot(snaps[1])
+    \\                if data then o.bytes = data end
+    \\            elseif type(info.path) == "string" and o.apk == nil then
+    \\                o.apk = info.path
+    \\            end
+    \\            return Dex.open(o)
+    \\        end
+    \\        return info
+    \\    end
+    \\
+    \\    local function installCtorHook(clsName, kindBuilder)
+    \\        local ok, h = pcall(function()
+    \\            local cls = Java.tryUse(clsName)
+    \\            if not cls then return nil end
+    \\            return cls:constructors():hookAll(function(chain)
+    \\                if not enabled or unhooked or reentrant then
+    \\                    return chain:proceed()
+    \\                end
+    \\                local info, snaps = kindBuilder(chain)
+    \\                if info ~= nil then
+    \\                    dispatchEvent(info, snaps or {})
+    \\                end
+    \\                return nil
+    \\            end)
+    \\        end)
+    \\        if ok and h then
+    \\            handles[#handles + 1] = h
+    \\        end
+    \\    end
+    \\
+    \\    installCtorHook("dalvik.system.DexClassLoader", function(chain)
+    \\        local path = chain.args[1]
+    \\        local parent = chain.args[4]
+    \\        chain:proceed()
+    \\        return makeInfo("DexClassLoader", chain.this, path and tostring(path) or nil, parent, nil, {}, {}), {}
+    \\    end)
+    \\
+    \\    if includePathCL then
+    \\        installCtorHook("dalvik.system.PathClassLoader", function(chain)
+    \\            local path = chain.args[1]
+    \\            local parent = (chain._argc >= 3) and chain.args[3] or chain.args[2]
+    \\            chain:proceed()
+    \\            return makeInfo("PathClassLoader", chain.this, path and tostring(path) or nil, parent, nil, {}, {}), {}
+    \\        end)
+    \\    end
+    \\
+    \\    installCtorHook("dalvik.system.InMemoryDexClassLoader", function(chain)
+    \\        local snaps, sizes = snapshotInMemoryBuffers(chain.args[1])
+    \\        local parent = (chain._argc >= 3) and chain.args[3] or chain.args[2]
+    \\        chain:proceed()
+    \\        return makeInfo("InMemoryDexClassLoader", chain.this, nil, parent, nil, snaps, sizes), snaps
+    \\    end)
+    \\
+    \\    if includeDexFile then
+    \\        pcall(function()
+    \\            local dfCls = Java.tryUse("dalvik.system.DexFile")
+    \\            if not dfCls then return end
+    \\            local loadDexM = dfCls:method("loadDex")
+    \\            if not loadDexM then return end
+    \\            local h = loadDexM:hookAll(function(chain)
+    \\                local ret = chain:proceed()
+    \\                if enabled and not unhooked and not reentrant then
+    \\                    local srcPath = chain.args[1]
+    \\                    local info = makeInfo("DexFile", nil, srcPath and tostring(srcPath) or nil, nil, ret, {}, {})
+    \\                    dispatchEvent(info, {})
+    \\                end
+    \\                return ret
+    \\            end)
+    \\            if h then handles[#handles + 1] = h end
+    \\        end)
+    \\    end
+    \\
+    \\    local composite = {}
+    \\    function composite:unhook()
+    \\        if unhooked then return false end
+    \\        unhooked = true
+    \\        enabled = false
+    \\        local any = false
+    \\        for i = 1, #handles do
+    \\            local ok, res = pcall(function() return handles[i]:unhook() end)
+    \\            if ok and res then any = true end
+    \\        end
+    \\        return any
+    \\    end
+    \\    composite.stop = composite.unhook
+    \\    function composite:enable(v)
+    \\        if v == nil then return enabled and not unhooked end
+    \\        if unhooked then return false end
+    \\        enabled = not not v
+    \\        for i = 1, #handles do
+    \\            pcall(function() handles[i]:enable(enabled) end)
+    \\        end
+    \\        return true
+    \\    end
+    \\    function composite:isEnabled() return enabled and not unhooked end
+    \\    function composite:isUnhooked() return unhooked end
+    \\    function composite:count() return #handles end
+    \\    return composite
+    \\end
+    \\
     \\return Dex
 ;

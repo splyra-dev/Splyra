@@ -4,8 +4,11 @@ import android.app.Activity
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
+import android.view.View
 import com.kulipai.splyra.bridge.JavaHooker
 import io.github.libxposed.api.XposedInterface
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -18,7 +21,13 @@ internal object UiXposedHooks {
 
     private val volumeHookInstalled = AtomicBoolean(false)
     private val baseFocusHooksInstalled = AtomicBoolean(false)
+    private val viewCreationHookInstalled = AtomicBoolean(false)
     private val hookedFocusChangedClasses = ConcurrentHashMap<Class<*>, Boolean>()
+
+    @Volatile
+    private var trackViewCreationEnabled = false
+
+    private val viewCreationStacks = Collections.synchronizedMap(WeakHashMap<View, Throwable>())
 
     @Volatile
     private var lastVolKeyCode = 0
@@ -121,6 +130,43 @@ internal object UiXposedHooks {
                 }
         } catch (t: Throwable) {
             Log.w(TAG, "Install volume-key rescue hook failed: $t")
+        }
+    }
+
+    fun isTrackViewCreationEnabled(): Boolean = trackViewCreationEnabled
+
+    fun setTrackViewCreation(enabled: Boolean): Boolean {
+        trackViewCreationEnabled = enabled
+        if (enabled) {
+            ensureViewCreationStackHook()
+        }
+        return trackViewCreationEnabled
+    }
+
+    fun getCreationStack(view: View): Array<StackTraceElement>? = viewCreationStacks[view]?.stackTrace
+
+    private fun ensureViewCreationStackHook() {
+        if (!viewCreationHookInstalled.compareAndSet(false, true)) return
+        val xp = JavaHooker.xposed ?: return
+        try {
+            val ctors = View::class.java.declaredConstructors
+            for (ctor in ctors) {
+                xp.hook(ctor)
+                    .setPriority(XposedInterface.PRIORITY_LOWEST)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val res = chain.proceed()
+                        if (trackViewCreationEnabled) {
+                            val v = chain.thisObject as? View
+                            if (v != null && !UiBridge.isOwnOverlayHost(v) && !viewCreationStacks.containsKey(v)) {
+                                viewCreationStacks[v] = Throwable()
+                            }
+                        }
+                        res
+                    }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Install View creation stack hook failed: $t")
         }
     }
 }

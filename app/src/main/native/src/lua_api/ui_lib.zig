@@ -1272,4 +1272,91 @@ const LUA_UI_SCRIPT =
     \\    pcall(function() getBridge().closeAllOverlays() end)
     \\    return count
     \\end
+    \\
+    \\-- ==================== 屏幕控件吸管 (View Inspector Eyedropper) ====================
+    \\
+    \\function Ui.startInspector(cb_or_opts)
+    \\    local opts
+    \\    local onSelect
+    \\    if type(cb_or_opts) == "function" then
+    \\        opts = {}
+    \\        onSelect = cb_or_opts
+    \\    elseif type(cb_or_opts) == "table" then
+    \\        opts = cb_or_opts
+    \\        onSelect = type(opts.onSelect) == "function" and opts.onSelect or nil
+    \\    else
+    \\        opts = {}
+    \\    end
+    \\
+    \\    local once = (opts.once == true)
+    \\    local logSelection = (opts.log ~= false)
+    \\    local trackCreation = (opts.trackCreation == true)
+    \\    local wrappedCb = nil
+    \\    if onSelect then
+    \\        wrappedCb = function(infoJson, view)
+    \\            local info = nil
+    \\            local okJson, Json = pcall(require, "Json")
+    \\            if okJson and Json and type(infoJson) == "string" then
+    \\                local okDec, parsed = pcall(Json.decode, infoJson)
+    \\                if okDec then info = parsed end
+    \\            end
+    \\            if type(info) == "table" then
+    \\                info.view = view
+    \\            else
+    \\                info = { raw = infoJson, view = view }
+    \\            end
+    \\            onSelect(info, view)
+    \\        end
+    \\    end
+    \\
+    \\    local bridge = getBridge()
+    \\    bridge.startInspector(once, logSelection, trackCreation, wrappedCb)
+    \\    return {
+    \\        stop = function() return Ui.stopInspector() end,
+    \\        isActive = function() return Ui.isInspectorActive() end,
+    \\    }
+    \\end
+    \\Ui.inspectView = Ui.startInspector
+    \\
+    \\function Ui.stopInspector()
+    \\    local ok, res = pcall(function() return getBridge().stopInspector() end)
+    \\    return ok and (not not res) or false
+    \\end
+    \\
+    \\function Ui.isInspectorActive()
+    \\    local ok, res = pcall(function() return getBridge().isInspectorActive() end)
+    \\    return ok and (not not res) or false
+    \\end
+    \\
+    \\function Ui.trackViewCreation(enabled)
+    \\    local v = (enabled == nil) and true or (not not enabled)
+    \\    local ok, res = pcall(function() return getBridge().setTrackViewCreation(v) end)
+    \\    return ok and (not not res) or false
+    \\end
+    \\
+    \\function Ui.isTrackViewCreationEnabled()
+    \\    local ok, res = pcall(function() return getBridge().isTrackViewCreationEnabled() end)
+    \\    return ok and (not not res) or false
+    \\end
+    \\
+    \\function Ui.InspectorButton(label_or_opts, maybe_opts)
+    \\    local label = "🎯 吸取控件"
+    \\    local opts = {}
+    \\    if type(label_or_opts) == "string" then
+    \\        if #label_or_opts > 0 then label = label_or_opts end
+    \\        if type(maybe_opts) == "table" then opts = maybe_opts end
+    \\    elseif type(label_or_opts) == "table" then
+    \\        opts = label_or_opts
+    \\        if type(opts.label) == "string" and #opts.label > 0 then label = opts.label end
+    \\    elseif type(label_or_opts) == "function" then
+    \\        opts = { onSelect = label_or_opts }
+    \\    end
+    \\    local ovRef = currentOverlay
+    \\    return Ui.Button(label, function()
+    \\        if opts.collapse ~= false and ovRef then
+    \\            pcall(function() getBridge().setOverlayMode(ovRef, "ball") end)
+    \\        end
+    \\        Ui.startInspector(opts)
+    \\    end)
+    \\end
 ;

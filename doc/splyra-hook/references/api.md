@@ -1,6 +1,6 @@
 # Splyra Lua API 参考手册
 
-本文档覆盖 Splyra 引擎的全部全局函数、内置模块（`Native`、`Log`、`Sys`、`Il2Cpp`、`Java`、`Ui`、`Dex`、`Json`、`Crypto`、`Fs`、`Bundle`）、核心对象方法及 `splyra` 命令行用法。
+本文档覆盖 Splyra 引擎的全部全局函数、内置模块（`Native`、`Log`、`Sys`、`Il2Cpp`、`Java`、`Ui`、`Dex`、`Json`、`Crypto`、`Protobuf`、`Fs`、`Bundle`）、核心对象方法及 `splyra` 命令行用法。
 
 ---
 
@@ -55,6 +55,7 @@
   - [11.6 CLI 结构化输出 (`--json`)](#116-cli-结构化输出---json)
   - [11.7 `Bundle` 模块 (`require("Bundle")`) 与多文件 `.sly` 项目](#117-bundle-模块-requirebundle-与多文件-sly-项目)
   - [11.8 独立模块 APK 打包 (`./splyra build`)](#118-独立模块-apk-打包-splyra-build)
+  - [11.9 `Protobuf` 模块 (`require("Protobuf")`)](#119-protobuf-模块-requireprotobuf)
 
 ---
 
@@ -221,6 +222,7 @@ print(s)
 | :--- | :--- | :--- |
 | `Native.onLoad(pattern, cb, [immediate=true])` | 监听动态库加载，回调签名 `cb(mod)`。`immediate=true` 时若目标库已在内存中会立即触发一次回调 | 无 |
 | `Native.module(name)` | 按后缀或文件名查找已加载模块 | `Module \| nil` |
+| `Native.dumpModule(nameOrMod, [outPathOrOpts])` | 安全转储内存（或 `fromDisk=true` 磁盘）ELF 模块到文件或二进制串，默认自动修复 `e_shoff` 与 PHDR `p_offset`/`p_filesz` | `table \| bytes, info` |
 | `Native.modules([filter])` | 枚举进程内已加载 ELF 模块（按路径子串可选过滤） | `Module[]` |
 | `Native.base(name, [offset])` | 获取模块基址并可选加上偏移 | `Ptr \| nil` |
 | `Native.maps([filter])` | 解析 `/proc/self/maps`（可选路径子串过滤） | `MapEntry[]`（含 `start`, `endAddr`, `size`, `perms`, `path`） |
@@ -296,6 +298,7 @@ print(s)
   - `mod:exports([filter])` -> `{ { name, addr, size }, ... }`
   - `mod:imports([filter])` -> `{ { name, got, target }, ... }`
   - `mod:maps()` -> 该模块在 `/proc/self/maps` 中的映射段数组
+  - `mod:dump([outPathOrOpts])` -> 同 `Native.dumpModule(mod, [outPathOrOpts])`
   - `mod:scan(pattern)` / `mod:scanAll(pattern)`
   - `mod:hook(sym_or_off_or_ptr, sig, fake, [guard])`
   - `mod:attach(sym_or_off_or_ptr, opts_or_fn, [guard])`
@@ -770,7 +773,10 @@ end
 | `Ui.toast(msg)` / `Ui.copy(text)` | 弹出短提示 / 复制到剪贴板 |
 | `Ui.rescue()` / `Ui.setVolumeRescue(bool)` | 手动强制重载置顶所有悬浮窗 / 开关“连按两下音量键急救重载”机制（默认开启，450ms 窗口） |
 | `Ui.setAntiFocus(bool)` | 开关扩展“抗焦点检测 Hook 盾”（默认 `false` 不注入 `Activity` 焦点 Hook 以防反 Hook 检测；若目标在弹输入法或 `"window"` 模式下检测失焦，可设为 `true` 拦截 `onWindowFocusChanged(false)` 与 `hasWindowFocus`） |
-| `Ui.close(id)` / `Ui.closeAll()` | 关闭指定或全部悬浮窗 |
+| `Ui.inspectView([cbOrOpts])` / `Ui.startInspector([cbOrOpts])` / `Ui.stopInspector()` / `Ui.isInspectorActive()` | 开启/停止三层专业屏幕控件吸管：`cbOrOpts` 支持回调或 `{ once, log, trackCreation, onSelect }`。<br>• **精准控制浮窗**：可拖拽移动，支持「父控件」「子控件」「上一个」「下一个」及同级/全局视图树遍历切换；<br>• **View 详情页**：展示 `class`/父类、`width`/`height`/`bounds`（含 `px/dp`）、`id`、`layoutRes`、`state`、`listenerInfo`、`padding`/`margin`、`text`/`textSize`/`textColor`、`hintColor` 等全量属性（点击任意行复制），并提供「移除控件」「隐藏/显示」「控件转图片 (PNG)」「复制 Hook 片段」「调用堆栈」；<br>• **调用堆栈**：支持拷贝、框架栈过滤，以及一键开启创建堆栈采集 |
+| `Ui.trackViewCreation(bool)` / `Ui.isTrackViewCreationEnabled()` | 开关 `View.<init>` 创建调用栈追踪（默认关闭以保持零开销；开启后新建控件在吸管「调用堆栈」页展示完整创建栈，随 `Splyra.reset()` 自动关闭） |
+| `Ui.InspectorButton([label], [opts])` | 悬浮面板内置“🎯 吸取控件”快捷按钮，点击后自动收起悬浮窗并启动控件吸管 |
+| `Ui.close(id)` / `Ui.closeAll()` | 关闭指定或全部悬浮窗（`Ui.closeAll()` 同时停止活跃的控件吸管） |
 
 ### 9.4 独立模块设置页 (`Ui.Page`)
 
@@ -881,6 +887,7 @@ local cls = targets.userMgr:toJava()
 | `Dex.setDefaultLimit(n)` / `Dex.getDefaultLimit()` | 设置/读取 `findClasses` / `findMethods` / `findFields` / `batchFind*` 的默认返回条数上限（默认 `0` 不限制；单次查询可传 `limit` / `offset` 覆盖） |
 | `Dex.clearCache([key])` / `Dex.cacheInfo()` | 清理指定或全部缓存文件 / 查看缓存目录、指纹与各缓存有效性状态 |
 | `Dex.exportDex(outDir, [opts])` / `d:exportDex(outDir)` | 导出当前会话解析到的全部 DEX（可配合 `{ memory = true }` 转储热更新/加壳内存 DEX） |
+| `Dex.hookDynamicLoad([cb], [opts])` | 拦截 `DexClassLoader` / `PathClassLoader` / `InMemoryDexClassLoader` / `DexFile.loadDex`，回调 `cb(info)` 提供 `kind`/`loader`/`path`/`readBuffer(i)`/`saveTo(dest)`/`openDex()`；支持 `opts = { dumpDir, autoSetClassLoader, includePathClassLoader, includeDexFile }` |
 | `Dex.close()` / `Dex.closeAll()` | 关闭默认共享会话或全部活跃 `DexSession` |
 | `Dex.class(desc)` / `Dex.method(desc)` / `Dex.field(desc)` | 离线构造描述符对象（不开启 DexKit 会话、不加载 `.so`），可直接 `:toJava()`/`:hook()`。<br>格式示例：`Dex.class("com.x.Y")` 或 `"Lcom/x/Y;"`；`Dex.method("Lcom/x/Y;->flag(I)V")`（需完整方法描述符，传类描述符会报错）；`Dex.field("Lcom/x/Y;->count:I")` |
 | `Dex.find*` / `Dex.tryFind*` / `Dex.batchFind*` / `Dex.get*` | 基于默认共享会话的全局快捷入口（与 `DexSession` 同名方法等价） |
@@ -944,8 +951,11 @@ assert(bad == nil and err ~= nil)      -- err 为 SyntaxError 描述
 | :--- | :--- |
 | 哈希 | `md5(s, [raw])`、`sha1(s, [raw])`、`sha256(s, [raw])`、`sha512(s, [raw])`、`hmacMd5(key, msg, [raw])`、`hmacSha1(key, msg, [raw])`、`hmacSha256(key, msg, [raw])`、`crc32(s)` |
 | 编码 | `hexEncode(s)` / `hexDecode(s)`、`base64Encode(s, [urlSafe])` / `base64Decode(s, [urlSafe])` |
+| 压缩 | `gzip(s, [level])` / `gunzip(s)`、`deflate(s, [optsOrRaw])` / `inflate(s, [optsOrRaw])` |
 | 随机 | `randomBytes(len)`（走 `getrandom` 系统调用） |
 | 对称加密 | `aesEncrypt(key, plain, [opts])`、`aesDecrypt(key, cipher, [opts])` |
+
+- `gzip(s, [level])` 与 `gunzip(s)` 采用 RFC 1952（`level` 默认 `6`，可选 `1..9`）；`deflate(s, [optsOrRaw])` 默认生成 zlib 容器（传 `true` 或 `{ raw = true, level = ... }` 输出 raw deflate）。`inflate(s, [optsOrRaw])` 省略第 2 参数时会**先尝试 zlib，失败后自动回退 raw deflate**；均设 64MB 解压上限保护，出错返回 `(nil, err)` 而不抛异常。
 
 - 哈希第 2 参数 `raw = true` 返回原始字节串，默认返回**小写 hex**（长度为摘要字节数的 2 倍，如 `#sha256(s) == 64`）。
 - `base64Decode` 兼容无 padding 输入；`urlSafe = true` 使用 `-`/`_` 字母表且自动去除 `=`。
@@ -1113,3 +1123,26 @@ end)
   2. 项目目录 `<project>/keystore.properties`（或 `splyra.json` 中 `signing.keystoreProperties`）
   3. 全局 `~/.splyra/keystore.properties` ➔ 仓库根目录 `keystore.properties`
   4. `--debug-sign` 自动生成并使用 `~/.splyra/debug.keystore`
+
+### 11.9 `Protobuf` 模块 (`require("Protobuf")`)
+
+基于纯 Zig 实现的无 Schema Protobuf Wire Format 递归解析器，适用于协议逆向、未混淆/无 `.proto` 二进制抓包载荷的即时解码与结构打印。
+
+| API | 说明 | 返回值 |
+| :--- | :--- | :--- |
+| `Protobuf.decodeRaw(bytes, [opts])` | 递归解码 Protobuf 二进制。`opts = { recursive = true, maxDepth = 8, asMap = false }`。<br>每条记录含 `field`、`wire`、`wireName`，按类型附带 `value`/`sint`/`u64`/`i32`/`f32`/`f64`/`utf8`/`hex`/`raw`/`message` | `table \| nil, err` |
+| `Protobuf.format(bytesOrDecoded, [opts])` | 格式化为 `protoc --decode_raw` 风格多行缩进文本；别名 `Protobuf.dump` | `string \| nil, err` |
+| `Protobuf.isProtobuf(bytes)` | 启发式快速判定二进制是否为合法 Protobuf（纯可读文本返回 `false`） | `boolean` |
+
+```lua
+local Protobuf = require("Protobuf")
+local Crypto   = require("Crypto")
+
+-- 常见场景：先解压 gzip / inflate 响应包，再判断并解码 Protobuf
+local plain = assert(Crypto.gunzip(rawResp))
+if Protobuf.isProtobuf(plain) then
+    print(Protobuf.format(plain))
+    local fields = Protobuf.decodeRaw(plain, { asMap = true })
+    print("field #2 utf8:", fields[2] and fields[2].utf8)
+end
+```

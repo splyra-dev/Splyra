@@ -42,6 +42,12 @@ object UiBridge {
     private val pendingReadyCallbacks = CopyOnWriteArrayList<LuaFunctionRef>()
 
     @Volatile
+    private var activeInspector: ViewInspectorOverlay? = null
+
+    @Volatile
+    private var inspectorRequested = false
+
+    @Volatile
     private var volumeRescueEnabled = true
 
     @Volatile
@@ -60,7 +66,7 @@ object UiBridge {
     internal fun hasOverlays(): Boolean = overlays.isNotEmpty()
 
     internal fun isOwnOverlayHost(view: View): Boolean =
-        overlays.values.any { it.hostContainer === view }
+        overlays.values.any { it.hostContainer === view } || activeInspector?.hostContainer === view
 
     internal fun postRescueAllOnMain(act: Activity) {
         mainHandler.post { rescueAllOnMain(act) }
@@ -183,6 +189,13 @@ object UiBridge {
                     Log.w(TAG, "attach overlay '${ov.id}' failed: $t")
                 }
             }
+            activeInspector?.let { ins ->
+                try {
+                    ins.attachToActivity(activity)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "attach ViewInspector failed: $t")
+                }
+            }
         }
     }
 
@@ -193,6 +206,10 @@ object UiBridge {
                 ov.onActivityDestroyed(activity)
             } catch (_: Throwable) {
             }
+        }
+        try {
+            activeInspector?.onActivityDestroyed(activity)
+        } catch (_: Throwable) {
         }
     }
 
@@ -361,9 +378,79 @@ object UiBridge {
         val list = overlays.values.toList()
         overlays.clear()
         pendingReadyCallbacks.clear()
+        inspectorRequested = false
+        val ins = activeInspector
+        activeInspector = null
+        runCatching { UiXposedHooks.setTrackViewCreation(false) }
         mainHandler.post {
+            ins?.detach()
             for (ov in list) ov.detach()
         }
+    }
+
+    @JvmStatic
+    fun startInspector(
+        once: Boolean,
+        logSelection: Boolean,
+        onSelect: LuaFunctionRef?,
+    ): Boolean = startInspector(once, logSelection, false, onSelect)
+
+    @JvmStatic
+    fun startInspector(
+        once: Boolean,
+        logSelection: Boolean,
+        trackCreation: Boolean,
+        onSelect: LuaFunctionRef?,
+    ): Boolean {
+        inspectorRequested = true
+        if (trackCreation) {
+            setTrackViewCreation(true)
+        }
+        val act = JavaBridge.getTopActivity()
+        mainHandler.post {
+            if (!inspectorRequested) return@post
+            activeInspector?.detach()
+            val inspector = ViewInspectorOverlay(
+                once = once,
+                logSelection = logSelection,
+                onSelect = onSelect,
+            )
+            activeInspector = inspector
+            val targetAct = JavaBridge.getTopActivity() ?: act
+            if (targetAct != null) {
+                inspector.attachToActivity(targetAct)
+            }
+        }
+        return true
+    }
+
+    @JvmStatic
+    fun stopInspector(): Boolean {
+        val wasActive = inspectorRequested || activeInspector != null
+        inspectorRequested = false
+        val ins = activeInspector
+        activeInspector = null
+        if (ins != null) {
+            mainHandler.post { ins.detach() }
+        }
+        return wasActive
+    }
+
+    @JvmStatic
+    fun isInspectorActive(): Boolean = inspectorRequested || activeInspector != null
+
+    @JvmStatic
+    fun setTrackViewCreation(enabled: Boolean): Boolean {
+        return runCatching { UiXposedHooks.setTrackViewCreation(enabled) }.getOrDefault(false)
+    }
+
+    @JvmStatic
+    fun isTrackViewCreationEnabled(): Boolean {
+        return runCatching { UiXposedHooks.isTrackViewCreationEnabled() }.getOrDefault(false)
+    }
+
+    internal fun getViewCreationStack(view: View): Array<StackTraceElement>? {
+        return runCatching { UiXposedHooks.getCreationStack(view) }.getOrNull()
     }
 
     private class PageHost(

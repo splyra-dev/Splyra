@@ -19,6 +19,7 @@ const ui_lib = @import("lua_api/ui_lib.zig");
 const dex_lib = @import("lua_api/dex_lib.zig");
 const json_lib = @import("lua_api/json_lib.zig");
 const crypto_lib = @import("lua_api/crypto_lib.zig");
+const protobuf_lib = @import("lua_api/protobuf_lib.zig");
 const fs_lib = @import("lua_api/fs_lib.zig");
 const bundle_lib = @import("lua_api/bundle_lib.zig");
 const repl_server = @import("repl/server.zig");
@@ -59,6 +60,7 @@ fn initEngineLocked(
     dex_lib.register(L);
     json_lib.register(L);
     crypto_lib.register(L);
+    protobuf_lib.register(L);
     fs_lib.register(L);
     bundle_lib.register(L);
     if (enable_repl) {

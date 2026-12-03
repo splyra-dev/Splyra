@@ -2,6 +2,8 @@
 const std = @import("std");
 const elf = std.elf;
 const bionic = @import("../head/bionic.zig");
+const maps = @import("maps.zig");
+const io = @import("io.zig");
 
 pub const ElfModule = struct {
     name_buf: [256]u8 = undefined,
@@ -456,6 +458,299 @@ pub fn findSymbol(mod_suffix: []const u8, symbol_name: []const u8) ?usize {
     }
 
     return null;
+}
+
+pub const MAX_IN_MEMORY_DUMP_SIZE: usize = 64 * 1024 * 1024;
+
+pub const DumpResultInfo = struct {
+    base: usize = 0,
+    size: usize = 0,
+    readable_bytes: usize = 0,
+    fixed_elf: bool = false,
+};
+
+pub const DumpBufferResult = struct {
+    data: []u8,
+    info: DumpResultInfo,
+};
+
+pub const DumpError = error{
+    ModuleNotFound,
+    EmptyRange,
+    TooLargeForMemory,
+    OpenFailed,
+    WriteFailed,
+    ReadFailed,
+    OutOfMemory,
+};
+
+const MemRange = struct {
+    start: usize,
+    end: usize,
+};
+
+fn collectReadableRanges(allocator: std.mem.Allocator, mod_start: usize, mod_end: usize) ![]MemRange {
+    const Ctx = struct {
+        alloc: std.mem.Allocator,
+        lo: usize,
+        hi: usize,
+        list: std.ArrayList(MemRange) = .empty,
+        oom: bool = false,
+
+        fn onMap(self: *@This(), m: maps.ProcMap) bool {
+            if (!m.isReadable()) return true;
+            const s = @max(self.lo, m.start);
+            const e = @min(self.hi, m.end);
+            if (e > s) {
+                self.list.append(self.alloc, .{ .start = s, .end = e }) catch {
+                    self.oom = true;
+                    return false;
+                };
+            }
+            return true;
+        }
+    };
+    var ctx = Ctx{ .alloc = allocator, .lo = mod_start, .hi = mod_end };
+    errdefer ctx.list.deinit(allocator);
+    maps.forEachMap(&ctx, Ctx.onMap);
+    if (ctx.oom) return error.OutOfMemory;
+    return try ctx.list.toOwnedSlice(allocator);
+}
+
+fn readSafeChunk(mod_start: usize, offset: usize, dst: []u8, readable: []const MemRange) usize {
+    @memset(dst, 0);
+    const chunk_start = mod_start +% offset;
+    const chunk_end = chunk_start +% dst.len;
+    var copied: usize = 0;
+
+    for (readable) |r| {
+        if (r.end <= chunk_start or r.start >= chunk_end) continue;
+        const s = @max(r.start, chunk_start);
+        const e = @min(r.end, chunk_end);
+        if (e <= s) continue;
+        const len = e - s;
+        if (!io.isMapped(s, len)) continue;
+        const dst_off = s - chunk_start;
+        const src: [*]const u8 = @ptrFromInt(s);
+        @memcpy(dst[dst_off..][0..len], src[0..len]);
+        copied += len;
+    }
+    return copied;
+}
+
+fn fixMemoryElfTyped(comptime EhdrT: type, comptime PhdrT: type, buf: []u8, total_dump_size: usize) bool {
+    if (buf.len < @sizeOf(EhdrT)) return false;
+    const ehdr: *align(1) EhdrT = @ptrCast(buf.ptr);
+    const phoff: usize = @intCast(ehdr.phoff);
+    const phentsize: usize = ehdr.phentsize;
+    const phnum: usize = ehdr.phnum;
+
+    // Clear on-disk section table pointers because runtime memory has no section headers
+    ehdr.shoff = 0;
+    ehdr.shnum = 0;
+    ehdr.shstrndx = 0;
+
+    if (phentsize < @sizeOf(PhdrT) or phnum == 0) return true;
+    const table_end = std.math.add(usize, phoff, phentsize * phnum) catch return true;
+    if (table_end > buf.len) return true;
+
+    var min_vaddr: u64 = std.math.maxInt(u64);
+    var has_load = false;
+    for (0..phnum) |i| {
+        const ph: *align(1) PhdrT = @ptrCast(buf[phoff + i * phentsize ..].ptr);
+        if (ph.type == .LOAD and @as(u64, ph.vaddr) < min_vaddr) {
+            min_vaddr = @intCast(ph.vaddr);
+            has_load = true;
+        }
+    }
+    const base_vaddr: u64 = if (has_load) min_vaddr else 0;
+    const total_u64: u64 = @intCast(total_dump_size);
+
+    for (0..phnum) |i| {
+        const ph: *align(1) PhdrT = @ptrCast(buf[phoff + i * phentsize ..].ptr);
+        if (ph.type == .NULL) continue;
+        const vaddr: u64 = @intCast(ph.vaddr);
+        const memsz: u64 = @intCast(ph.memsz);
+        if (memsz == 0 and vaddr == 0) continue;
+        if (vaddr >= base_vaddr) {
+            const rel_off = vaddr - base_vaddr;
+            if (rel_off < total_u64) {
+                ph.offset = @intCast(rel_off);
+                const max_avail = total_u64 - rel_off;
+                ph.filesz = @intCast(@min(memsz, max_avail));
+            }
+        }
+    }
+    return true;
+}
+
+/// 修复从内存转储的 ELF 头部与 Program Header（使其可被 readelf / IDA / Ghidra 正常解析）
+pub fn fixMemoryElfHeader(buf: []u8, total_dump_size: usize) bool {
+    if (buf.len < 20) return false;
+    if (!std.mem.eql(u8, buf[0..4], "\x7fELF")) return false;
+    return switch (buf[4]) {
+        elf.ELFCLASS64 => fixMemoryElfTyped(elf.Elf64.Ehdr, elf.Elf64.Phdr, buf, total_dump_size),
+        elf.ELFCLASS32 => fixMemoryElfTyped(elf.Elf32.Ehdr, elf.Elf32.Phdr, buf, total_dump_size),
+        else => false,
+    };
+}
+
+fn writeAllFd(fd: c_int, data: []const u8) bool {
+    var written: usize = 0;
+    while (written < data.len) {
+        const rc = bionic.write(fd, data[written..].ptr, data.len - written);
+        if (rc <= 0) return false;
+        written += @intCast(rc);
+    }
+    return true;
+}
+
+fn dumpDiskToFile(disk_path_z: [*:0]const u8, out_path_z: [*:0]const u8) DumpError!DumpResultInfo {
+    const in_fd = bionic.open(disk_path_z, bionic.O_RDONLY, @as(c_int, 0));
+    if (in_fd < 0) return error.OpenFailed;
+    defer _ = bionic.close(in_fd);
+
+    const out_fd = bionic.open(out_path_z, bionic.O_WRONLY | bionic.O_CREAT | bionic.O_TRUNC, @as(c_uint, 0o644));
+    if (out_fd < 0) return error.OpenFailed;
+    defer _ = bionic.close(out_fd);
+
+    var buf: [32768]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = bionic.read(in_fd, &buf, buf.len);
+        if (n < 0) return error.ReadFailed;
+        if (n == 0) break;
+        const chunk = buf[0..@intCast(n)];
+        if (!writeAllFd(out_fd, chunk)) return error.WriteFailed;
+        total += chunk.len;
+    }
+    return .{ .size = total, .readable_bytes = total, .fixed_elf = false };
+}
+
+fn dumpDiskToBuffer(allocator: std.mem.Allocator, disk_path_z: [*:0]const u8) DumpError!DumpBufferResult {
+    const in_fd = bionic.open(disk_path_z, bionic.O_RDONLY, @as(c_int, 0));
+    if (in_fd < 0) return error.OpenFailed;
+    defer _ = bionic.close(in_fd);
+
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    var buf: [32768]u8 = undefined;
+    while (true) {
+        const n = bionic.read(in_fd, &buf, buf.len);
+        if (n < 0) return error.ReadFailed;
+        if (n == 0) break;
+        const chunk = buf[0..@intCast(n)];
+        if (list.items.len + chunk.len > MAX_IN_MEMORY_DUMP_SIZE) return error.TooLargeForMemory;
+        try list.appendSlice(allocator, chunk);
+    }
+    const owned = try list.toOwnedSlice(allocator);
+    return .{
+        .data = owned,
+        .info = .{ .size = owned.len, .readable_bytes = owned.len, .fixed_elf = false },
+    };
+}
+
+pub fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    const out = try allocator.allocSentinel(u8, s.len, 0);
+    @memcpy(out[0..s.len], s);
+    return out;
+}
+
+/// 将 [mod_start, mod_end) 或磁盘原文件安全转储到 out_path_z
+pub fn dumpRangeToFile(
+    allocator: std.mem.Allocator,
+    mod_start: usize,
+    mod_end: usize,
+    disk_path: ?[]const u8,
+    out_path_z: [*:0]const u8,
+    fix_elf: bool,
+    from_disk: bool,
+) DumpError!DumpResultInfo {
+    if (from_disk) {
+        const dp = disk_path orelse return error.ModuleNotFound;
+        if (dp.len == 0) return error.ModuleNotFound;
+        const dp_z = try dupeZ(allocator, dp);
+        defer allocator.free(dp_z);
+        var info = try dumpDiskToFile(dp_z.ptr, out_path_z);
+        info.base = mod_start;
+        return info;
+    }
+
+    if (mod_start == 0 or mod_end <= mod_start) return error.EmptyRange;
+    const total_size = mod_end - mod_start;
+    const readable = try collectReadableRanges(allocator, mod_start, mod_end);
+    defer allocator.free(readable);
+
+    const out_fd = bionic.open(out_path_z, bionic.O_WRONLY | bionic.O_CREAT | bionic.O_TRUNC, @as(c_uint, 0o644));
+    if (out_fd < 0) return error.OpenFailed;
+    defer _ = bionic.close(out_fd);
+
+    const chunk_buf = try allocator.alloc(u8, 65536);
+    defer allocator.free(chunk_buf);
+
+    var off: usize = 0;
+    var readable_bytes: usize = 0;
+    var fixed = false;
+    while (off < total_size) {
+        const cur_len = @min(chunk_buf.len, total_size - off);
+        const slice = chunk_buf[0..cur_len];
+        readable_bytes += readSafeChunk(mod_start, off, slice, readable);
+        if (off == 0 and fix_elf) {
+            fixed = fixMemoryElfHeader(slice, total_size);
+        }
+        if (!writeAllFd(out_fd, slice)) return error.WriteFailed;
+        off += cur_len;
+    }
+
+    return .{
+        .base = mod_start,
+        .size = total_size,
+        .readable_bytes = readable_bytes,
+        .fixed_elf = fixed,
+    };
+}
+
+/// 将 [mod_start, mod_end) 或磁盘原文件安全转储到内存字节切片
+pub fn dumpRangeToBuffer(
+    allocator: std.mem.Allocator,
+    mod_start: usize,
+    mod_end: usize,
+    disk_path: ?[]const u8,
+    fix_elf: bool,
+    from_disk: bool,
+) DumpError!DumpBufferResult {
+    if (from_disk) {
+        const dp = disk_path orelse return error.ModuleNotFound;
+        if (dp.len == 0) return error.ModuleNotFound;
+        const dp_z = try dupeZ(allocator, dp);
+        defer allocator.free(dp_z);
+        var res = try dumpDiskToBuffer(allocator, dp_z.ptr);
+        res.info.base = mod_start;
+        return res;
+    }
+
+    if (mod_start == 0 or mod_end <= mod_start) return error.EmptyRange;
+    const total_size = mod_end - mod_start;
+    if (total_size > MAX_IN_MEMORY_DUMP_SIZE) return error.TooLargeForMemory;
+
+    const readable = try collectReadableRanges(allocator, mod_start, mod_end);
+    defer allocator.free(readable);
+
+    const buf = try allocator.alloc(u8, total_size);
+    errdefer allocator.free(buf);
+
+    const readable_bytes = readSafeChunk(mod_start, 0, buf, readable);
+    const fixed = if (fix_elf) fixMemoryElfHeader(buf, total_size) else false;
+
+    return .{
+        .data = buf,
+        .info = .{
+            .base = mod_start,
+            .size = total_size,
+            .readable_bytes = readable_bytes,
+            .fixed_elf = fixed,
+        },
+    };
 }
 
 test "memory.elf findSymbol on libc" {

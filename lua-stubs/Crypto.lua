@@ -82,6 +82,29 @@ function Crypto.aesEncrypt(key, plain, opts) end
 ---@return string|nil plain, string|nil err
 function Crypto.aesDecrypt(key, cipher, opts) end
 
+--- Gzip 压缩（RFC 1952），level 可选 1..9（默认 6）
+---@param data string
+---@param level? integer
+---@return string|nil compressed, string|nil err
+function Crypto.gzip(data, level) end
+
+--- Gzip 解压（RFC 1952）
+---@param data string
+---@return string|nil plain, string|nil err
+function Crypto.gunzip(data) end
+
+--- Deflate / Zlib 压缩；opts 可传布尔值 raw 或 { raw?: boolean, level?: integer }，默认 zlib
+---@param data string
+---@param optsOrRaw? boolean|{raw?: boolean, level?: integer}
+---@return string|nil compressed, string|nil err
+function Crypto.deflate(data, optsOrRaw) end
+
+--- Deflate / Zlib 解压；省略第 2 参数时先尝试 zlib 再自动回退 raw deflate
+---@param data string
+---@param optsOrRaw? boolean|{raw?: boolean}
+---@return string|nil plain, string|nil err
+function Crypto.inflate(data, optsOrRaw) end
+
 ---@class CryptoAesOpts
 ---@field mode? "cbc"|"ecb"|"ctr"|"gcm" 默认 cbc
 ---@field iv? string cbc/ctr 需 16 字节，gcm 建议 12 字节

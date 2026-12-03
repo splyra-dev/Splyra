@@ -14,6 +14,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.CompoundButton
+import android.widget.ImageView
 import android.widget.TextView
 import androidx.annotation.Keep
 import dalvik.system.DexClassLoader
@@ -1590,6 +1591,284 @@ object JavaBridge {
             }
         }
         return out.toString().trimEnd('\n')
+    }
+
+    internal data class ViewInspectInfo(
+        val className: String,
+        val simpleName: String,
+        val superClassName: String?,
+        val viewToString: String,
+        val isViewGroup: Boolean,
+        val childCount: Int,
+        val idName: String?,
+        val idFullName: String?,
+        val idHex: String?,
+        val layoutRes: String?,
+        val visibility: String,
+        val x: Int,
+        val y: Int,
+        val width: Int,
+        val height: Int,
+        val enabled: Boolean,
+        val clickable: Boolean,
+        val alpha: Float,
+        val density: Float,
+        val scaledDensity: Float,
+        val padLeft: Int,
+        val padTop: Int,
+        val padRight: Int,
+        val padBottom: Int,
+        val marginLeft: Int?,
+        val marginTop: Int?,
+        val marginRight: Int?,
+        val marginBottom: Int?,
+        val text: String?,
+        val hint: String?,
+        val contentDesc: String?,
+        val textSizePx: Float?,
+        val textColorHex: String?,
+        val hintColorHex: String?,
+        val scaleType: String?,
+        val drawableDesc: String?,
+        val backgroundDesc: String?,
+        val tagStr: String?,
+        val listenerInfoStr: String?,
+        val onClickClass: String?,
+        val onLongClickClass: String?,
+        val onTouchClass: String?,
+        val onFocusClass: String?,
+        val onCheckedClass: String?,
+        val onItemClickClass: String?,
+        val parentClass: String?,
+        val path: String,
+    ) {
+        fun pxAndDp(px: Int): String =
+            "${px}px (${String.format(Locale.US, "%.1f", px / density)}dp)"
+
+        fun pxAndSp(px: Float): String =
+            "${String.format(Locale.US, "%.1f", px)}px (${String.format(Locale.US, "%.1f", px / scaledDensity)}sp)"
+
+        private fun escJson(s: String): String {
+            val sb = StringBuilder(s.length + 8)
+            for (ch in s) {
+                when (ch) {
+                    '\\' -> sb.append("\\\\")
+                    '"' -> sb.append("\\\"")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> if (ch.code < 0x20) {
+                        sb.append(String.format(Locale.US, "\\u%04x", ch.code))
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+            return sb.toString()
+        }
+
+        private fun appendStrField(sb: StringBuilder, key: String, value: String?) {
+            sb.append('"').append(key).append("\":")
+            if (value == null) sb.append("null") else sb.append('"').append(escJson(value)).append('"')
+        }
+
+        fun toJson(): String {
+            val sb = StringBuilder(640)
+            sb.append('{')
+            appendStrField(sb, "className", className); sb.append(',')
+            appendStrField(sb, "simpleName", simpleName); sb.append(',')
+            appendStrField(sb, "superClass", superClassName); sb.append(',')
+            appendStrField(sb, "id", idName); sb.append(',')
+            appendStrField(sb, "idFullName", idFullName); sb.append(',')
+            appendStrField(sb, "idHex", idHex); sb.append(',')
+            appendStrField(sb, "layoutRes", layoutRes); sb.append(',')
+            appendStrField(sb, "visibility", visibility); sb.append(',')
+            sb.append("\"x\":").append(x).append(',')
+            sb.append("\"y\":").append(y).append(',')
+            sb.append("\"width\":").append(width).append(',')
+            sb.append("\"height\":").append(height).append(',')
+            sb.append("\"childCount\":").append(childCount).append(',')
+            sb.append("\"enabled\":").append(enabled).append(',')
+            sb.append("\"clickable\":").append(clickable).append(',')
+            sb.append("\"alpha\":").append(alpha).append(',')
+            appendStrField(sb, "text", text); sb.append(',')
+            appendStrField(sb, "hint", hint); sb.append(',')
+            appendStrField(sb, "contentDesc", contentDesc); sb.append(',')
+            if (textSizePx != null) sb.append("\"textSizePx\":").append(textSizePx).append(',')
+            appendStrField(sb, "textColor", textColorHex); sb.append(',')
+            appendStrField(sb, "hintColor", hintColorHex); sb.append(',')
+            appendStrField(sb, "onClick", onClickClass); sb.append(',')
+            appendStrField(sb, "onLongClick", onLongClickClass); sb.append(',')
+            appendStrField(sb, "onTouch", onTouchClass); sb.append(',')
+            appendStrField(sb, "onFocus", onFocusClass); sb.append(',')
+            appendStrField(sb, "onChecked", onCheckedClass); sb.append(',')
+            appendStrField(sb, "onItemClick", onItemClickClass); sb.append(',')
+            appendStrField(sb, "parentClass", parentClass); sb.append(',')
+            appendStrField(sb, "path", path)
+            sb.append('}')
+            return sb.toString()
+        }
+
+        fun toSummaryText(): String {
+            val sb = StringBuilder(320)
+            sb.append("Class: ").append(className)
+            if (superClassName != null) sb.append(" (").append(superClassName).append(')')
+            sb.append('\n')
+            if (idFullName != null || idName != null) {
+                sb.append("ID: ").append(idFullName ?: idName)
+                if (idHex != null) sb.append(" (").append(idHex).append(')')
+                sb.append('\n')
+            }
+            if (layoutRes != null) sb.append("LayoutRes: ").append(layoutRes).append('\n')
+            sb.append("Bounds: [").append(x).append(',').append(y).append(' ').append(pxAndDp(width))
+                .append(" x ").append(pxAndDp(height)).append("]  ").append(visibility)
+            if (!enabled) sb.append(" disabled")
+            if (clickable) sb.append(" clickable")
+            sb.append('\n')
+            if (text != null) sb.append("Text: \"").append(text).append("\"\n")
+            if (hint != null) sb.append("Hint: \"").append(hint).append("\"\n")
+            if (contentDesc != null) sb.append("Desc: \"").append(contentDesc).append("\"\n")
+            if (onClickClass != null) sb.append("onClick: ").append(onClickClass).append('\n')
+            if (onLongClickClass != null) sb.append("onLongClick: ").append(onLongClickClass).append('\n')
+            if (onTouchClass != null) sb.append("onTouch: ").append(onTouchClass).append('\n')
+            if (onCheckedClass != null) sb.append("onChecked: ").append(onCheckedClass).append('\n')
+            if (onItemClickClass != null) sb.append("onItemClick: ").append(onItemClickClass).append('\n')
+            sb.append("Path: ").append(path)
+            return sb.toString()
+        }
+
+        fun hookTargetClass(): String = onClickClass ?: onLongClickClass ?: onCheckedClass ?: onItemClickClass ?: className
+    }
+
+    @Suppress("DEPRECATION")
+    internal fun inspectViewMeta(view: View): ViewInspectInfo {
+        val clsName = view.javaClass.name
+        val simpleName = view.javaClass.simpleName.ifEmpty { clsName }
+        val superClsName = view.javaClass.superclass?.name
+        val viewStr = runCatching { view.toString() }.getOrElse { clsName }
+        val isVg = view is ViewGroup
+        val childCnt = if (isVg) runCatching { (view as ViewGroup).childCount }.getOrDefault(0) else 0
+
+        var idName: String? = null
+        var idFullName: String? = null
+        var idHex: String? = null
+        if (view.id != View.NO_ID) {
+            idHex = "0x${Integer.toHexString(view.id)}"
+            idName = runCatching { "R.id.${view.resources.getResourceEntryName(view.id)}" }.getOrElse { idHex }
+            idFullName = runCatching { view.resources.getResourceName(view.id) }.getOrNull()
+        }
+
+        val layoutResStr: String? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resId = runCatching { view.sourceLayoutResId }.getOrDefault(0)
+            if (resId != 0 && resId != View.NO_ID) {
+                runCatching { view.resources.getResourceName(resId) }.getOrElse { "0x${Integer.toHexString(resId)}" }
+            } else null
+        } else null
+
+        val vis = when (view.visibility) {
+            View.VISIBLE -> "VISIBLE"
+            View.INVISIBLE -> "INVISIBLE"
+            else -> "GONE"
+        }
+        val loc = IntArray(2)
+        runCatching { view.getLocationOnScreen(loc) }
+        val dm = runCatching { view.resources.displayMetrics }.getOrNull()
+        val dens = dm?.density?.takeIf { it > 0f } ?: 1f
+        val sdens = dm?.scaledDensity?.takeIf { it > 0f } ?: dens
+
+        val mlp = view.layoutParams as? ViewGroup.MarginLayoutParams
+        val textVal = if (view is TextView) formatShortText(runCatching { view.text }.getOrNull()) else null
+        val hintVal = if (view is TextView) formatShortText(runCatching { view.hint }.getOrNull()) else null
+        val descVal = formatShortText(runCatching { view.contentDescription }.getOrNull())
+        val txtSize = if (view is TextView) runCatching { view.textSize }.getOrNull() else null
+        val txtColor = if (view is TextView) runCatching { String.format(Locale.US, "#%08X", view.currentTextColor) }.getOrNull() else null
+        val hColor = if (view is TextView) runCatching { String.format(Locale.US, "#%08X", view.currentHintTextColor) }.getOrNull() else null
+        val imgScale = if (view is ImageView) runCatching { view.scaleType?.name }.getOrNull() else null
+        val imgDraw = if (view is ImageView) runCatching { view.drawable?.toString() }.getOrNull() else null
+        val bgDesc = runCatching { view.background?.toString() }.getOrNull()
+        val tagDesc = formatShortText(runCatching { view.tag?.toString() }.getOrNull())
+
+        var liStr: String? = null
+        var onClickCls: String? = null
+        var onLongClickCls: String? = null
+        var onTouchCls: String? = null
+        var onFocusCls: String? = null
+        runCatching {
+            val li = ViewReflectCache.listenerInfoField?.get(view)
+            if (li != null) {
+                liStr = li.toString()
+                onClickCls = ViewReflectCache.onClickField?.get(li)?.javaClass?.name
+                onLongClickCls = ViewReflectCache.onLongClickField?.get(li)?.javaClass?.name
+                onTouchCls = ViewReflectCache.onTouchField?.get(li)?.javaClass?.name
+                onFocusCls = ViewReflectCache.onFocusField?.get(li)?.javaClass?.name
+            }
+        }
+        val onCheckedCls = if (view is CompoundButton) {
+            runCatching { ViewReflectCache.checkedListenerField?.get(view)?.javaClass?.name }.getOrNull()
+        } else null
+        val onItemClickCls = if (view is AdapterView<*>) {
+            runCatching { view.onItemClickListener?.javaClass?.name }.getOrNull()
+        } else null
+
+        val chain = ArrayList<String>(8)
+        var cur: Any? = view
+        var depth = 0
+        while (cur is View && depth < 12) {
+            chain.add(cur.javaClass.simpleName.ifEmpty { cur.javaClass.name })
+            cur = cur.parent
+            depth++
+        }
+        chain.reverse()
+
+        return ViewInspectInfo(
+            className = clsName,
+            simpleName = simpleName,
+            superClassName = superClsName,
+            viewToString = viewStr,
+            isViewGroup = isVg,
+            childCount = childCnt,
+            idName = idName,
+            idFullName = idFullName,
+            idHex = idHex,
+            layoutRes = layoutResStr,
+            visibility = vis,
+            x = loc[0],
+            y = loc[1],
+            width = view.width,
+            height = view.height,
+            enabled = view.isEnabled,
+            clickable = view.isClickable,
+            alpha = view.alpha,
+            density = dens,
+            scaledDensity = sdens,
+            padLeft = view.paddingLeft,
+            padTop = view.paddingTop,
+            padRight = view.paddingRight,
+            padBottom = view.paddingBottom,
+            marginLeft = mlp?.leftMargin,
+            marginTop = mlp?.topMargin,
+            marginRight = mlp?.rightMargin,
+            marginBottom = mlp?.bottomMargin,
+            text = textVal,
+            hint = hintVal,
+            contentDesc = descVal,
+            textSizePx = txtSize,
+            textColorHex = txtColor,
+            hintColorHex = hColor,
+            scaleType = imgScale,
+            drawableDesc = imgDraw,
+            backgroundDesc = bgDesc,
+            tagStr = tagDesc,
+            listenerInfoStr = liStr,
+            onClickClass = onClickCls,
+            onLongClickClass = onLongClickCls,
+            onTouchClass = onTouchCls,
+            onFocusClass = onFocusCls,
+            onCheckedClass = onCheckedCls,
+            onItemClickClass = onItemClickCls,
+            parentClass = (view.parent as? View)?.javaClass?.name,
+            path = chain.joinToString(" > "),
+        )
     }
 
     @JvmStatic

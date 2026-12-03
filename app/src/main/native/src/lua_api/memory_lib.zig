@@ -20,6 +20,7 @@ pub fn registerIntoTable(L: ?*lua.lua_State, t: c_int) void {
         .{ .name = "ptr", .func = l_ptr },
         // 模块与映射
         .{ .name = "module", .func = l_module },
+        .{ .name = "dumpModule", .func = l_dump_module },
         .{ .name = "base", .func = l_base },
         .{ .name = "modules", .func = l_modules },
         .{ .name = "maps", .func = l_maps },
@@ -214,6 +215,7 @@ fn ensureModuleMetatable(L: ?*lua.lua_State) void {
             .{ .name = "exports", .func = l_mod_exports },
             .{ .name = "imports", .func = l_mod_imports },
             .{ .name = "maps", .func = l_mod_maps },
+            .{ .name = "dump", .func = l_dump_module },
         };
         for (methods) |m| {
             lua.lua_pushcfunction(L, m.func);
@@ -563,6 +565,170 @@ fn l_module(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_pushnil(L);
     }
     return 1;
+}
+
+fn pushDumpError(L: ?*lua.lua_State, err: memory.elf.DumpError) c_int {
+    const msg: [*:0]const u8 = switch (err) {
+        error.ModuleNotFound => "module not found",
+        error.EmptyRange => "module has empty memory range",
+        error.TooLargeForMemory => "module too large (>64MB); pass an output path",
+        error.OpenFailed => "failed to open file",
+        error.WriteFailed => "failed to write output file",
+        error.ReadFailed => "failed to read source file",
+        error.OutOfMemory => "out of memory",
+    };
+    lua.lua_pushnil(L);
+    lua.lua_pushstring(L, msg);
+    return 2;
+}
+
+/// Native.dumpModule(nameOrModule, [outPathOrOpts]) / mod:dump([outPathOrOpts])
+fn l_dump_module(L: ?*lua.lua_State) callconv(.c) c_int {
+    var range: ModuleRange = .{};
+    var has_range = false;
+
+    if (lua.lua_type(L, 1) == lua.LUA_TSTRING) {
+        var len: usize = 0;
+        const ptr = lua.luaL_checklstring(L, 1, &len);
+        if (findModuleRange(ptr[0..len])) |r| {
+            range = r;
+            has_range = true;
+        }
+    } else if (lua.lua_istable(L, 1)) {
+        var path_buf: [256]u8 = undefined;
+        const path_slice = getModPathField(L, 1, &path_buf);
+        if (path_slice) |ps| {
+            const copy_len = @min(ps.len, range.path_buf.len);
+            @memcpy(range.path_buf[0..copy_len], ps[0..copy_len]);
+            range.path_len = copy_len;
+        }
+
+        lua.lua_getfield(L, 1, "base");
+        const base = helpers.checkAddr(L, -1) orelse 0;
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, 1, "endAddr");
+        var end_addr = helpers.checkAddr(L, -1) orelse 0;
+        lua.lua_pop(L, 1);
+
+        if (end_addr == 0 and base != 0) {
+            lua.lua_getfield(L, 1, "size");
+            const sz: usize = @intCast(@max(0, lua.lua_tointeger(L, -1)));
+            lua.lua_pop(L, 1);
+            if (sz > 0) end_addr = base +% sz;
+        }
+
+        if (base != 0 and end_addr > base) {
+            range.start = base;
+            range.end = end_addr;
+            has_range = true;
+        } else if (path_slice) |ps| {
+            if (findModuleRange(ps)) |r| {
+                range = r;
+                has_range = true;
+            }
+        }
+    } else {
+        return lua.luaL_error(L, "usage: Native.dumpModule(nameOrModule, [outPathOrOpts])");
+    }
+
+    if (!has_range) {
+        return pushDumpError(L, error.ModuleNotFound);
+    }
+
+    var out_path: ?[]const u8 = null;
+    var fix_elf = true;
+    var from_disk = false;
+
+    if (lua.lua_gettop(L) >= 2 and !lua.lua_isnil(L, 2)) {
+        if (lua.lua_type(L, 2) == lua.LUA_TSTRING) {
+            var olen: usize = 0;
+            const optr = lua.luaL_checklstring(L, 2, &olen);
+            if (olen > 0) out_path = optr[0..olen];
+        } else if (lua.lua_istable(L, 2)) {
+            lua.lua_getfield(L, 2, "path");
+            if (lua.lua_isstring(L, -1) != 0) {
+                var olen: usize = 0;
+                const optr = lua.lua_tolstring(L, -1, &olen);
+                if (optr != null and olen > 0) out_path = optr[0..olen];
+            }
+            lua.lua_pop(L, 1);
+
+            lua.lua_getfield(L, 2, "fixElf");
+            if (!lua.lua_isnil(L, -1)) fix_elf = lua.lua_toboolean(L, -1) != 0;
+            lua.lua_pop(L, 1);
+
+            lua.lua_getfield(L, 2, "fromDisk");
+            if (!lua.lua_isnil(L, -1)) from_disk = lua.lua_toboolean(L, -1) != 0;
+            lua.lua_pop(L, 1);
+        } else {
+            return lua.luaL_error(L, "arg #2 must be output path string or options table");
+        }
+    }
+
+    const allocator = std.heap.page_allocator;
+    const mod_path = range.path_buf[0..range.path_len];
+    const mod_short = basenameSlice(mod_path);
+
+    if (out_path) |op| {
+        const op_z = memory.elf.dupeZ(allocator, op) catch return pushDumpError(L, error.OutOfMemory);
+        defer allocator.free(op_z);
+
+        const info = memory.elf.dumpRangeToFile(
+            allocator,
+            range.start,
+            range.end,
+            if (mod_path.len > 0) mod_path else null,
+            op_z.ptr,
+            fix_elf,
+            from_disk,
+        ) catch |err| return pushDumpError(L, err);
+
+        lua.lua_createtable(L, 0, 7);
+        const t = lua.lua_gettop(L);
+        lua.lua_pushboolean(L, 1);
+        lua.lua_setfield(L, t, "ok");
+        lua.lua_pushlstring(L, op.ptr, op.len);
+        lua.lua_setfield(L, t, "path");
+        lua.lua_pushlstring(L, mod_short.ptr, mod_short.len);
+        lua.lua_setfield(L, t, "module");
+        if (info.base != 0) _ = helpers.pushPtr(L, info.base) else lua.lua_pushnil(L);
+        lua.lua_setfield(L, t, "base");
+        lua.lua_pushnumber(L, @floatFromInt(info.size));
+        lua.lua_setfield(L, t, "size");
+        lua.lua_pushnumber(L, @floatFromInt(info.readable_bytes));
+        lua.lua_setfield(L, t, "readableBytes");
+        lua.lua_pushboolean(L, if (info.fixed_elf) 1 else 0);
+        lua.lua_setfield(L, t, "fixedElf");
+        return 1;
+    }
+
+    const res = memory.elf.dumpRangeToBuffer(
+        allocator,
+        range.start,
+        range.end,
+        if (mod_path.len > 0) mod_path else null,
+        fix_elf,
+        from_disk,
+    ) catch |err| return pushDumpError(L, err);
+    defer allocator.free(res.data);
+
+    lua.lua_pushlstring(L, res.data.ptr, res.data.len);
+    lua.lua_createtable(L, 0, 6);
+    const t = lua.lua_gettop(L);
+    lua.lua_pushboolean(L, 1);
+    lua.lua_setfield(L, t, "ok");
+    lua.lua_pushlstring(L, mod_short.ptr, mod_short.len);
+    lua.lua_setfield(L, t, "module");
+    if (res.info.base != 0) _ = helpers.pushPtr(L, res.info.base) else lua.lua_pushnil(L);
+    lua.lua_setfield(L, t, "base");
+    lua.lua_pushnumber(L, @floatFromInt(res.info.size));
+    lua.lua_setfield(L, t, "size");
+    lua.lua_pushnumber(L, @floatFromInt(res.info.readable_bytes));
+    lua.lua_setfield(L, t, "readableBytes");
+    lua.lua_pushboolean(L, if (res.info.fixed_elf) 1 else 0);
+    lua.lua_setfield(L, t, "fixedElf");
+    return 2;
 }
 
 /// Native.base("libxxx.so", [offset])

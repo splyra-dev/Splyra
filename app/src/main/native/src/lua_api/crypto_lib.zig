@@ -2,6 +2,7 @@
 const std = @import("std");
 const lua = @import("../head/luajit.zig");
 const helpers = @import("helpers.zig");
+const flate_codec = @import("../core/flate_codec.zig");
 
 const allocator = std.heap.page_allocator;
 const HEX_CHARS = "0123456789abcdef";
@@ -456,8 +457,97 @@ fn l_aes_decrypt(L: ?*lua.lua_State) callconv(.c) c_int {
     };
 }
 
+fn pushFlateError(L: ?*lua.lua_State, prefix: []const u8, err: anyerror) c_int {
+    var buf: [160]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, "{s}: {s}\x00", .{ prefix, @errorName(err) }) catch "compression failed\x00";
+    lua.lua_pushnil(L);
+    lua.lua_pushstring(L, @ptrCast(msg.ptr));
+    return 2;
+}
+
+const DeflateOpts = struct {
+    explicit: ?bool = null,
+    level: i64 = 6,
+};
+
+fn parseDeflateOpts(L: ?*lua.lua_State, idx: c_int) DeflateOpts {
+    var out = DeflateOpts{};
+    if (lua.lua_gettop(L) < idx or lua.lua_isnil(L, idx)) return out;
+    if (lua.lua_type(L, idx) == lua.LUA_TBOOLEAN) {
+        out.explicit = lua.lua_toboolean(L, idx) != 0;
+        return out;
+    }
+    if (lua.lua_istable(L, idx)) {
+        lua.lua_getfield(L, idx, "raw");
+        if (!lua.lua_isnil(L, -1)) {
+            out.explicit = lua.lua_toboolean(L, -1) != 0;
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, idx, "level");
+        if (lua.lua_isnumber(L, -1) != 0) {
+            out.level = @intCast(lua.lua_tointeger(L, -1));
+        }
+        lua.lua_pop(L, 1);
+    } else if (lua.lua_isnumber(L, idx) != 0) {
+        out.level = @intCast(lua.lua_tointeger(L, idx));
+    }
+    return out;
+}
+
+fn l_gzip(L: ?*lua.lua_State) callconv(.c) c_int {
+    const data = checkLString(L, 1);
+    const level: i64 = if (lua.lua_gettop(L) >= 2 and !lua.lua_isnil(L, 2))
+        @intCast(lua.luaL_checkinteger(L, 2))
+    else
+        6;
+    const out = flate_codec.compressFlateAlloc(allocator, data, .gzip, level) catch |err| {
+        return pushFlateError(L, "Crypto.gzip failed", err);
+    };
+    defer allocator.free(out);
+    lua.lua_pushlstring(L, out.ptr, out.len);
+    return 1;
+}
+
+fn l_gunzip(L: ?*lua.lua_State) callconv(.c) c_int {
+    const data = checkLString(L, 1);
+    const out = flate_codec.decompressFlateAlloc(allocator, data, .gzip, flate_codec.DEFAULT_MAX_DECOMPRESS_BYTES) catch |err| {
+        return pushFlateError(L, "Crypto.gunzip failed", err);
+    };
+    defer allocator.free(out);
+    lua.lua_pushlstring(L, out.ptr, out.len);
+    return 1;
+}
+
+fn l_deflate(L: ?*lua.lua_State) callconv(.c) c_int {
+    const data = checkLString(L, 1);
+    const opts = parseDeflateOpts(L, 2);
+    const container: std.compress.flate.Container = if (opts.explicit == true) .raw else .zlib;
+    const out = flate_codec.compressFlateAlloc(allocator, data, container, opts.level) catch |err| {
+        return pushFlateError(L, "Crypto.deflate failed", err);
+    };
+    defer allocator.free(out);
+    lua.lua_pushlstring(L, out.ptr, out.len);
+    return 1;
+}
+
+fn l_inflate(L: ?*lua.lua_State) callconv(.c) c_int {
+    const data = checkLString(L, 1);
+    const opts = parseDeflateOpts(L, 2);
+    const out = if (opts.explicit) |raw|
+        flate_codec.decompressFlateAlloc(allocator, data, if (raw) .raw else .zlib, flate_codec.DEFAULT_MAX_DECOMPRESS_BYTES)
+    else
+        flate_codec.inflateAutoAlloc(allocator, data, flate_codec.DEFAULT_MAX_DECOMPRESS_BYTES);
+    const bytes = out catch |err| {
+        return pushFlateError(L, "Crypto.inflate failed", err);
+    };
+    defer allocator.free(bytes);
+    lua.lua_pushlstring(L, bytes.ptr, bytes.len);
+    return 1;
+}
+
 pub fn luaopen_crypto(L: ?*lua.lua_State) callconv(.c) c_int {
-    lua.lua_createtable(L, 0, 16);
+    lua.lua_createtable(L, 0, 24);
     const t = lua.lua_gettop(L);
 
     const reg = struct {
@@ -482,6 +572,10 @@ pub fn luaopen_crypto(L: ?*lua.lua_State) callconv(.c) c_int {
     reg.add(L, t, "randomBytes", l_random_bytes);
     reg.add(L, t, "aesEncrypt", l_aes_encrypt);
     reg.add(L, t, "aesDecrypt", l_aes_decrypt);
+    reg.add(L, t, "gzip", l_gzip);
+    reg.add(L, t, "gunzip", l_gunzip);
+    reg.add(L, t, "deflate", l_deflate);
+    reg.add(L, t, "inflate", l_inflate);
 
     return 1;
 }

@@ -146,6 +146,50 @@ end
 
 `chain:proceed()` 不传参 = 用原始参数；传参 = 改参：`chain:proceed(999)`。
 
+### 找活跃实例与跨 ClassLoader 找类
+
+只知道类名不够时（比如要读某个匿名内部类里 `val$rand` 这类字段），需要拿到**活着的实例**：
+
+```lua
+local Java = require("Java")
+local Dex  = require("Dex")
+
+-- 1. 先用 Dex 定位字段所属类（混淆名尤其有用）
+local f = Dex.findField({ name = "val$rand" })
+local owner = f.declaredClass.name        -- com.example.MainActivity$1
+
+-- 2. 扫堆拿活跃实例（默认含子类/接口实现类；subclasses=false 走精确匹配）
+local insts = Java.choose(owner, 10)
+for _, inst in ipairs(insts) do
+    Log.i("rand =", inst["val$rand"])     -- 字段名含 $ 必须用方括号
+end
+
+-- 3. 纯 Java 兜底（构造器 Hook + WeakReference，兼容任意 ROM/非调试进程）
+local tracker = Java.trackInstances(owner)
+local list = tracker:list()
+tracker:unhook()
+
+-- 4. 跨全部 ClassLoader 找类（脱壳/多开常见）
+local cls, loader = Java.tryUseAny("com.example.Something")  -- 找不到返回 nil；用 Java.useAny 则直接抛错
+local all = Java.enumerateClassLoaders()
+```
+
+`Java.choose` 支持 `onMatch(inst)`（返回 `"stop"` 或 `false` 提前中止）与 `onComplete(list)`；
+`JavaClass:choose(...)` 是等价的对象方法。字段名带 `$` 时写 `inst["name$"]`，点号语法会报 Lua 语法错。
+
+### 脚本热重载：`splyra watch` + Soft Reset
+
+改完脚本不用每次 `force-stop` 冷启动。在 PC 上开一个 watch，手机端保存即重载：
+
+```bash
+./splyra watch -p <pkg> -s hook.lua          # 或 -P ./my-mod
+# 编辑并保存 hook.lua → 自动 Soft Reset 清理旧 Hook/Patch/Overlay/定时器后重跑
+```
+
+脚本里也可直接用全局 `Splyra`：`Splyra.hooks()` 查活跃资源、`Splyra.unhookAll()`、
+`Splyra.reset()` 一键清理、`Splyra.onReset(fn)` 注册清理回调。REPL 里对应 `.hooks` /
+`.unhook all` / `.reset` / `.views` / `.cl` 快捷指令。
+
 ### Dex 静态检索（找混淆类名）
 
 0x1~0x5 这类小目标的类名是明文的，直接 `Java.use` 就够。遇到混淆/加固才需要 Dex：
@@ -163,6 +207,49 @@ end
 ```
 
 `Dex.cached` 是版本感知磁盘缓存：首次扫一遍落盘，后续命中直接还原对象且**完全不加载 libdexkit.so**。重复调试同一条件时强烈建议用它，否则每次冷启都要全量扫描。
+
+### 逆向辅助：压缩 / Protobuf / 内存 ELF 转储 / 动态 DEX 拦截
+
+```lua
+local Crypto = require("Crypto")
+local raw = assert(Crypto.gunzip(Crypto.gzip(data)))   -- RFC 1952，64MB 解压上限
+local z = Crypto.deflate(data)                        -- 默认 zlib；传 true 走 raw deflate
+
+local P = require("Protobuf")
+if P.isProtobuf(data) then
+    print(P.format(data))                             -- protoc --decode_raw 风格，无需 schema
+    local t = P.decodeRaw(data, { recursive = true, maxDepth = 8 })
+end
+
+local bytes = Native.dumpModule("libfoo.so")          -- 安全读 /proc/self/maps，自动修复 ELF 头
+Native.dumpModule("libfoo.so", "/data/data/<pkg>/files/dump.so")  -- 写应用私有目录（/data/local/tmp 通常无权限）
+
+local h = Dex.hookDynamicLoad(function(info)
+    print(info.kind, info.path, info.bufferCount)     -- ClassLoader / DexFile 动态加载
+    -- info.readBuffer(idx) / info.saveTo(dest) / info.openDex(opts)
+end)
+h:count(); h:unhook()
+```
+
+> Protobuf 的 bytes 字段会尝试识别 UTF-8 文本或严格递归的嵌套消息；`decodeRaw` 的 `asMap=true` 可返回去重键表。
+> `dumpModule` 写文件一定要写到**应用私有目录**（`/data/data/<pkg>/files/`），`/data/local/tmp` 属于沙箱外会报 `failed to open file`。
+
+### 屏幕上直接拾取控件：Ui Inspector
+
+```lua
+local Ui = require("Ui")
+Ui.trackViewCreation(true) -- 可选：采集后续新建控件的完整创建调用栈（默认关闭）
+local h = Ui.startInspector(function(info)
+    print("picked:", info.className, info.id, info.onClick)
+end)
+-- 拖动高亮控件，抬手弹出可拖拽的「精准控制」卡片（父/子/上一个/下一个导航），
+-- 点详情可看全量 px/dp/layoutRes/padding/margin/textColor 等属性、隐藏/移除/导出 PNG/查看调用堆栈
+Ui.isInspectorActive()   -- 同步就绪，立即返回 true/false
+Ui.stopInspector()       -- 或 h:stop()
+Ui.InspectorButton("拾取控件")
+```
+
+`Splyra.reset()` / `Ui.closeAll()` 会自动清理吸管。详见 `references/api.md` §9。
 
 ## 运行与查看日志
 

@@ -19,6 +19,12 @@ local Native = {}
 ---@return NativeModule|nil
 function Native.module(name) end
 
+--- 从内存（或磁盘 fromDisk=true）安全转储模块到文件或返回二进制串（默认自动修复 ELF 头部/PHDR）
+---@param nameOrModule string|NativeModule
+---@param outPathOrOpts? string|{path?: string, fixElf?: boolean, fromDisk?: boolean}
+---@return table|string|nil res_or_bytes, table|string|nil info_or_err
+function Native.dumpModule(nameOrModule, outPathOrOpts) end
+
 --- 枚举进程内已加载 ELF 模块
 ---@param filter? string 路径子串过滤
 ---@return NativeModule[]
@@ -457,6 +463,11 @@ function NativeModule:scan(pattern, mask) end
 ---@param filter? string
 ---@return {name: string, addr: NativePtr, [string]: any}[]
 function NativeModule:imports(filter) end
+
+--- 从内存（或磁盘 fromDisk=true）安全转储模块并自动重建 ELF 头部/PHDR
+---@param outPathOrOpts? string|{path?: string, fixElf?: boolean, fromDisk?: boolean}
+---@return table|string|nil res_or_bytes, table|string|nil info_or_err
+function NativeModule:dump(outPathOrOpts) end
 
 --- 枚举该模块在 /proc/self/maps 中的映射段
 ---@return {start: NativePtr, endAddr: NativePtr, size: integer, perms: string}[]
