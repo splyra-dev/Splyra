@@ -9,7 +9,6 @@ const TAG: [*:0]const u8 = "Splyra";
 /// 默认全局兼容抽象命名空间 Unix Socket（仅主进程尝试，防与其它 App 互抢或被抓端口）
 pub const ABSTRACT_SOCK_NAME = "splyra_repl";
 /// 按进程名隔离的抽象命名空间 Unix Socket 前缀：@splyra_ipc_<processName>
-/// 彻底关闭 TCP 27042 监听，避免 libanogs/ACE 等扫 27042 Frida 默认端口导致闪退
 pub const ABSTRACT_SOCK_PREFIX = "splyra_ipc_";
 /// 单次最大允许接收 2MB Lua 脚本
 const MAX_REQ_BYTES: usize = 2 * 1024 * 1024;

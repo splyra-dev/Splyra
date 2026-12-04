@@ -66,7 +66,7 @@
 | **包名智能匹配 (`-p`)** | `./splyra -p notes -s hook.lua` | 按「精确 → 末段 → 后缀 → 子串」匹配 LSPosed 作用域与已安装应用，`-p notes` 自动命中 `com.miui.notes` |
 | **三档推送 + 资源哈希跳过** | `./splyra -P ./my-mod [-b]` | `RemoteFile`（首选）➔ `Android/media`（免 Root 回退）➔ `/data/local/tmp`；按 `res.sha256` 跳过未变更大资源 |
 | **持久化管理 & 软暂停** | `./splyra scripts [list\|pause\|resume\|rm\|clear]` | 统一管控双通道持久化脚本；`pause` 保留 `.sly` 与资源缓存仅暂停启动注入，与 App「已部署」页实时同步 |
-| **隐蔽 Unix 域 REPL & JSON Eval** | `./splyra repl -p <pkg>` / `eval --json` | 仅监听 `@splyra_ipc_<processName>`（**彻底不占用 TCP `27042`** 避开端口检测）；`eval` 内置 2 亿条 VM 指令死循环看门狗 |
+| **隐蔽 Unix 域 REPL & JSON Eval** | `./splyra repl -p <pkg>` / `eval --json` | 使用按进程隔离的抽象域 Unix 套接字 `@splyra_ipc_<processName>`；`eval` 内置 2 亿条 VM 指令死循环看门狗 |
 | **免 Gradle 秒级打包独立 APK** | `./splyra build ./my-mod [--debug-sign --install]` | 自动改写 `:stub` 清单/图标/名称/作用域，未用到 `Dex` 自动裁剪 `libdexkit.so`，16KB 对齐并签名 |
 | **手机端应用内打包** | App → 项目 → **打包独立 APK** | 从 GitHub Releases 在线下载最新 `:stub` 模板（SHA-256 校验）或导入本地模板；设备端 `apksig` v1/v2/v3 签名 + 持久化自签证书；产物可直接安装 / 分享 / 另存为 |
 | **全链路诊断与持久日志** | `./splyra doctor -p <pkg>` / `logs show\|pull\|clean` | 一键自检 adb/luajit/su/LSPosed/ABI/IPC 链路，拉取或按保留份数清理 `.log` 会话日志 |

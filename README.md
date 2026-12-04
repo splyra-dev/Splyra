@@ -66,7 +66,7 @@ The single-file Python toolchain [splyra](splyra) (zero third-party pip dependen
 | **Smart `-p` Matching** | `./splyra -p notes -s hook.lua` | Resolves short keywords (`notes` → `com.miui.notes`) across LSPosed scope & installed packages |
 | **3-Tier Delivery + Hash Skip** | `./splyra -P ./my-mod [-b]` | Auto-cascades `RemoteFile` → `Android/media/<pkg>/.splyra` → `/data/local/tmp`; skips unchanged `res.sly` via SHA-256 |
 | **Deployment & Soft-Pause** | `./splyra scripts [list\|pause\|resume\|rm\|clear]` | Unified management across `RemoteFile` & `Android/media`; soft-pause skips auto-run without deleting cached `.sly` |
-| **Stealth IPC REPL & JSON Eval** | `./splyra repl -p <pkg>` / `eval --json` | Connects via abstract Unix socket `@splyra_ipc_<proc>` (no TCP `27042`); `eval` has a 200M-instruction loop watchdog |
+| **Stealth IPC REPL & JSON Eval** | `./splyra repl -p <pkg>` / `eval --json` | Connects via per-process abstract Unix socket `@splyra_ipc_<proc>`; `eval` has a 200M-instruction loop watchdog |
 | **Zero-Gradle Standalone APK** | `./splyra build ./my-mod [--debug-sign --install]` | Rewrites `:stub` AXML/manifest, auto-trims `libdexkit.so` if `Dex` is unused, 16KB-aligns & signs APK in seconds |
 | **On-device APK builder** | App → Projects → **Build standalone APK** | Downloads the latest `:stub` template from GitHub Releases (SHA-256 verified) or imports a local one; on-device `apksig` v1/v2/v3 signing with a persistent self-signed key; install / share / save the result |
 | **Diagnostics & Session Logs** | `./splyra doctor -p <pkg>` / `logs show\|pull\|clean` | Verifies adb/luajit/root/LSPosed/ABI/IPC health and pulls persisted `.log` session files |

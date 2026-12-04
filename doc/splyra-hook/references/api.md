@@ -110,7 +110,7 @@ end
 | `./splyra -p 0x8 -l debug.lua` | 推送脚本（首选 `RemoteFile` 流式直写 -> 自动回退 `Android/media/<pkg>/.splyra/` -> `/data/local/tmp`；可显式 `--media` 或 `--tmp`），强停并拉起目标 |
 | `./splyra -p 0x8 -l debug.lua -b` | 推送前先用宿主机 LuaJIT 编译为 `.luac`（启动更快）。**未指定 `--arch` 时自动按目标 ABI 选择 32/64 位**；显式 `--arch` 或预编译 `.luac` 的 FR2 头与目标 ABI 冲突时直接拒绝执行，`--force` 可跳过 |
 | `./splyra -p 0x8 -l debug.lua -r` | 触发 LSPosed API 102 **模块热重载**（不杀 App）。注意：这仅适用于**更新 Splyra 模块 APK 后**让新代码生效，不会重新执行 Lua 脚本；失败或框架返回 `UNSUPPORTED` 时退出码为 1。若要在不重启 App 的前提下执行新脚本，请用 `splyra eval -p <pkg> -f <script.lua>`，或去掉 `-r` 冷重启 |
-| `./splyra repl -p 0x8` | 通过按进程隔离的抽象域 Unix 套接字 `@splyra_ipc_<processName>` 连接交互式 LuaJIT REPL（无 `-p` 时回退主进程全局 `@splyra_repl`；彻底不监听 TCP `27042` 以避开反 Frida 端口检测） |
+| `./splyra repl -p 0x8` | 通过按进程隔离的抽象域 Unix 套接字 `@splyra_ipc_<processName>` 连接交互式 LuaJIT REPL（无 `-p` 时回退主进程全局 `@splyra_repl`） |
 | `./splyra repl -p <pkg> -l my_test.lua` | 推脚本、重启目标并进入交互式 REPL，同时实时滚动打印后台 Logcat |
 | `./splyra repl --no-log` | 进入 REPL 但关闭后台实时日志输出 |
 | `./splyra watch -p <pkg> -s hook.lua` / `-P <dir>` | **脚本保存自动热重载**：监听本地 `.lua` 或多文件项目目录，保存后自动执行 `Splyra.reloadScript` / `reloadProject`（先 Soft Reset 清理旧 Hook/Patch/Overlay/定时任务再重跑并重触发生命周期），全程免强杀重启 App；可选 `--no-log`、`--push`、`--interval` |
@@ -895,7 +895,19 @@ local cls = targets.userMgr:toJava()
 | `Dex.hookDynamicLoad([cb], [opts])` | 拦截 `DexClassLoader` / `PathClassLoader` / `InMemoryDexClassLoader` / `DexFile.loadDex`，回调 `cb(info)` 提供 `kind`/`loader`/`path`/`readBuffer(i)`/`saveTo(dest)`/`openDex()`；支持 `opts = { dumpDir, autoSetClassLoader, includePathClassLoader, includeDexFile }` |
 | `Dex.close()` / `Dex.closeAll()` | 关闭默认共享会话或全部活跃 `DexSession` |
 | `Dex.class(desc)` / `Dex.method(desc)` / `Dex.field(desc)` | 离线构造描述符对象（不开启 DexKit 会话、不加载 `.so`），可直接 `:toJava()`/`:hook()`。<br>格式示例：`Dex.class("com.x.Y")` 或 `"Lcom/x/Y;"`；`Dex.method("Lcom/x/Y;->flag(I)V")`（需完整方法描述符，传类描述符会报错）；`Dex.field("Lcom/x/Y;->count:I")` |
-| `Dex.find*` / `Dex.tryFind*` / `Dex.batchFind*` / `Dex.get*` | 基于默认共享会话的全局快捷入口（与 `DexSession` 同名方法等价） |
+| `Dex.findClasses(q)` / `d:findClasses(q, [mode])` | 查询全部匹配类（受默认上限或 `limit`/`offset` 约束）；`mode` 可选 `"all"` \| `"single"` \| `"try"` | `DexClass[]` |
+| `Dex.findClass(q)` / `d:findClass(q)` | 查询单个匹配类；找不到或未设 `optional` 时抛错 | `DexClass` |
+| `Dex.tryFindClass(q)` / `d:tryFindClass(q)` | 安全查询单个类，未找到返回 `nil` | `DexClass \| nil` |
+| `Dex.findMethods(q)` / `d:findMethods(q, [mode])` | 查询全部匹配方法（支持分页 `limit` / `offset`） | `DexMethod[]` |
+| `Dex.findMethod(q)` / `d:findMethod(q)` | 查询单个匹配方法；找不到时抛错 | `DexMethod` |
+| `Dex.tryFindMethod(q)` / `d:tryFindMethod(q)` | 安全查询单个方法，未找到返回 `nil` | `DexMethod \| nil` |
+| `Dex.findFields(q)` / `d:findFields(q, [mode])` | 查询全部匹配字段 | `DexField[]` |
+| `Dex.findField(q)` / `d:findField(q)` | 查询单个匹配字段；找不到时抛错 | `DexField` |
+| `Dex.tryFindField(q)` / `d:tryFindField(q)` | 安全查询单个字段，未找到返回 `nil` | `DexField \| nil` |
+| `Dex.batchFindClasses(q)` / `d:batchFindClasses(q)` | 单遍扫描按 `groups` 常量字符串分组检索类 | `table<string, DexClass[]>` |
+| `Dex.batchFindMethods(q)` / `d:batchFindMethods(q)` | 单遍扫描按 `groups` 常量字符串分组检索方法 | `table<string, DexMethod[]>` |
+| `Dex.getClass(c)` / `Dex.getMethod(m)` / `Dex.getField(f)` | 按 `JavaClass` / `Dex*` 或描述符从会话取对象（会话实例 `d:getClass` / `d:getMethod` / `d:getField` 等价） | `DexClass \| DexMethod \| DexField \| nil` |
+| `d:info()` / `d:dexCount()` / `d:close()` | 获取会话元信息（`{ dexCount, ... }`）、DEX 数量或关闭当前 `DexSession` | `table` / `integer` / `boolean` |
 
 ### 10.2 查询条件 DSL (`findClass` / `findMethod` / `findField` / `batchFind*`)
 

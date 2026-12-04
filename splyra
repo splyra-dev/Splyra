@@ -916,7 +916,7 @@ def discover_ipc_sockets():
 
 
 def send_lua_eval(port, lua_code, remote=None, read_timeout=60.0):
-    """通过 Unix 抽象域 Socket 发送 Lua 求值（不再使用 TCP 27042 以避开反 Frida 端口扫描）"""
+    """通过 Unix 抽象域 Socket 发送 Lua 求值"""
     try:
         return _send_once(port, lua_code, read_timeout=read_timeout)
     except (TimeoutError, socket.timeout):
