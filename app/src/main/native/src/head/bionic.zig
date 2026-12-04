@@ -108,3 +108,23 @@ pub extern fn getenv(name: [*:0]const u8) callconv(.c) ?[*:0]const u8;
 pub extern fn nanosleep(req: *const Timespec, rem: ?*Timespec) callconv(.c) c_int;
 pub extern fn clock_gettime(clk_id: c_int, tp: *Timespec) callconv(.c) c_int;
 pub extern fn __system_property_get(name: [*:0]const u8, value: [*]u8) callconv(.c) c_int;
+
+// ==================== POSIX Signals (Bionic sigaction / libsigchain) ====================
+pub const SIGSEGV: c_int = 11;
+pub const SA_SIGINFO: c_int = 0x00000004;
+pub const SA_ONSTACK: c_int = 0x08000000;
+
+pub const Sigaction = if (@sizeOf(usize) == 8) extern struct {
+    sa_flags: c_int = 0,
+    _pad: c_int = 0,
+    sa_action: ?*const anyopaque = null,
+    sa_mask: u64 = 0,
+    sa_restorer: ?*const anyopaque = null,
+} else extern struct {
+    sa_action: ?*const anyopaque = null,
+    sa_mask: u32 = 0,
+    sa_flags: c_int = 0,
+    sa_restorer: ?*const anyopaque = null,
+};
+
+pub extern fn sigaction(signum: c_int, act: ?*const Sigaction, oldact: ?*Sigaction) callconv(.c) c_int;

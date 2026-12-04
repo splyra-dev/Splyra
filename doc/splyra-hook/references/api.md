@@ -240,6 +240,8 @@ print(s)
 | `Native.attach(target, opts_or_fn, [guard_libc])` | 无签名 Frida 风格 Hook；`opts = { onEnter = fn(args, ctx), onLeave = fn(retval, ctx) }`，或直接传单个函数简写 `onEnter`。**原函数在全局 Lua 锁外执行**（支持 `arm64` / `x86_64`） | `HookHandle` |
 | `Native.attach(mod_name, sym, opts_or_fn, [guard_libc])` | 按模块名 + 符号名安装 `attach` | `HookHandle` |
 | `Native.gotHook(mod_name, sym, sig, fake, [guard_libc])` | 单模块 PLT/GOT Hook：仅改写目标模块自身的 `.got`/`.got.plt` 槽位，不修改目标函数 `.text` 代码段 | `HookHandle` |
+| `Native.hookJni(name, cbOrOptsOrSig, [fakeOrGuard], [guard])` | 一键 Hook `JNINativeInterface` 函数（如 `"FindClass"`、`"NewStringUTF"`）；同时支持 Attach（函数 / `{ onEnter, onLeave }`）与签名式（`sig, fake`）两种写法，默认开启防递归守卫 | `HookHandle` |
+| `Native.jniAddr(name)` / `Native.jniList([filter])` | 查询指定 JNI 函数表入口地址 / 按关键字枚举 `JNINativeInterface` 槽位 (`{ name, addr, index }`) | `Ptr \| table[]` |
 | `Native.hooks()` | 枚举当前所有活跃的 `"hook"` / `"attach"` / `"got"` 槽位（含 `type`, `slot`, `target`, `enabled` 等） | `table[]` |
 | `Native.call(target, sig, ...args)` | 单次主动调用原生函数；参数中若传入 `Ptr` 对象会自动转为 C 指针 | 原生返回值 |
 | `Native.call(mod_name, sym, sig, ...args)` | 按模块名 + 符号名直接调用原生函数 | 原生返回值 |
@@ -267,11 +269,13 @@ print(s)
   - `Native.nop(addr, [count=1]) -> MemoryPatch | nil`（立即应用对应架构 `NOP` 指令）
   - `Native.retBool(addr, [val=true]) -> MemoryPatch | nil`（立即应用返回 `true`/`false` 指令）
   - `Native.retInt(addr, val) -> MemoryPatch | nil`（立即应用返回整数指令；ARM32/Thumb 支持 `0..255`，ARM64 支持 32 位立即数）
-- **特征码扫描**：
+- **特征码扫描、ARM64 反汇编与内存监控**：
   - `Native.scan("libfoo.so", "FF 03 ?? D1")`：扫描模块内首个 IDA 风格特征码匹配 -> `Ptr | nil`
   - `Native.scan(ptr, size, "FF 03 ?? D1")`：扫描指定区间首个匹配 -> `Ptr | nil`
   - `Native.scanAll("libfoo.so", "FF 03 ?? D1")`：返回模块内全部匹配 -> `Ptr[]`
   - `Native.scanMask(ptr, size, bytes, mask)`：按字节串 + 掩码（如 `"\x48\x8b\x00\x10"`, `"xx?x"`）扫描 -> `Ptr | nil`
+  - `Native.disasm(addr, [countOrOpts])`（`ptr:disasm(...)`）：纯 Zig ARM64 反汇编；`opts = { count = 16, raw = false, annotate = true, stopAtRet = false, bytes = nil }`。默认输出带分支目标与符号注释的对齐文本；`raw = true` 返回 `{ addr, bytes, insn, mnemonic, operands, text, target, symbol }` 数组；传入 `bytes` 可离线反汇编任意二进制 ARM64 指令串
+  - `Native.watch(addr, [sizeOrOpts], [cb])`（`ptr:watch(...)`，**实验性**）：基于页保护 `mprotect` + `SIGSEGV` 的内存监控断点；`opts = { size = pointerSize, mode = "w"|"r"|"rw", once = false, maxHits = 0, callback }`。命中时回调 `cb({ addr, faultAddr, pc, lr, tid, hit, mode, resolved, insn })`，返回句柄支持 `:unhook()` / `:enable([bool])` / `:hits()` / `:rearm()`（自动拒绝代码页、栈邻近页与引擎内部页，共享页误触发达阈值自动熔断，并随 `Splyra.reset()` 自动还原页权限）
 
 ### 4.4 `Ptr` 对象
 
@@ -287,6 +291,7 @@ print(s)
   - `ptr:scan(size, pattern)`、`ptr:scanMask(size, bytes, mask)`
   - `ptr:hook(sig, fake, [guard])`、`ptr:attach(opts_or_fn, [guard])`
   - `ptr:call(sig, ...args)`、`ptr:fn(sig)`
+  - `ptr:disasm([countOrOpts])`、`ptr:watch([sizeOrOpts], [cb])`
   - `ptr:hex([len=64])`（等价于 `Log.hex(ptr, len)`）
 
 ### 4.5 `Module` 对象

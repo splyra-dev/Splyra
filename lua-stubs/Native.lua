@@ -124,6 +124,76 @@ function Native.fn(target, sig) end
 ---@return NativeHookHandle
 function Native.hookRegisterNatives(cb, opts) end
 
+--- 按函数名查询 JNINativeInterface 中的函数地址
+---@param name string 如 "FindClass"、"NewStringUTF"、"RegisterNatives"
+---@return NativePtr|nil
+function Native.jniAddr(name) end
+
+--- 枚举 JNINativeInterface 全部（或按子串过滤的）函数名与地址
+---@param filter? string
+---@return {name: string, addr: NativePtr, index: integer}[]
+function Native.jniList(filter) end
+
+--- Hook JNINativeInterface 中的指定 JNI 函数（默认启用防递归守卫，同时支持 attach 风格与签名 hook 风格）
+---@param name string 如 "FindClass" / "GetStringUTFChars"
+---@param cbOrOptsOrSig NativeAttachOpts|fun(args: NativeAttachArgs, ctx: NativeAttachCtx)|string
+---@param fakeOrGuard? boolean|fun(orig: function, ...): any
+---@param guard? boolean
+---@return NativeHookHandle
+function Native.hookJni(name, cbOrOptsOrSig, fakeOrGuard, guard) end
+
+--- ARM64 反汇编：默认返回带符号注释的多行文本；opts.raw = true 返回结构化指令表
+---@param addr NativePtr|integer|string|nil 当传入 opts.bytes 时可传 nil
+---@param countOrOpts? integer|{count?: integer, raw?: boolean, annotate?: boolean, stopAtRet?: boolean, bytes?: string}
+---@return string|NativeDisasmInsn[]|nil
+function Native.disasm(addr, countOrOpts) end
+
+---@class NativeDisasmInsn
+---@field addr NativePtr|number
+---@field bytes string
+---@field insn integer
+---@field mnemonic string
+---@field operands string
+---@field text string
+---@field target? NativePtr|number
+---@field symbol? string
+
+---@class NativeWatchEvent
+---@field addr NativePtr 监视起始地址
+---@field faultAddr NativePtr 实际触发访存地址
+---@field pc NativePtr 触发指令 PC
+---@field lr NativePtr 触发时刻 LR
+---@field tid integer 触发线程 TID
+---@field hit integer 命中序号（从 1 开始）
+---@field mode "w"|"r"|"rw"
+---@field resolved? ResolvedAddr PC 解析信息
+---@field insn? string ARM64 单条反汇编文本
+
+---@class NativeWatchHandle
+NativeWatchHandle = {}
+---@return boolean
+function NativeWatchHandle:unhook() end
+---@return boolean
+function NativeWatchHandle:stop() end
+---@param v? boolean
+---@return boolean
+function NativeWatchHandle:enable(v) end
+---@return boolean
+function NativeWatchHandle:isEnabled() end
+---@return boolean
+function NativeWatchHandle:isUnhooked() end
+---@return integer
+function NativeWatchHandle:hits() end
+---@return boolean
+function NativeWatchHandle:rearm() end
+
+--- 实验性：基于页保护（mprotect + SIGSEGV）的内存访问监控断点
+---@param addr NativePtr|integer|string
+---@param sizeOrOpts? integer|fun(ev: NativeWatchEvent)|{size?: integer, mode?: "w"|"r"|"rw", once?: boolean, maxHits?: integer, callback?: fun(ev: NativeWatchEvent)}
+---@param cb? fun(ev: NativeWatchEvent)
+---@return NativeWatchHandle
+function Native.watch(addr, sizeOrOpts, cb) end
+
 ---@class NativeRegisterEntry
 ---@field name string
 ---@field sig string
@@ -419,6 +489,17 @@ function NativePtr:nop(count) end
 ---@param prot string|integer
 ---@return boolean
 function NativePtr:protect(len, prot) end
+
+--- ARM64 反汇编当前指针指向代码
+---@param countOrOpts? integer|{count?: integer, raw?: boolean, annotate?: boolean, stopAtRet?: boolean, bytes?: string}
+---@return string|NativeDisasmInsn[]|nil
+function NativePtr:disasm(countOrOpts) end
+
+--- 实验性：监视当前指针所在内存地址的读写/写入访问
+---@param sizeOrOpts? integer|fun(ev: NativeWatchEvent)|{size?: integer, mode?: "w"|"r"|"rw", once?: boolean, maxHits?: integer, callback?: fun(ev: NativeWatchEvent)}
+---@param cb? fun(ev: NativeWatchEvent)
+---@return NativeWatchHandle
+function NativePtr:watch(sizeOrOpts, cb) end
 
 ---@class NativeMemoryPatch
 NativeMemoryPatch = {}

@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const lua = @import("../head/luajit.zig");
 const module_registry = @import("../runtime/module_registry.zig");
+const arm64_disasm = @import("../core/arm64_disasm.zig");
 const memory = @import("../memory/mod.zig");
 const helpers = @import("helpers.zig");
 
@@ -54,6 +55,7 @@ pub fn registerIntoTable(L: ?*lua.lua_State, t: c_int) void {
         .{ .name = "scan", .func = l_scan },
         .{ .name = "scanAll", .func = l_scan_all },
         .{ .name = "scanMask", .func = l_scan_mask },
+        .{ .name = "disasm", .func = l_disasm },
     };
 
     for (funcs) |entry| {
@@ -110,6 +112,7 @@ fn ensurePtrMetatable(L: ?*lua.lua_State) void {
             .{ .name = "retInt", .func = l_ret_int },
             .{ .name = "scan", .func = l_scan },
             .{ .name = "scanMask", .func = l_scan_mask },
+            .{ .name = "disasm", .func = l_disasm },
         };
         for (methods) |m| {
             lua.lua_pushcfunction(L, m.func);
@@ -1299,4 +1302,191 @@ fn l_scan_mask(L: ?*lua.lua_State) callconv(.c) c_int {
         return 1;
     };
     return helpers.pushPtr(L, found);
+}
+
+/// Native.disasm(addr, [countOrOpts]) / ptr:disasm([countOrOpts])
+fn l_disasm(L: ?*lua.lua_State) callconv(.c) c_int {
+    var count: usize = 16;
+    var raw_mode = false;
+    var annotate = true;
+    var stop_at_ret = false;
+    var explicit_bytes: ?[]const u8 = null;
+
+    if (lua.lua_gettop(L) >= 2 and !lua.lua_isnil(L, 2)) {
+        if (lua.lua_isnumber(L, 2) != 0) {
+            const c = lua.lua_tointeger(L, 2);
+            if (c >= 1) count = @min(@as(usize, @intCast(c)), 512);
+        } else if (lua.lua_istable(L, 2)) {
+            lua.lua_getfield(L, 2, "count");
+            if (lua.lua_isnumber(L, -1) != 0) {
+                const c = lua.lua_tointeger(L, -1);
+                if (c >= 1) count = @min(@as(usize, @intCast(c)), 512);
+            }
+            lua.lua_pop(L, 1);
+
+            lua.lua_getfield(L, 2, "raw");
+            if (!lua.lua_isnil(L, -1)) raw_mode = lua.lua_toboolean(L, -1) != 0;
+            lua.lua_pop(L, 1);
+
+            lua.lua_getfield(L, 2, "annotate");
+            if (!lua.lua_isnil(L, -1)) annotate = lua.lua_toboolean(L, -1) != 0;
+            lua.lua_pop(L, 1);
+
+            lua.lua_getfield(L, 2, "stopAtRet");
+            if (!lua.lua_isnil(L, -1)) stop_at_ret = lua.lua_toboolean(L, -1) != 0;
+            lua.lua_pop(L, 1);
+
+            lua.lua_getfield(L, 2, "bytes");
+            if (lua.lua_isstring(L, -1) != 0) {
+                var blen: usize = 0;
+                const bptr = lua.lua_tolstring(L, -1, &blen);
+                if (bptr != null and blen > 0) explicit_bytes = bptr[0..blen];
+            }
+            lua.lua_pop(L, 1);
+        } else {
+            return lua.luaL_error(L, "usage: Native.disasm(addr, [countOrOpts])");
+        }
+    }
+
+    const base_addr: u64 = if (explicit_bytes != null and lua.lua_isnoneornil(L, 1))
+        0
+    else blk: {
+        const a = helpers.checkAddr(L, 1) orelse {
+            lua.lua_pushnil(L);
+            return 1;
+        };
+        break :blk @intCast(a);
+    };
+
+    if (explicit_bytes == null and builtin.cpu.arch != .aarch64) {
+        return lua.luaL_error(L, "Native.disasm live memory mode currently supports arm64 only (pass opts.bytes for offline ARM64 bytes)");
+    }
+
+    const allocator = std.heap.page_allocator;
+    if (raw_mode) {
+        lua.lua_createtable(L, 0, 0);
+        const arr_idx = lua.lua_gettop(L);
+        var out_idx: c_int = 1;
+
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            const cur_addr = base_addr +% @as(u64, i * 4);
+            var raw4: [4]u8 = undefined;
+            if (explicit_bytes) |bs| {
+                const off = i * 4;
+                if (off + 4 > bs.len) break;
+                raw4 = bs[off..][0..4].*;
+            } else {
+                if (!memory.io.readBytesSafe(@intCast(cur_addr), &raw4)) break;
+            }
+
+            const insn = std.mem.readInt(u32, &raw4, .little);
+            const dec = arm64_disasm.decode(cur_addr, insn);
+            var text_buf: [128]u8 = undefined;
+            const text = dec.formatText(&text_buf);
+
+            var hex_buf: [8]u8 = undefined;
+            const hex_str = std.fmt.bufPrint(&hex_buf, "{x:0>8}", .{insn}) catch "00000000";
+
+            lua.lua_createtable(L, 0, 8);
+            const row = lua.lua_gettop(L);
+            if (@sizeOf(usize) == 8) {
+                _ = helpers.pushPtr(L, @intCast(cur_addr));
+            } else {
+                lua.lua_pushnumber(L, @floatFromInt(cur_addr));
+            }
+            lua.lua_setfield(L, row, "addr");
+
+            lua.lua_pushlstring(L, hex_str.ptr, hex_str.len);
+            lua.lua_setfield(L, row, "bytes");
+
+            lua.lua_pushnumber(L, @floatFromInt(insn));
+            lua.lua_setfield(L, row, "insn");
+
+            lua.lua_pushlstring(L, dec.mnemonic().ptr, dec.mnemonic().len);
+            lua.lua_setfield(L, row, "mnemonic");
+
+            lua.lua_pushlstring(L, dec.operands().ptr, dec.operands().len);
+            lua.lua_setfield(L, row, "operands");
+
+            lua.lua_pushlstring(L, text.ptr, text.len);
+            lua.lua_setfield(L, row, "text");
+
+            if (dec.branch_target) |bt| {
+                if (@sizeOf(usize) == 8) {
+                    _ = helpers.pushPtr(L, @intCast(bt));
+                } else {
+                    lua.lua_pushnumber(L, @floatFromInt(bt));
+                }
+                lua.lua_setfield(L, row, "target");
+
+                if (annotate and explicit_bytes == null and bt <= std.math.maxInt(usize)) {
+                    var abuf: [256]u8 = undefined;
+                    if (helpers.formatAddrAnnotation(@intCast(bt), &abuf)) |sym| {
+                        lua.lua_pushlstring(L, sym.ptr, sym.len);
+                        lua.lua_setfield(L, row, "symbol");
+                    }
+                }
+            }
+
+            lua.lua_rawseti(L, arr_idx, out_idx);
+            out_idx += 1;
+            if (stop_at_ret and dec.is_ret) break;
+        }
+        return 1;
+    }
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+
+    var decoded_any = false;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const cur_addr = base_addr +% @as(u64, i * 4);
+        var raw4: [4]u8 = undefined;
+        if (explicit_bytes) |bs| {
+            const off = i * 4;
+            if (off + 4 > bs.len) break;
+            raw4 = bs[off..][0..4].*;
+        } else {
+            if (!memory.io.readBytesSafe(@intCast(cur_addr), &raw4)) break;
+        }
+
+        const insn = std.mem.readInt(u32, &raw4, .little);
+        const dec = arm64_disasm.decode(cur_addr, insn);
+        var text_buf: [128]u8 = undefined;
+        const text = dec.formatText(&text_buf);
+
+        if (decoded_any) {
+            aw.writer.writeByte('\n') catch return lua.luaL_error(L, "out of memory");
+        }
+        decoded_any = true;
+
+        var sym_buf: [256]u8 = undefined;
+        const sym_opt: ?[]const u8 = if (annotate and explicit_bytes == null) blk: {
+            if (dec.branch_target) |bt| {
+                if (bt <= std.math.maxInt(usize)) {
+                    break :blk helpers.formatAddrAnnotation(@intCast(bt), &sym_buf);
+                }
+            }
+            break :blk null;
+        } else null;
+
+        if (sym_opt) |sym| {
+            aw.writer.print("0x{x:0>12}:  {x:0>8}  {s:<32} ; {s}", .{ cur_addr, insn, text, sym }) catch return lua.luaL_error(L, "out of memory");
+        } else {
+            aw.writer.print("0x{x:0>12}:  {x:0>8}  {s}", .{ cur_addr, insn, text }) catch return lua.luaL_error(L, "out of memory");
+        }
+
+        if (stop_at_ret and dec.is_ret) break;
+    }
+
+    if (!decoded_any) {
+        lua.lua_pushnil(L);
+        return 1;
+    }
+
+    const out_bytes = aw.written();
+    lua.lua_pushlstring(L, out_bytes.ptr, out_bytes.len);
+    return 1;
 }

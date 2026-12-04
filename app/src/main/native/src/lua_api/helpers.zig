@@ -166,6 +166,52 @@ fn basenameSlice(path: []const u8) []const u8 {
     return path;
 }
 
+/// 解析目标地址的模块与符号简短标注（如 `libc.so!malloc+0x10` 或 `libtarget.so+0x1234`），未命中返回 null
+pub fn formatAddrAnnotation(addr: usize, out_buf: []u8) ?[]const u8 {
+    if (addr == 0) return null;
+    var mod_name: []const u8 = "";
+    var base: usize = 0;
+    var sym_name: []const u8 = "";
+    var sym_off: usize = 0;
+
+    var dl_info: bionic.DlInfo = .{};
+    if (bionic.dladdr(@ptrFromInt(addr), &dl_info) != 0) {
+        if (dl_info.dli_fname) |cf| mod_name = basenameSlice(std.mem.span(cf));
+        if (dl_info.dli_fbase) |fb| base = @intFromPtr(fb);
+        if (dl_info.dli_sname) |cs| {
+            sym_name = std.mem.span(cs);
+            if (dl_info.dli_saddr) |sa| {
+                const saddr = @intFromPtr(sa);
+                if (addr >= saddr) sym_off = addr - saddr;
+            }
+        }
+    }
+    if (mod_name.len == 0) {
+        if (memory.maps.findMapByAddress(addr)) |m| {
+            const p = m.pathname();
+            if (p.len > 0) mod_name = basenameSlice(p);
+            base = m.start;
+        }
+    }
+
+    if (mod_name.len > 0 and sym_name.len > 0) {
+        return if (sym_off > 0)
+            std.fmt.bufPrint(out_buf, "{s}!{s}+0x{x}", .{ mod_name, sym_name, sym_off }) catch null
+        else
+            std.fmt.bufPrint(out_buf, "{s}!{s}", .{ mod_name, sym_name }) catch null;
+    }
+    if (sym_name.len > 0) {
+        return if (sym_off > 0)
+            std.fmt.bufPrint(out_buf, "{s}+0x{x}", .{ sym_name, sym_off }) catch null
+        else
+            std.fmt.bufPrint(out_buf, "{s}", .{sym_name}) catch null;
+    }
+    if (mod_name.len > 0 and base != 0 and addr >= base) {
+        return std.fmt.bufPrint(out_buf, "{s}+0x{x}", .{ mod_name, addr - base }) catch null;
+    }
+    return null;
+}
+
 /// 解析任意代码地址对应的模块名、偏移与符号名（dladdr + /proc/self/maps 兜底）
 pub fn pushResolvedAddrTable(L: ?*lua.lua_State, addr: usize) c_int {
     ensureResolvedMetatable(L);

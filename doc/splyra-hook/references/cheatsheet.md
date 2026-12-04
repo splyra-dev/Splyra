@@ -452,3 +452,25 @@ Ui.InspectorButton("拾取控件")        -- 应用内放置一个启动按钮
 ```
 
 `Splyra.reset()` / `Ui.closeAll()` 会自动清理吸管。
+
+## Native JNI / ARM64 反汇编 / 内存断点
+
+```lua
+local Native = require("Native")
+Native.jniList("String")                         -- 枚举 JNINativeInterface 槽位
+local jaddr = Native.jniAddr("FindClass")        -- 获取 JNI 函数指针
+local jh = Native.hookJni("FindClass", function(args) Log.i("FindClass:", args:cstr(1)) end)
+print(Native.disasm(addr, { count = 24, stopAtRet = true }))  -- ARM64 反汇编 + dladdr 符号注释
+local wh = Native.watch(dataPtr, { size = 4, mode = "w" }, function(ev)
+    print(string.format("hit#%d pc=%s (%s)", ev.hit, tostring(ev.pc), ev.insn or ""))
+end)
+wh:hits(); wh:unhook()
+
+-- ffi 分配的可写内存：用 cast 转指针，直接 Native.ptr(buf) 会报 invalid pointer/address
+local ffi = require("ffi")
+local buf = ffi.new("uint32_t[4]")
+local w = require("Native").ptr(ffi.cast("void*", buf)):watch({ size = 4, mode = "w", once = true },
+  function(ev) print(ev.hit, ev.pc, ev.insn) end)
+buf[0] = 0x12345678   -- 触发 hits=1，回调给出 insn=str w6,[x0]
+w:unhook()
+```

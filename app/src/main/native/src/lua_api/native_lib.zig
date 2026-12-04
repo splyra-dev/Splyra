@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const lua = @import("../head/luajit.zig");
 const lsp = @import("../head/lsposed.zig");
 const bionic = @import("../head/bionic.zig");
@@ -9,6 +10,8 @@ const module_registry = @import("../runtime/module_registry.zig");
 const hook_manager = @import("../runtime/hook_manager.zig");
 const hook_trampoline = @import("../runtime/hook_trampoline.zig");
 const attach_trampoline = @import("../runtime/attach_trampoline.zig");
+const watchpoint = @import("../runtime/watchpoint.zig");
+const arm64_disasm = @import("../core/arm64_disasm.zig");
 const memory = @import("../memory/mod.zig");
 const helpers = @import("helpers.zig");
 const memory_lib = @import("memory_lib.zig");
@@ -36,11 +39,14 @@ fn attachMethodToMetatable(L: ?*lua.lua_State, mt_name: [*:0]const u8, method_na
     lua.lua_pop(L, 1);
 }
 
+const WATCH_MT_NAME: [*:0]const u8 = "Splyra.WatchHandle";
+
 /// 注册 require("Native") 模块（已合并 Memory 相关能力）
 pub fn register(L: ?*lua.lua_State) void {
     hook_manager.push_module_fn = pushModuleAdapter;
     attach_trampoline.enter_handler_fn = onAttachEnterLua;
     attach_trampoline.leave_handler_fn = onAttachLeaveLua;
+    watchpoint.setDispatcherHandler(onWatchDispatchLua);
     helpers.preloadModule(L, "Native", luaopen_native);
 }
 
@@ -48,8 +54,9 @@ pub fn register(L: ?*lua.lua_State) void {
 pub fn luaopen_native(L: ?*lua.lua_State) callconv(.c) c_int {
     ensureHookMetatable(L);
     ensureAttachMetatables(L);
+    ensureWatchMetatable(L);
 
-    lua.lua_createtable(L, 0, 48);
+    lua.lua_createtable(L, 0, 52);
     const t_idx = lua.lua_gettop(L);
     lua.lua_pushcfunction(L, l_hook);
     lua.lua_setfield(L, t_idx, "hook");
@@ -77,16 +84,25 @@ pub fn luaopen_native(L: ?*lua.lua_State) callconv(.c) c_int {
     lua.lua_setfield(L, t_idx, "_clearOnLoad");
     lua.lua_pushcfunction(L, l_hook_register_natives);
     lua.lua_setfield(L, t_idx, "hookRegisterNatives");
+    lua.lua_pushcfunction(L, l_jni_addr);
+    lua.lua_setfield(L, t_idx, "jniAddr");
+    lua.lua_pushcfunction(L, l_jni_list);
+    lua.lua_setfield(L, t_idx, "jniList");
+    lua.lua_pushcfunction(L, l_hook_jni);
+    lua.lua_setfield(L, t_idx, "hookJni");
+    lua.lua_pushcfunction(L, l_watch);
+    lua.lua_setfield(L, t_idx, "watch");
 
     // 合并 KittyMemory / ELF / 指针 / 扫描 / 补丁 / Module 能力到 Native 表
     memory_lib.registerIntoTable(L, t_idx);
 
-    // 为 Ptr 和 Module 对象挂载 :hook / :attach / :call / :fn / :hex 与 :gotHook 方法
+    // 为 Ptr 和 Module 对象挂载 :hook / :attach / :call / :fn / :hex / :watch 与 :gotHook 方法
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "hook", l_hook);
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "attach", l_attach);
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "call", l_call);
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "fn", l_fn);
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "hex", log_lib.l_hex);
+    attachMethodToMetatable(L, helpers.PTR_MT_NAME, "watch", l_watch);
     attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "hook", l_mod_hook);
     attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "attach", l_mod_attach);
     attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "gotHook", l_mod_got_hook);
@@ -738,13 +754,25 @@ fn installHook(
     fake_idx: c_int,
     guard_idx: c_int,
 ) c_int {
+    return installHookWithOpts(L, target, sig_idx, fake_idx, guard_idx, null, null);
+}
+
+fn installHookWithOpts(
+    L: ?*lua.lua_State,
+    target: *anyopaque,
+    sig_idx: c_int,
+    fake_idx: c_int,
+    guard_idx: c_int,
+    default_guard_override: ?bool,
+    label_opt: ?[]const u8,
+) c_int {
     _ = lua.luaL_checklstring(L, sig_idx, null);
     lua.luaL_checktype(L, fake_idx, lua.LUA_TFUNCTION);
 
     const use_libc_guard = if (lua.lua_gettop(L) >= guard_idx and !lua.lua_isnil(L, guard_idx))
         lua.lua_toboolean(L, guard_idx) != 0
     else
-        isLibcTarget(@intFromPtr(target));
+        (default_guard_override orelse isLibcTarget(@intFromPtr(target)));
 
     const hook_func = lsp.hook_func orelse {
         log.e(TAG, "[Native.hook] failed: lsp.hook_func is not initialized", .{});
@@ -867,7 +895,7 @@ fn installHook(
     _ = lua.luaL_getmetatable(L, HOOK_MT_NAME);
     _ = lua.lua_setmetatable(L, -2);
     var tbuf: [24]u8 = undefined;
-    const tlabel = std.fmt.bufPrint(&tbuf, "0x{x}", .{@intFromPtr(target)}) catch "0x0";
+    const tlabel = label_opt orelse (std.fmt.bufPrint(&tbuf, "0x{x}", .{@intFromPtr(target)}) catch "0x0");
     helpers.registerSessionResource(L, "native_hook", -1, tlabel);
     return 1;
 }
@@ -1388,6 +1416,17 @@ fn installAttach(
     opts_idx: c_int,
     guard_idx: c_int,
 ) c_int {
+    return installAttachWithOpts(L, target, opts_idx, guard_idx, null, null);
+}
+
+fn installAttachWithOpts(
+    L: ?*lua.lua_State,
+    target: *anyopaque,
+    opts_idx: c_int,
+    guard_idx: c_int,
+    default_guard_override: ?bool,
+    label_opt: ?[]const u8,
+) c_int {
     if (!attach_trampoline.supported) {
         return lua.luaL_error(L, "Native.attach currently supports arm64 and x86_64 only");
     }
@@ -1434,7 +1473,7 @@ fn installAttach(
     const use_libc_guard = if (lua.lua_gettop(L) >= guard_idx and !lua.lua_isnil(L, guard_idx))
         lua.lua_toboolean(L, guard_idx) != 0
     else
-        isLibcTarget(@intFromPtr(target));
+        (default_guard_override orelse isLibcTarget(@intFromPtr(target)));
 
     const hook_func = lsp.hook_func orelse {
         log.e(TAG, "[Native.hook] failed: lsp.hook_func is not initialized", .{});
@@ -1497,7 +1536,7 @@ fn installAttach(
     _ = lua.luaL_getmetatable(L, HOOK_MT_NAME);
     _ = lua.lua_setmetatable(L, -2);
     var tbuf: [24]u8 = undefined;
-    const tlabel = std.fmt.bufPrint(&tbuf, "0x{x}", .{@intFromPtr(target)}) catch "0x0";
+    const tlabel = label_opt orelse (std.fmt.bufPrint(&tbuf, "0x{x}", .{@intFromPtr(target)}) catch "0x0");
     helpers.registerSessionResource(L, "native_attach", -1, tlabel);
     return 1;
 }
@@ -1776,6 +1815,7 @@ fn l_hooks(L: ?*lua.lua_State) callconv(.c) c_int {
 
 const RegisterNativesFn = *const fn ([*c]jni.JNIEnv, jni.jclass, [*c]const jni.JNINativeMethod, jni.jint) callconv(.c) jni.jint;
 
+var g_jni_functions: ?*const jni.struct_JNINativeInterface = null;
 var g_jni_register_natives_ptr: ?*const anyopaque = null;
 var g_orig_register_natives: ?RegisterNativesFn = null;
 var g_reg_natives_hooked: bool = false;
@@ -1789,10 +1829,103 @@ var g_reg_natives_gen: u64 = 0;
 threadlocal var tl_in_reg_natives: bool = false;
 
 pub fn initJniRegisterNatives(env: [*c]jni.JNIEnv) void {
-    if (g_jni_register_natives_ptr != null or env == null) return;
+    if (env == null) return;
+    if (g_jni_functions == null) {
+        g_jni_functions = env.*;
+    }
+    if (g_jni_register_natives_ptr != null) return;
     if (env.*.*.RegisterNatives) |fn_ptr| {
         g_jni_register_natives_ptr = @ptrCast(fn_ptr);
     }
+}
+
+fn resolveJniFuncByName(name: []const u8) ?*anyopaque {
+    const tbl = g_jni_functions orelse return null;
+    inline for (@typeInfo(jni.struct_JNINativeInterface).@"struct".field_names) |fname| {
+        if (!std.mem.startsWith(u8, fname, "reserved")) {
+            if (std.mem.eql(u8, name, fname)) {
+                if (@field(tbl.*, fname)) |fp| {
+                    return @constCast(@ptrCast(fp));
+                }
+                return null;
+            }
+        }
+    }
+    return null;
+}
+
+/// Native.jniAddr(name) -> Ptr | nil
+fn l_jni_addr(L: ?*lua.lua_State) callconv(.c) c_int {
+    var nlen: usize = 0;
+    const nptr = lua.luaL_checklstring(L, 1, &nlen);
+    const name = nptr[0..nlen];
+    if (g_jni_functions == null) {
+        lua.lua_pushnil(L);
+        return 1;
+    }
+    const target = resolveJniFuncByName(name) orelse {
+        lua.lua_pushnil(L);
+        return 1;
+    };
+    return helpers.pushPtr(L, @intFromPtr(target));
+}
+
+/// Native.jniList([filter]) -> { { name, addr, index }, ... }
+fn l_jni_list(L: ?*lua.lua_State) callconv(.c) c_int {
+    var filter: ?[]const u8 = null;
+    if (!lua.lua_isnoneornil(L, 1)) {
+        var flen: usize = 0;
+        const fptr = lua.luaL_checklstring(L, 1, &flen);
+        if (flen > 0) filter = fptr[0..flen];
+    }
+
+    lua.lua_createtable(L, 0, 0);
+    const arr_idx = lua.lua_gettop(L);
+    const tbl = g_jni_functions orelse return 1;
+
+    var out_idx: c_int = 1;
+    inline for (@typeInfo(jni.struct_JNINativeInterface).@"struct".field_names, 0..) |fname, slot| {
+        if (!std.mem.startsWith(u8, fname, "reserved")) {
+            const matched = if (filter) |flt| std.mem.indexOf(u8, fname, flt) != null else true;
+            if (matched) {
+                if (@field(tbl.*, fname)) |fp| {
+                    const addr = @intFromPtr(@as(*const anyopaque, @ptrCast(fp)));
+                    lua.lua_createtable(L, 0, 3);
+                    const row = lua.lua_gettop(L);
+                    lua.lua_pushlstring(L, fname.ptr, fname.len);
+                    lua.lua_setfield(L, row, "name");
+                    _ = helpers.pushPtr(L, addr);
+                    lua.lua_setfield(L, row, "addr");
+                    lua.lua_pushinteger(L, @intCast(slot));
+                    lua.lua_setfield(L, row, "index");
+                    lua.lua_rawseti(L, arr_idx, out_idx);
+                    out_idx += 1;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+/// Native.hookJni(name, cbOrOptsOrSig, [fakeOrGuard], [guard]) -> HookHandle
+fn l_hook_jni(L: ?*lua.lua_State) callconv(.c) c_int {
+    if (g_jni_functions == null) {
+        return lua.luaL_error(L, "JNIEnv function table is not initialized yet");
+    }
+    var nlen: usize = 0;
+    const nptr = lua.luaL_checklstring(L, 1, &nlen);
+    const name = nptr[0..nlen];
+    const target = resolveJniFuncByName(name) orelse {
+        return lua.luaL_error(L, "unknown or null JNINativeInterface function: %s", nptr);
+    };
+
+    var label_buf: [96]u8 = undefined;
+    const label = std.fmt.bufPrint(&label_buf, "jni:{s}", .{name}) catch name;
+
+    if (lua.lua_type(L, 2) == lua.LUA_TSTRING) {
+        return installHookWithOpts(L, target, 2, 3, 4, true, label);
+    }
+    return installAttachWithOpts(L, target, 2, 3, true, label);
 }
 
 fn readJniClassName(env: [*c]jni.JNIEnv, clazz: jni.jclass, buf: *[256]u8) []const u8 {
@@ -2082,5 +2215,281 @@ fn l_hook_register_natives(L: ?*lua.lua_State) callconv(.c) c_int {
     lua.lua_pushcfunction(L, l_reg_natives_is_unhooked);
     lua.lua_setfield(L, h, "isUnhooked");
     helpers.registerSessionResource(L, "native_regnatives", h, if (filter_slice.len > 0) filter_slice else "RegisterNatives");
+    return 1;
+}
+
+// ==================== 实验性内存页断点 Native.watch / ptr:watch ====================
+
+const WatchHandleUd = struct {
+    slot: usize,
+};
+
+fn checkWatchHandle(L: ?*lua.lua_State, idx: c_int) ?*WatchHandleUd {
+    const raw = lua.luaL_checkudata(L, idx, WATCH_MT_NAME) orelse return null;
+    return @ptrCast(@alignCast(raw));
+}
+
+fn l_watch_unhook(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkWatchHandle(L, 1) orelse {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    const ok = watchpoint.removeWatch(ud.slot, L);
+    lua.lua_pushboolean(L, if (ok) 1 else 0);
+    return 1;
+}
+
+fn l_watch_enable(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkWatchHandle(L, 1) orelse {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    if (lua.lua_gettop(L) < 2 or lua.lua_isnil(L, 2)) {
+        lua.lua_pushboolean(L, if (watchpoint.isWatchActive(ud.slot)) 1 else 0);
+        return 1;
+    }
+    const en = lua.lua_toboolean(L, 2) != 0;
+    lua.lua_pushboolean(L, if (watchpoint.setWatchEnabled(ud.slot, en)) 1 else 0);
+    return 1;
+}
+
+fn l_watch_is_enabled(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkWatchHandle(L, 1) orelse {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    lua.lua_pushboolean(L, if (watchpoint.isWatchActive(ud.slot)) 1 else 0);
+    return 1;
+}
+
+fn l_watch_is_unhooked(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkWatchHandle(L, 1) orelse {
+        lua.lua_pushboolean(L, 1);
+        return 1;
+    };
+    lua.lua_pushboolean(L, if (watchpoint.isWatchRemoved(ud.slot)) 1 else 0);
+    return 1;
+}
+
+fn l_watch_hits(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkWatchHandle(L, 1) orelse {
+        lua.lua_pushinteger(L, 0);
+        return 1;
+    };
+    lua.lua_pushinteger(L, @intCast(watchpoint.watchHits(ud.slot)));
+    return 1;
+}
+
+fn l_watch_rearm(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ud = checkWatchHandle(L, 1) orelse {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    lua.lua_pushboolean(L, if (watchpoint.rearmWatch(ud.slot)) 1 else 0);
+    return 1;
+}
+
+fn ensureWatchMetatable(L: ?*lua.lua_State) void {
+    if (lua.luaL_newmetatable(L, WATCH_MT_NAME) != 0) {
+        const mt = lua.lua_gettop(L);
+        lua.lua_createtable(L, 0, 8);
+        const idx = lua.lua_gettop(L);
+        lua.lua_pushcfunction(L, l_watch_unhook);
+        lua.lua_setfield(L, idx, "unhook");
+        lua.lua_pushcfunction(L, l_watch_unhook);
+        lua.lua_setfield(L, idx, "stop");
+        lua.lua_pushcfunction(L, l_watch_enable);
+        lua.lua_setfield(L, idx, "enable");
+        lua.lua_pushcfunction(L, l_watch_is_enabled);
+        lua.lua_setfield(L, idx, "isEnabled");
+        lua.lua_pushcfunction(L, l_watch_is_unhooked);
+        lua.lua_setfield(L, idx, "isUnhooked");
+        lua.lua_pushcfunction(L, l_watch_hits);
+        lua.lua_setfield(L, idx, "hits");
+        lua.lua_pushcfunction(L, l_watch_rearm);
+        lua.lua_setfield(L, idx, "rearm");
+        lua.lua_setfield(L, mt, "__index");
+    }
+    lua.lua_pop(L, 1);
+}
+
+fn onWatchDispatchLua(ev: watchpoint.WatchEvent, cb_ref: c_int) void {
+    if (cb_ref == lua.LUA_NOREF) {
+        var abuf: [256]u8 = undefined;
+        const pc_sym = helpers.formatAddrAnnotation(ev.pc, &abuf) orelse "unknown";
+        log.i(TAG, "[Native.watch] hit #{d} mode={s} tid={d} fault=0x{x} pc=0x{x} ({s})", .{
+            ev.hit_seq,
+            ev.mode.name(),
+            ev.tid,
+            ev.fault_addr,
+            ev.pc,
+            pc_sym,
+        });
+        return;
+    }
+
+    const L = lua_engine.getState() orelse return;
+    lua_engine.lock();
+    defer lua_engine.unlock();
+
+    const base_top = lua.lua_gettop(L);
+    defer lua.lua_settop(L, base_top);
+
+    lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, cb_ref);
+    if (!lua.lua_isfunction(L, -1)) return;
+
+    lua.lua_createtable(L, 0, 8);
+    const tbl = lua.lua_gettop(L);
+
+    _ = helpers.pushPtrRaw(L, ev.watch_addr);
+    lua.lua_setfield(L, tbl, "addr");
+    _ = helpers.pushPtrRaw(L, ev.fault_addr);
+    lua.lua_setfield(L, tbl, "faultAddr");
+    _ = helpers.pushPtrRaw(L, ev.pc);
+    lua.lua_setfield(L, tbl, "pc");
+    _ = helpers.pushPtrRaw(L, ev.lr);
+    lua.lua_setfield(L, tbl, "lr");
+
+    lua.lua_pushinteger(L, ev.tid);
+    lua.lua_setfield(L, tbl, "tid");
+    lua.lua_pushinteger(L, @intCast(ev.hit_seq));
+    lua.lua_setfield(L, tbl, "hit");
+    lua.lua_pushlstring(L, ev.mode.name().ptr, ev.mode.name().len);
+    lua.lua_setfield(L, tbl, "mode");
+
+    if (ev.pc != 0) {
+        _ = helpers.pushResolvedAddrTable(L, ev.pc);
+        lua.lua_setfield(L, tbl, "resolved");
+
+        if (builtin.cpu.arch == .aarch64) {
+            var raw4: [4]u8 = undefined;
+            if (memory.io.readBytesSafe(ev.pc, &raw4)) {
+                const dec = arm64_disasm.decode(@intCast(ev.pc), std.mem.readInt(u32, &raw4, .little));
+                var ibuf: [128]u8 = undefined;
+                const itext = dec.formatText(&ibuf);
+                lua.lua_pushlstring(L, itext.ptr, itext.len);
+                lua.lua_setfield(L, tbl, "insn");
+            }
+        }
+    }
+
+    if (lua.lua_pcall(L, 1, 0, 0) != lua.LUA_OK) {
+        var elen: usize = 0;
+        const eptr = lua.lua_tolstring(L, -1, &elen);
+        const err = if (eptr != null and elen > 0) eptr[0..elen] else "unknown";
+        log.eThrottled(TAG, "[Native.watch] callback error", err);
+    }
+}
+
+fn parseWatchModeStr(s: []const u8) ?watchpoint.WatchMode {
+    if (std.ascii.eqlIgnoreCase(s, "w") or std.ascii.eqlIgnoreCase(s, "write")) return .write;
+    if (std.ascii.eqlIgnoreCase(s, "r") or std.ascii.eqlIgnoreCase(s, "read")) return .read;
+    if (std.ascii.eqlIgnoreCase(s, "rw") or std.ascii.eqlIgnoreCase(s, "read_write") or std.ascii.eqlIgnoreCase(s, "readwrite")) return .read_write;
+    return null;
+}
+
+/// Native.watch(addr, [sizeOrOpts], [cb]) / ptr:watch([sizeOrOpts], [cb])
+fn l_watch(L: ?*lua.lua_State) callconv(.c) c_int {
+    const addr = helpers.checkAddr(L, 1) orelse {
+        return lua.luaL_error(L, "usage: Native.watch(addr, [sizeOrOpts], [cb])");
+    };
+
+    var size: usize = @sizeOf(usize);
+    var mode: watchpoint.WatchMode = .write;
+    var once = false;
+    var max_hits: u32 = 0;
+    var cb_idx: ?c_int = null;
+
+    const argc = lua.lua_gettop(L);
+    if (argc >= 2 and !lua.lua_isnil(L, 2)) {
+        if (lua.lua_isnumber(L, 2) != 0) {
+            const s = lua.lua_tointeger(L, 2);
+            if (s <= 0) return lua.luaL_error(L, "watch size must be >= 1");
+            size = @intCast(s);
+            if (argc >= 3 and lua.lua_isfunction(L, 3)) cb_idx = 3;
+        } else if (lua.lua_isfunction(L, 2)) {
+            cb_idx = 2;
+        } else if (lua.lua_istable(L, 2)) {
+            lua.lua_getfield(L, 2, "size");
+            if (lua.lua_isnumber(L, -1) != 0) {
+                const s = lua.lua_tointeger(L, -1);
+                if (s > 0) size = @intCast(s);
+            }
+            lua.lua_pop(L, 1);
+
+            lua.lua_getfield(L, 2, "mode");
+            if (lua.lua_isstring(L, -1) != 0) {
+                var mlen: usize = 0;
+                const mptr = lua.lua_tolstring(L, -1, &mlen);
+                if (mptr != null and mlen > 0) {
+                    mode = parseWatchModeStr(mptr[0..mlen]) orelse return lua.luaL_error(L, "invalid watch mode (expected 'w', 'r', or 'rw')");
+                }
+            }
+            lua.lua_pop(L, 1);
+
+            lua.lua_getfield(L, 2, "once");
+            if (!lua.lua_isnil(L, -1)) once = lua.lua_toboolean(L, -1) != 0;
+            lua.lua_pop(L, 1);
+
+            lua.lua_getfield(L, 2, "maxHits");
+            if (lua.lua_isnumber(L, -1) != 0) {
+                const mh = lua.lua_tointeger(L, -1);
+                if (mh > 0) max_hits = @intCast(@min(mh, std.math.maxInt(u32)));
+            }
+            lua.lua_pop(L, 1);
+
+            lua.lua_getfield(L, 2, "callback");
+            if (lua.lua_isfunction(L, -1)) {
+                cb_idx = lua.lua_gettop(L);
+            } else {
+                lua.lua_pop(L, 1);
+            }
+
+            if (argc >= 3 and lua.lua_isfunction(L, 3)) {
+                cb_idx = 3;
+            }
+        } else {
+            return lua.luaL_error(L, "usage: Native.watch(addr, [sizeOrOpts], [cb])");
+        }
+    }
+
+    var cb_ref: c_int = lua.LUA_NOREF;
+    if (cb_idx) |ci| {
+        lua.lua_pushvalue(L, ci);
+        cb_ref = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
+    }
+
+    const slot = watchpoint.addWatch(addr, size, mode, once, max_hits, cb_ref) catch |err| {
+        if (cb_ref != lua.LUA_NOREF) lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cb_ref);
+        const msg: [*:0]const u8 = switch (err) {
+            error.InvalidAddress => "watch address is null or invalid",
+            error.InvalidSize => "watch size must be 1..65536",
+            error.PageNotFound => "watch target page not mapped",
+            error.ExecutablePageForbidden => "refusing to watch executable code page",
+            error.InconsistentPagePerms => "watch range spans pages with inconsistent permissions",
+            error.InternalOrStackPageForbidden => "refusing to watch Splyra internal or stack page",
+            error.PageAlreadyWatched => "target page is already watched by another handle",
+            error.NotWritable => "cannot watch mode='w' on non-writable page",
+            error.SlotPoolFull => "watchpoint slot pool full (max 16)",
+            error.SigactionFailed => "sigaction(SIGSEGV) failed",
+            error.DispatcherThreadFailed => "failed to start watchpoint dispatcher thread",
+            error.ProtectFailed => "mprotect failed to arm watchpoint page",
+        };
+        return lua.luaL_error(L, "%s", msg);
+    };
+
+    ensureWatchMetatable(L);
+    const raw_ud = lua.lua_newuserdata(L, @sizeOf(WatchHandleUd)) orelse {
+        _ = watchpoint.removeWatch(slot, L);
+        return lua.luaL_error(L, "out of memory allocating WatchHandle");
+    };
+    const ud: *WatchHandleUd = @ptrCast(@alignCast(raw_ud));
+    ud.* = .{ .slot = slot };
+    _ = lua.luaL_getmetatable(L, WATCH_MT_NAME);
+    _ = lua.lua_setmetatable(L, -2);
+
+    var lbuf: [64]u8 = undefined;
+    const label = std.fmt.bufPrint(&lbuf, "watch:0x{x}({s})", .{ addr, mode.name() }) catch "watch";
+    helpers.registerSessionResource(L, "native_watch", -1, label);
     return 1;
 }

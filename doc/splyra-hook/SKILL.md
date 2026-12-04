@@ -223,6 +223,15 @@ end
 
 local bytes = Native.dumpModule("libfoo.so")          -- 安全读 /proc/self/maps，自动修复 ELF 头
 Native.dumpModule("libfoo.so", "/data/data/<pkg>/files/dump.so")  -- 写应用私有目录（/data/local/tmp 通常无权限）
+print(Native.disasm(addr, { count = 20, stopAtRet = true }))      -- 纯 Zig ARM64 反汇编 + 符号注释
+local slots = Native.jniList("String")                           -- JNINativeInterface 槽位（name/addr/index）
+local jaddr = Native.jniAddr("FindClass")                        -- JNI 函数指针
+local jh = Native.hookJni("FindClass", { onEnter = function(a) Log.i("FindClass:", a:cstr(1)) end })
+local wh = Native.watch(targetPtr, { size = 4, mode = "w", once = true }, function(ev) print(ev.pc, ev.insn) end)
+
+> `Native.watch` 需要真正的指针地址。用 LuaJIT 内置 `ffi` 分配内存时，
+> `Native.ptr(buf)` 对 cdata 数组会报 `invalid pointer/address`，需先
+> `Native.ptr(ffi.cast("void*", buf))` 再传给 `watch`；否则断点装上了也不会命中。
 
 local h = Dex.hookDynamicLoad(function(info)
     print(info.kind, info.path, info.bufferCount)     -- ClassLoader / DexFile 动态加载
