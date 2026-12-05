@@ -59,8 +59,7 @@ pub fn clearCache(beg: usize, end: usize) void {
                   [r1] "{r1}" (end),
                   [r2] "{r2}" (@as(usize, 0)),
                   [nr] "r" (@as(usize, 0xf0002)),
-                : .{ .memory = true }
-            );
+                : .{ .memory = true });
         },
         else => {},
     }

@@ -1,11 +1,10 @@
-
 // ==================== 1. LSPosed Native API 结构定义 ====================
 // 等价于 C++ 的 using HookFunType = int (*)(void *func, void *replace, void **backup);
 pub const HookFunType = *const fn (
     func: ?*const anyopaque,
     replace: ?*const anyopaque,
     backup: ?*?*anyopaque,
-    ) callconv(.c) c_int;
+) callconv(.c) c_int;
 
 pub const UnhookFunType = *const fn (func: ?*const anyopaque) callconv(.c) c_int;
 pub const NativeOnModuleLoaded = ?*const fn (name: ?[*:0]const u8, handle: ?*anyopaque) callconv(.c) void;

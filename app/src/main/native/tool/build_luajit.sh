@@ -12,17 +12,26 @@ NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 if [ -z "$NDK" ]; then
     SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
     if [ -d "$SDK_DIR/ndk" ]; then
-        NDK="$(find "$SDK_DIR/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1)"
+        NDK="$(find "$SDK_DIR/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)"
     fi
 fi
 if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
     echo "❌ 错误: 未找到 Android NDK！请设置 ANDROID_NDK_HOME 或 ANDROID_HOME。"
     exit 1
 fi
-TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
-if [ ! -d "$TOOLCHAIN" ]; then
-    echo "❌ 错误: 未在 $TOOLCHAIN 找到 NDK 工具链！请确认 NDK 路径或设置 ANDROID_NDK_HOME。"
+# 按宿主机探测 NDK 的 prebuilt 工具链目录（linux-x86_64 / darwin-x86_64 / windows-x86_64），
+# 不再写死 linux-x86_64，避免在 macOS 上直接失败。
+TOOLCHAIN=""
+for HOST_TAG in linux-x86_64 darwin-x86_64 windows-x86_64; do
+    if [ -d "$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin" ]; then
+        TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
+        break
+    fi
+done
+
+if [ -z "$TOOLCHAIN" ]; then
+    echo "❌ 错误: 未在 $NDK/toolchains/llvm/prebuilt 找到可用工具链！请确认 NDK 路径或设置 ANDROID_NDK_HOME。"
     exit 1
 fi
 

@@ -1845,7 +1845,7 @@ fn resolveJniFuncByName(name: []const u8) ?*anyopaque {
         if (!std.mem.startsWith(u8, fname, "reserved")) {
             if (std.mem.eql(u8, name, fname)) {
                 if (@field(tbl.*, fname)) |fp| {
-                    return @constCast(@ptrCast(fp));
+                    return @ptrCast(@constCast(fp));
                 }
                 return null;
             }

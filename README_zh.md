@@ -115,11 +115,12 @@
 
 ## 从源码构建
 
-前置依赖：**JDK 21+**、**Android SDK**（含 NDK r28+ 与 build-tools）、**Zig（0.17+）** 以及交叉编译好的 LuaJIT 静态库。
+前置依赖：**JDK 21+**、**Android SDK**（含 NDK r28+ 与 build-tools）、**Zig（0.17+）** 以及交叉编译好的 LuaJIT 静态库。原生构建通过 Zig 包管理器引入 [cross](https://github.com/xingluo233/cross-zig) 自动定位 NDK 的 sysroot 与 clang 运行时（Windows / Linux / macOS 通用），首次构建时会自动 `zig fetch` 该依赖。
 
 ```bash
 # 1. 编译 4 架构 libluajit.a（需设置 ANDROID_NDK_HOME 或 ANDROID_HOME）
-./app/src/main/native/tool/build_luajit.sh all
+bash app/src/main/native/tool/build_luajit.sh all                                      # Linux / macOS
+powershell -ExecutionPolicy Bypass -File app/src/main/native/tool/build_luajit.ps1 all # Windows
 
 # 2. 构建调试版 APK 与独立 Stub 壳
 ./gradlew :app:assembleDebug :stub:buildStub

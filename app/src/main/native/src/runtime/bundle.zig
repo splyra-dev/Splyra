@@ -154,7 +154,7 @@ pub const ZipArchive = struct {
     pub fn deinit(self: *ZipArchive, alloc: std.mem.Allocator) void {
         alloc.free(self.entries);
         if (self.is_mmap and self.raw.len > 0) {
-            _ = bionic.munmap(@constCast(@ptrCast(self.raw.ptr)), self.raw.len);
+            _ = bionic.munmap(@ptrCast(@constCast(self.raw.ptr)), self.raw.len);
         } else if (self.owned_buf) |buf| {
             alloc.free(buf);
         }
@@ -185,7 +185,7 @@ fn clearAllLocked() void {
     g_code = null;
     g_res = null;
     if (g_apk_mmap) |m| {
-        if (m.len > 0) _ = bionic.munmap(@constCast(@ptrCast(m.ptr)), m.len);
+        if (m.len > 0) _ = bionic.munmap(@ptrCast(@constCast(m.ptr)), m.len);
         g_apk_mmap = null;
     }
     g_entry_len = 0;

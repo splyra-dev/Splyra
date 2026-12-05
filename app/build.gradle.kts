@@ -171,6 +171,11 @@ dependencies {
     implementation(libs.aboutlibraries.core)
     implementation(libs.aboutlibraries.compose.m3)
     implementation(libs.apksig)
+
+    // 模板测试源集（app/src/test、app/src/androidTest）
+    testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.espresso.core)
 }
 
 aboutLibraries {
@@ -232,21 +237,18 @@ val buildZigNative = tasks.register<Exec>("buildZigNative") {
         add("-Doptimize=ReleaseFast")
         if (splyraResolvedNdkDir != null) {
             add("-Dndk=${splyraResolvedNdkDir.absolutePath}")
-            val clangParent = File(splyraResolvedNdkDir, "toolchains/llvm/prebuilt/linux-x86_64/lib/clang")
-            val clangVer = clangParent.listFiles()
-                ?.filter { it.isDirectory }
-                ?.sortedByDescending { it.name.toIntOrNull() ?: 0 }
-                ?.firstOrNull()
-                ?.name
-            if (!clangVer.isNullOrEmpty()) {
-                add("-Dndk_clang_ver=$clangVer")
-            }
         }
     }
     commandLine(zigCmd)
 
+    // cross 也会读取 ANDROID_NDK_HOME；显式设置可让 -Dndk 缺省时仍能定位 NDK。
+    if (splyraResolvedNdkDir != null) {
+        environment("ANDROID_NDK_HOME", splyraResolvedNdkDir.absolutePath)
+    }
+
     // 【核心：增量检测输入】只要 build.zig、splyra.map、libluajit.a 或 src 下任意 .zig/.h 文件变动，Gradle 就会触发重编
     inputs.file("src/main/native/build.zig")
+    inputs.file("src/main/native/build.zig.zon")
     inputs.file("src/main/native/splyra.map")
     inputs.dir("src/main/native/deps/LuaJIT/libs")
     inputs.dir("src/main/native/src")

@@ -115,11 +115,12 @@ Full documentation of all 17 CLI subcommands & Lua modules: [doc/api.md](doc/api
 
 ## Build from Source
 
-Prerequisites: **JDK 21+**, **Android SDK** (NDK r28+ & build-tools), **Zig (0.17+)**, and prebuilt LuaJIT static libraries.
+Prerequisites: **JDK 21+**, **Android SDK** (NDK r28+ & build-tools), **Zig (0.17+)**, and prebuilt LuaJIT static libraries. The native build pulls in [cross](https://github.com/xingluo233/cross-zig) through the Zig package manager to locate the NDK sysroot and clang runtime on Windows / Linux / macOS alike (`zig fetch` runs automatically on the first build).
 
 ```bash
 # 1. Cross-compile LuaJIT static libraries for all 4 ABIs (requires ANDROID_NDK_HOME or ANDROID_HOME)
-./app/src/main/native/tool/build_luajit.sh all
+bash app/src/main/native/tool/build_luajit.sh all                                      # Linux / macOS
+powershell -ExecutionPolicy Bypass -File app/src/main/native/tool/build_luajit.ps1 all # Windows
 
 # 2. Build debug APK & standalone stub shell
 ./gradlew :app:assembleDebug :stub:buildStub
