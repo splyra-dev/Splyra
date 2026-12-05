@@ -48,6 +48,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -80,6 +81,7 @@ import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -304,6 +306,9 @@ fun BoxScope.SplyraGlassMenuHost(
     val systemBars = WindowInsets.systemBars
     val isDark = LocalSplyraDarkTheme.current
     val colors = MiuixTheme.colorScheme
+    val touchSlop = LocalViewConfiguration.current.touchSlop
+    val verticalPadPx = with(density) { 8.dp.toPx() }
+    val scrollState = rememberScrollState()
 
     var hostOrigin by remember { mutableStateOf(Offset.Zero) }
     var panelDragPointer by remember { mutableStateOf<Offset?>(null) }
@@ -314,9 +319,35 @@ fun BoxScope.SplyraGlassMenuHost(
     val itemLocalBounds = remember(state.items) { mutableStateMapOf<Int, Rect>() }
     val itemWindowBounds = remember(state.items) { mutableStateMapOf<Int, Rect>() }
 
+    LaunchedEffect(state.visible, state.items) {
+        if (state.visible) {
+            scrollState.scrollTo(0)
+        }
+    }
+
     fun hitTestItem(windowPos: Offset): Int {
+        val coords = columnCoords
+        if (coords != null && coords.isAttached) {
+            val local = coords.windowToLocal(windowPos)
+            val w = coords.size.width.toFloat()
+            val h = coords.size.height.toFloat()
+            if (local.x < -18f || local.x > w + 18f || local.y < 0f || local.y > h) {
+                return -1
+            }
+            val contentY = local.y + scrollState.value - verticalPadPx
+            for ((idx, rect) in itemLocalBounds) {
+                val item = state.items.getOrNull(idx) ?: continue
+                if (!item.enabled) continue
+                if (contentY in rect.top..rect.bottom) {
+                    return idx
+                }
+            }
+            return -1
+        }
         val pb = state.panelBoundsInWindow
-        if (pb != Rect.Zero && (windowPos.x < pb.left || windowPos.x > pb.right)) {
+        if (pb != Rect.Zero &&
+            (windowPos.x < pb.left || windowPos.x > pb.right || windowPos.y < pb.top || windowPos.y > pb.bottom)
+        ) {
             return -1
         }
         for ((idx, rect) in itemWindowBounds) {
@@ -357,6 +388,51 @@ fun BoxScope.SplyraGlassMenuHost(
     LaunchedEffect(state) {
         snapshotFlow { state.externalDragWindowPos }.collect { winPos ->
             if (winPos != null && state.visible) {
+                state.hoveredIndex = hitTestItem(winPos)
+            }
+        }
+    }
+
+    LaunchedEffect(state.visible, state.items) {
+        if (!state.visible) return@LaunchedEffect
+        val edgeZonePx = with(density) { 48.dp.toPx() }
+        val outerSlopPx = with(density) { 56.dp.toPx() }
+        val horizSlopPx = with(density) { 36.dp.toPx() }
+        val maxSpeedPx = with(density) { 420.dp.toPx() }
+        while (state.visible) {
+            snapshotFlow {
+                state.visible && state.externalDragWindowPos != null && scrollState.maxValue > 0
+            }.first { it }
+            var lastNanos = 0L
+            while (state.visible) {
+                val winPos = state.externalDragWindowPos ?: break
+                val coords = columnCoords
+                if (coords == null || !coords.isAttached || scrollState.maxValue <= 0) break
+                val local = coords.windowToLocal(winPos)
+                val w = coords.size.width.toFloat()
+                val h = coords.size.height.toFloat()
+                val speedPxPerSec = if (local.x in -horizSlopPx..(w + horizSlopPx)) {
+                    when {
+                        local.y >= h - edgeZonePx && local.y <= h + outerSlopPx && scrollState.value < scrollState.maxValue -> {
+                            ((local.y - (h - edgeZonePx)) / edgeZonePx).coerceIn(0.2f, 1.8f) * maxSpeedPx
+                        }
+                        local.y <= edgeZonePx && local.y >= -outerSlopPx && scrollState.value > 0 -> {
+                            -((edgeZonePx - local.y) / edgeZonePx).coerceIn(0.2f, 1.8f) * maxSpeedPx
+                        }
+                        else -> 0f
+                    }
+                } else {
+                    0f
+                }
+                if (speedPxPerSec == 0f) {
+                    lastNanos = 0L
+                    snapshotFlow { state.externalDragWindowPos }.first { it != winPos || !state.visible }
+                    continue
+                }
+                val now = withFrameNanos { it }
+                val dt = if (lastNanos == 0L) 1f / 60f else ((now - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                lastNanos = now
+                scrollState.dispatchRawDelta(speedPxPerSec * dt)
                 state.hoveredIndex = hitTestItem(winPos)
             }
         }
@@ -562,7 +638,6 @@ fun BoxScope.SplyraGlassMenuHost(
             )
         }
 
-        val scrollState = rememberScrollState()
         val menuColumnContent: @Composable () -> Unit = {
             Column(
                 modifier = Modifier
@@ -573,13 +648,14 @@ fun BoxScope.SplyraGlassMenuHost(
                         columnCoords = coords
                         state.panelBoundsInWindow = coords.boundsInWindow()
                     }
-                    .verticalScroll(scrollState)
                     .pointerInput(state.items, state.visible) {
                         if (!state.visible) return@pointerInput
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
                             val downWin = columnCoords?.localToWindow(down.position)
-                            panelDragPointer = downWin?.let { it - hostOrigin }
+                            val startScroll = scrollState.value
+                            val isScrollable = scrollState.maxValue > 0
+                            panelDragPointer = if (isScrollable) null else downWin?.let { it - hostOrigin }
                             state.hoveredIndex = downWin?.let(::hitTestItem) ?: -1
                             var maxDist = 0f
                             var cancelledByScroll = false
@@ -589,12 +665,17 @@ fun BoxScope.SplyraGlassMenuHost(
                                     val c = event.changes.firstOrNull { it.id == down.id } ?: break
                                     val winPos = columnCoords?.localToWindow(c.position)
                                     maxDist = max(maxDist, (c.position - down.position).getDistance())
-                                    if (scrollState.maxValue > 0 && c.isConsumed) {
+                                    if (isScrollable &&
+                                        (c.isConsumed || scrollState.isScrollInProgress || scrollState.value != startScroll || maxDist > touchSlop)
+                                    ) {
                                         cancelledByScroll = true
+                                        panelDragPointer = null
                                         state.hoveredIndex = -1
                                     }
                                     if (!c.pressed) {
-                                        if (!cancelledByScroll) {
+                                        val allowClick = !cancelledByScroll &&
+                                            (!isScrollable || (scrollState.value == startScroll && maxDist <= touchSlop))
+                                        if (allowClick) {
                                             val hitIdx = winPos?.let(::hitTestItem) ?: -1
                                             if (hitIdx in state.items.indices && state.items[hitIdx].enabled) {
                                                 runCatching { view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
@@ -605,8 +686,8 @@ fun BoxScope.SplyraGlassMenuHost(
                                         }
                                         break
                                     }
-                                    panelDragPointer = winPos?.let { it - hostOrigin }
                                     if (!cancelledByScroll) {
+                                        panelDragPointer = if (isScrollable) null else winPos?.let { it - hostOrigin }
                                         state.hoveredIndex = winPos?.let(::hitTestItem) ?: -1
                                     }
                                 }
@@ -616,6 +697,7 @@ fun BoxScope.SplyraGlassMenuHost(
                             }
                         }
                     }
+                    .verticalScroll(scrollState)
                     .padding(vertical = 8.dp, horizontal = 6.dp)
                     .drawBehind {
                         if (hlAlpha > 0.005f && hlBot > hlTop + 1f) {

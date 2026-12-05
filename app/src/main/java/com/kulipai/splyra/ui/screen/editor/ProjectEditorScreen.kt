@@ -47,10 +47,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -58,6 +60,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -177,6 +180,7 @@ fun ProjectEditorScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
     val isDark = LocalSplyraDarkTheme.current
     val colors = MiuixTheme.colorScheme
 
@@ -402,6 +406,39 @@ fun ProjectEditorScreen(
         }
     }
 
+    val isDrawerActive = drawerState.isOpen || drawerState.targetValue == DrawerValue.Open
+    var prevShowSearchBar by remember { mutableStateOf(showSearchBar) }
+    LaunchedEffect(showSearchBar) {
+        val wasOpen = prevShowSearchBar
+        prevShowSearchBar = showSearchBar
+        if (wasOpen && !showSearchBar && !isDrawerActive &&
+            showCreateFileParent == null && showCreateFolderParent == null &&
+            renameTargetNode == null && deleteConfirmNode == null && !showBuildApkDialog
+        ) {
+            focusManager.clearFocus(force = true)
+            editorRef?.let { ed -> ed.post { runCatching { ed.requestFocus() } } }
+        }
+    }
+
+    LaunchedEffect(drawerState) {
+        var wasDrawerOpen = false
+        snapshotFlow { drawerState.currentValue to drawerState.targetValue }.collect { (cur, target) ->
+            if (cur == DrawerValue.Open || target == DrawerValue.Open) {
+                wasDrawerOpen = true
+            } else if (wasDrawerOpen && target == DrawerValue.Closed) {
+                focusManager.clearFocus(force = true)
+                if (cur == DrawerValue.Closed) {
+                    wasDrawerOpen = false
+                    if (!showSearchBar && showCreateFileParent == null && showCreateFolderParent == null &&
+                        renameTargetNode == null && deleteConfirmNode == null && !showBuildApkDialog
+                    ) {
+                        editorRef?.let { ed -> ed.post { runCatching { ed.requestFocus() } } }
+                    }
+                }
+            }
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             editorRef?.release()
@@ -442,6 +479,7 @@ fun ProjectEditorScreen(
                             expandedDirs = expandedDirs,
                             searchQuery = drawerSearchQuery,
                             onSearchQueryChange = { drawerSearchQuery = it },
+                            searchFocusable = isDrawerActive,
                             activeFilePath = activeTab?.file?.absolutePath,
                             onToggleDir = { rel ->
                                 expandedDirs = if (rel in expandedDirs) expandedDirs - rel else expandedDirs + rel
@@ -1421,6 +1459,7 @@ private fun EditorFileDrawerContent(
     expandedDirs: Set<String>,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
+    searchFocusable: Boolean = true,
     activeFilePath: String?,
     onToggleDir: (String) -> Unit,
     onOpenFile: (ProjectFileNode) -> Unit,
@@ -1500,7 +1539,9 @@ private fun EditorFileDrawerContent(
                 } else {
                     null
                 },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusProperties { canFocus = searchFocusable },
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
