@@ -3,7 +3,7 @@ name: splyra-hook
 description: Use this skill when writing or debugging Lua scripts for Splyra, an LSPosed-based Android dynamic hook framework driven by `./splyra` CLI over adb. Covers script lifecycle, Java/Native/Il2Cpp/Dex hook APIs, real-device test workflow, and log reading. Trigger when the user asks to hook an Android app method, dump dex members, patch native code, or run/test a `.lua` script on a connected device.
 metadata:
   author: splyra
-  version: 1.2.0
+  version: 1.4.0
   keywords:
   - Android
   - LSPosed
@@ -176,6 +176,34 @@ local all = Java.enumerateClassLoaders()
 
 `Java.choose` 支持 `onMatch(inst)`（返回 `"stop"` 或 `false` 提前中止）与 `onComplete(list)`；
 `JavaClass:choose(...)` 是等价的对象方法。字段名带 `$` 时写 `inst["name$"]`，点号语法会报 Lua 语法错。
+
+### Java 字节对象与 Lua 二进制互通
+
+从 Java 侧拿到的 `byte[]` / `ByteBuffer` 不能直接喂给 `tostring`（只会得到 `[B@4a2b3c`）。
+所有二进制消费模块已经内置直通，但仍要知道怎么转换与排查：
+
+```lua
+local Java     = require("Java")
+local Protobuf = require("Protobuf")
+
+-- Java byte[] → Lua 字节串（ByteBuffer 也行，内部 duplicate 读取不会移动 position）
+local raw = Java.toBytes(javaByteArray)
+
+-- Lua → Java byte[]
+local arr = Java.fromBytes("\x08\x96\x01")      -- 也接受 { 0x08, 0x96, 0x01 }
+local arr2 = Java.array("byte", raw)                -- 等价写法
+
+-- 这些模块可直接吃 byte[] / ByteBuffer，不必先 toBytes：
+Protobuf.decodeRaw(javaByteArray)                   -- 同样适用于 isProtobuf / format
+Crypto.sha256(byteBuffer) / Crypto.gunzip(byteArr)
+Log.hex(javaByteArray, 32)                          -- 不会误当内存地址
+Fs.write(path, byteArr) / Json.decode(jsonBytes) / Native.writeBytes(addr, byteArr)
+```
+
+> 常见报错：把 Java `byte[]` 直接传给 `Protobuf.decodeRaw` 旧版本会报
+> `unsupported wire type`——因为 `tostring` 首字符 `[`（0x5B）被当作 wire type 3。现在直通已修，
+> 但自己拼字节时仍要确保传的是 Lua 字符串或上面那两种 Java 对象。
+> REPL 回显与 `m:trace()` 遇到字节对象会自动附加长度和十六进制预览，便于快速核对。
 
 ### 脚本热重载：`splyra watch` + Soft Reset
 

@@ -39,6 +39,8 @@ var g_cls_throwable: jni.jclass = null;
 var g_cls_runtime_exc: jni.jclass = null;
 var g_cls_classloader: jni.jclass = null;
 var g_cls_string_arr_elem: jni.jclass = null;
+var g_cls_byte_array: jni.jclass = null;
+var g_cls_byte_buffer: jni.jclass = null;
 
 var mid_bool_val: jni.jmethodID = null;
 var mid_char_val: jni.jmethodID = null;
@@ -109,6 +111,8 @@ var mid_resolve_super_call: jni.jmethodID = null;
 var mid_prepare_exact_nonvirtual: jni.jmethodID = null;
 var mid_dump_view_tree: jni.jmethodID = null;
 var mid_collect_fallback_loaders: jni.jmethodID = null;
+var mid_bb_remaining: jni.jmethodID = null;
+var mid_copy_bb_bytes: jni.jmethodID = null;
 
 // ChainContext instance method IDs
 var mid_chain_exec: jni.jmethodID = null;
@@ -204,6 +208,8 @@ pub fn initJniBridge(env: [*c]jni.JNIEnv, thiz: jni.jobject) void {
     g_cls_throwable = findGlobalClass(env, "java/lang/Throwable");
     g_cls_runtime_exc = findGlobalClass(env, "java/lang/RuntimeException");
     g_cls_classloader = findGlobalClass(env, "java/lang/ClassLoader");
+    g_cls_byte_array = findGlobalClass(env, "[B");
+    g_cls_byte_buffer = findGlobalClass(env, "java/nio/ByteBuffer");
 
     if (g_cls_boolean != null) {
         mid_bool_val = env.*.*.GetMethodID.?(env, g_cls_boolean, "booleanValue", "()Z");
@@ -307,6 +313,8 @@ pub fn initJniBridge(env: [*c]jni.JNIEnv, thiz: jni.jobject) void {
         mid_prepare_exact_nonvirtual = getStaticMid(env, b, "prepareExactNonvirtualCall", "(Ljava/lang/reflect/Executable;Ljava/lang/Object;[Ljava/lang/Object;)[Ljava/lang/Object;");
         mid_dump_view_tree = getStaticMid(env, b, "dumpViewTree", "(Ljava/lang/Object;IZZZLjava/lang/String;)Ljava/lang/String;");
         mid_collect_fallback_loaders = getStaticMid(env, b, "collectFallbackClassLoaders", "()[Ljava/lang/ClassLoader;");
+        mid_bb_remaining = getStaticMid(env, b, "byteBufferRemaining", "(Ljava/nio/ByteBuffer;)I");
+        mid_copy_bb_bytes = getStaticMid(env, b, "copyByteBufferBytes", "(Ljava/nio/ByteBuffer;II)[B");
     }
 }
 
@@ -1060,20 +1068,295 @@ fn l_load_dex_ext(L: ?*lua.lua_State) callconv(.c) c_int {
     return pushJavaGlobalRef(L, env, res);
 }
 
+fn copyJObjectBytesAlloc(
+    env: [*c]jni.JNIEnv,
+    obj: jni.jobject,
+    alloc: std.mem.Allocator,
+    offset: usize,
+    req_len: ?usize,
+) ?[]u8 {
+    if (obj == null) return null;
+    if (g_cls_byte_array != null and env.*.*.IsInstanceOf.?(env, obj, g_cls_byte_array) != 0) {
+        const jarr: jni.jbyteArray = @ptrCast(obj);
+        const total_raw = env.*.*.GetArrayLength.?(env, jarr);
+        if (env.*.*.ExceptionCheck.?(env) != 0) {
+            env.*.*.ExceptionClear.?(env);
+            return null;
+        }
+        const total: usize = if (total_raw > 0) @intCast(total_raw) else 0;
+        const start = @min(offset, total);
+        const avail = total - start;
+        const count = if (req_len) |rl| @min(rl, avail) else avail;
+        const buf = alloc.alloc(u8, count) catch return null;
+        if (count > 0) {
+            env.*.*.GetByteArrayRegion.?(env, jarr, @intCast(start), @intCast(count), @ptrCast(buf.ptr));
+            if (env.*.*.ExceptionCheck.?(env) != 0) {
+                env.*.*.ExceptionClear.?(env);
+                alloc.free(buf);
+                return null;
+            }
+        }
+        return buf;
+    }
+
+    if (g_cls_byte_buffer != null and
+        g_bridge_cls != null and
+        mid_copy_bb_bytes != null and
+        env.*.*.IsInstanceOf.?(env, obj, g_cls_byte_buffer) != 0)
+    {
+        if (env.*.*.PushLocalFrame.?(env, 8) != jni.JNI_OK) return null;
+        defer _ = env.*.*.PopLocalFrame.?(env, null);
+
+        const joff: jni.jint = @intCast(@min(offset, @as(usize, std.math.maxInt(jni.jint))));
+        const jlen: jni.jint = if (req_len) |rl|
+            @intCast(@min(rl, @as(usize, std.math.maxInt(jni.jint))))
+        else
+            -1;
+        const jres = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_copy_bb_bytes, obj, joff, jlen);
+        if (env.*.*.ExceptionCheck.?(env) != 0) {
+            env.*.*.ExceptionClear.?(env);
+            return null;
+        }
+        if (jres == null) return null;
+
+        const jarr: jni.jbyteArray = @ptrCast(jres);
+        const total_raw = env.*.*.GetArrayLength.?(env, jarr);
+        if (env.*.*.ExceptionCheck.?(env) != 0) {
+            env.*.*.ExceptionClear.?(env);
+            return null;
+        }
+        const count: usize = if (total_raw > 0) @intCast(total_raw) else 0;
+        const buf = alloc.alloc(u8, count) catch return null;
+        if (count > 0) {
+            env.*.*.GetByteArrayRegion.?(env, jarr, 0, @intCast(count), @ptrCast(buf.ptr));
+            if (env.*.*.ExceptionCheck.?(env) != 0) {
+                env.*.*.ExceptionClear.?(env);
+                alloc.free(buf);
+                return null;
+            }
+        }
+        return buf;
+    }
+
+    return null;
+}
+
+fn extractJavaBytesForHelpers(L: ?*lua.lua_State, idx: c_int, alloc: std.mem.Allocator) ?[]u8 {
+    const obj = extractJavaRef(L, idx) orelse return null;
+    const env = acquireEnv() orelse return null;
+    return copyJObjectBytesAlloc(env, obj, alloc, 0, null);
+}
+
 fn l_load_dex_bytes(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
+    const alloc = std.heap.page_allocator;
+    const bv = helpers.checkBytes(L, 1, alloc, false);
+    if (bv.data.len == 0) {
+        bv.deinit(alloc);
+        return lua.luaL_error(L, "dexBytes string or byte[] required");
+    }
+    defer bv.deinit(alloc);
+
     _ = env.*.*.PushLocalFrame.?(env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    var len: usize = 0;
-    const ptr = lua.luaL_checklstring(L, 1, &len);
-    if (ptr == null or len == 0) return lua.luaL_error(L, "dexBytes string required");
     const jparent = extractJavaRef(L, 2);
-    const jlen: jni.jsize = @intCast(len);
+    const jlen: jni.jsize = @intCast(bv.data.len);
     const jarr = env.*.*.NewByteArray.?(env, jlen) orelse return lua.luaL_error(L, "NewByteArray failed");
-    env.*.*.SetByteArrayRegion.?(env, jarr, 0, jlen, @ptrCast(ptr));
+    env.*.*.SetByteArrayRegion.?(env, jarr, 0, jlen, @ptrCast(bv.data.ptr));
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_load_dex_bytes, jarr, jparent);
     raiseJavaExceptionIfAny(L, env);
     return pushJavaGlobalRef(L, env, res);
+}
+
+fn l_raw_to_bytes(L: ?*lua.lua_State) callconv(.c) c_int {
+    if (lua.lua_isnoneornil(L, 1)) {
+        lua.lua_pushnil(L);
+        return 1;
+    }
+    const offset: usize = if (lua.lua_gettop(L) >= 2 and !lua.lua_isnil(L, 2)) blk: {
+        const o = lua.luaL_checkinteger(L, 2);
+        break :blk if (o > 0) @intCast(o) else 0;
+    } else 0;
+    const req_len: ?usize = if (lua.lua_gettop(L) >= 3 and !lua.lua_isnil(L, 3)) blk: {
+        const l = lua.luaL_checkinteger(L, 3);
+        break :blk if (l >= 0) @as(usize, @intCast(l)) else null;
+    } else null;
+
+    if (lua.lua_type(L, 1) == lua.LUA_TSTRING) {
+        var slen: usize = 0;
+        const sptr = lua.lua_tolstring(L, 1, &slen);
+        const s = if (sptr != null and slen > 0) sptr[0..slen] else "";
+        const start = @min(offset, s.len);
+        const avail = s.len - start;
+        const count = if (req_len) |rl| @min(rl, avail) else avail;
+        lua.lua_pushlstring(L, s[start..].ptr, count);
+        return 1;
+    }
+
+    const jref = extractJavaRef(L, 1) orelse
+        return lua.luaL_error(L, "Java.toBytes expects Java byte[], ByteBuffer, or Lua string");
+    const env = requireBridge(L);
+    const alloc = std.heap.page_allocator;
+    const buf = copyJObjectBytesAlloc(env, jref, alloc, offset, req_len) orelse
+        return lua.luaL_error(L, "Java.toBytes expects Java byte[], ByteBuffer, or Lua string");
+    defer alloc.free(buf);
+    lua.lua_pushlstring(L, buf.ptr, buf.len);
+    return 1;
+}
+
+fn l_raw_from_bytes(L: ?*lua.lua_State) callconv(.c) c_int {
+    if (lua.lua_isnoneornil(L, 1)) {
+        lua.lua_pushnil(L);
+        return 1;
+    }
+    const env = requireBridge(L);
+    const alloc = std.heap.page_allocator;
+
+    if (helpers.tryBytes(L, 1, alloc)) |bv| {
+        defer bv.deinit(alloc);
+        _ = env.*.*.PushLocalFrame.?(env, 16);
+        defer _ = env.*.*.PopLocalFrame.?(env, null);
+        const jlen: jni.jsize = @intCast(bv.data.len);
+        const jarr = env.*.*.NewByteArray.?(env, jlen) orelse return lua.luaL_error(L, "NewByteArray failed");
+        if (bv.data.len > 0) {
+            env.*.*.SetByteArrayRegion.?(env, jarr, 0, jlen, @ptrCast(bv.data.ptr));
+        }
+        return pushJavaGlobalRef(L, env, jarr);
+    }
+
+    if (lua.lua_istable(L, 1)) {
+        const len = lua.lua_objlen(L, 1);
+        const tmp = alloc.alloc(u8, len) catch return lua.luaL_error(L, "out of memory");
+        defer alloc.free(tmp);
+        var i: usize = 0;
+        while (i < len) : (i += 1) {
+            lua.lua_rawgeti(L, 1, @intCast(i + 1));
+            const iv: i64 = @intCast(lua.lua_tointeger(L, -1));
+            lua.lua_pop(L, 1);
+            tmp[i] = @truncate(@as(u64, @bitCast(iv)));
+        }
+        _ = env.*.*.PushLocalFrame.?(env, 16);
+        defer _ = env.*.*.PopLocalFrame.?(env, null);
+        const jlen: jni.jsize = @intCast(len);
+        const jarr = env.*.*.NewByteArray.?(env, jlen) orelse return lua.luaL_error(L, "NewByteArray failed");
+        if (len > 0) {
+            env.*.*.SetByteArrayRegion.?(env, jarr, 0, jlen, @ptrCast(tmp.ptr));
+        }
+        return pushJavaGlobalRef(L, env, jarr);
+    }
+
+    return lua.luaL_error(L, "Java.fromBytes expects Lua string, byte table, Java byte[], or ByteBuffer");
+}
+
+fn pushHexPreviewValues(L: ?*lua.lua_State, kind: [*:0]const u8, total: usize, sample: []const u8) c_int {
+    const HEX = "0123456789abcdef";
+    var out_buf: [200]u8 = undefined;
+    var pos: usize = 0;
+    for (sample, 0..) |b, i| {
+        if (i > 0) {
+            if (pos >= out_buf.len) break;
+            out_buf[pos] = ' ';
+            pos += 1;
+        }
+        if (pos + 2 > out_buf.len) break;
+        out_buf[pos] = HEX[b >> 4];
+        out_buf[pos + 1] = HEX[b & 0x0f];
+        pos += 2;
+    }
+    if (total > sample.len and pos + 4 <= out_buf.len) {
+        out_buf[pos..][0..4].* = " ...".*;
+        pos += 4;
+    }
+    lua.lua_pushstring(L, kind);
+    lua.lua_pushinteger(L, @intCast(total));
+    lua.lua_pushlstring(L, &out_buf, pos);
+    return 3;
+}
+
+fn l_raw_bytes_preview(L: ?*lua.lua_State) callconv(.c) c_int {
+    const obj = extractJavaRef(L, 1) orelse {
+        lua.lua_pushnil(L);
+        return 1;
+    };
+    const env = acquireEnv() orelse {
+        lua.lua_pushnil(L);
+        return 1;
+    };
+    const req_max: usize = if (lua.lua_gettop(L) >= 2 and !lua.lua_isnil(L, 2)) blk: {
+        const v = lua.lua_tointeger(L, 2);
+        break :blk if (v > 0) @min(@as(usize, @intCast(v)), 64) else 16;
+    } else 16;
+
+    if (g_cls_byte_array != null and env.*.*.IsInstanceOf.?(env, obj, g_cls_byte_array) != 0) {
+        const jarr: jni.jbyteArray = @ptrCast(obj);
+        const total_raw = env.*.*.GetArrayLength.?(env, jarr);
+        if (env.*.*.ExceptionCheck.?(env) != 0) {
+            env.*.*.ExceptionClear.?(env);
+            lua.lua_pushnil(L);
+            return 1;
+        }
+        const total: usize = if (total_raw > 0) @intCast(total_raw) else 0;
+        const cap = @min(total, req_max);
+        var raw_buf: [64]u8 = undefined;
+        if (cap > 0) {
+            env.*.*.GetByteArrayRegion.?(env, jarr, 0, @intCast(cap), @ptrCast(&raw_buf));
+            if (env.*.*.ExceptionCheck.?(env) != 0) {
+                env.*.*.ExceptionClear.?(env);
+                lua.lua_pushnil(L);
+                return 1;
+            }
+        }
+        return pushHexPreviewValues(L, "byte", total, raw_buf[0..cap]);
+    }
+
+    if (g_cls_byte_buffer != null and
+        g_bridge_cls != null and
+        mid_bb_remaining != null and
+        mid_copy_bb_bytes != null and
+        env.*.*.IsInstanceOf.?(env, obj, g_cls_byte_buffer) != 0)
+    {
+        if (env.*.*.PushLocalFrame.?(env, 8) != jni.JNI_OK) {
+            lua.lua_pushnil(L);
+            return 1;
+        }
+        defer _ = env.*.*.PopLocalFrame.?(env, null);
+
+        const total_raw = env.*.*.CallStaticIntMethod.?(env, g_bridge_cls, mid_bb_remaining, obj);
+        if (env.*.*.ExceptionCheck.?(env) != 0) {
+            env.*.*.ExceptionClear.?(env);
+            lua.lua_pushnil(L);
+            return 1;
+        }
+        const total: usize = if (total_raw > 0) @intCast(total_raw) else 0;
+        const cap = @min(total, req_max);
+        var raw_buf: [64]u8 = undefined;
+        var got: usize = 0;
+        if (cap > 0) {
+            const jres = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_copy_bb_bytes, obj, @as(jni.jint, 0), @as(jni.jint, @intCast(cap)));
+            if (env.*.*.ExceptionCheck.?(env) != 0) {
+                env.*.*.ExceptionClear.?(env);
+                lua.lua_pushnil(L);
+                return 1;
+            }
+            if (jres != null) {
+                const jarr: jni.jbyteArray = @ptrCast(jres);
+                const gl = env.*.*.GetArrayLength.?(env, jarr);
+                got = if (gl > 0) @min(@as(usize, @intCast(gl)), cap) else 0;
+                if (got > 0) {
+                    env.*.*.GetByteArrayRegion.?(env, jarr, 0, @intCast(got), @ptrCast(&raw_buf));
+                    if (env.*.*.ExceptionCheck.?(env) != 0) {
+                        env.*.*.ExceptionClear.?(env);
+                        lua.lua_pushnil(L);
+                        return 1;
+                    }
+                }
+            }
+        }
+        return pushHexPreviewValues(L, "ByteBuffer", total, raw_buf[0..got]);
+    }
+
+    lua.lua_pushnil(L);
+    return 1;
 }
 
 fn l_raw_application(L: ?*lua.lua_State) callconv(.c) c_int {
@@ -3218,6 +3501,12 @@ const LUA_JAVA_OO_SCRIPT =
     \\    local t = type(v)
     \\    if t == "boolean" or t == "number" then return tostring(v) end
     \\    if t == "string" then return '"' .. truncateTraceStr(v, maxLen) .. '"' end
+    \\    if t == "userdata" then
+    \\        local kind, total, hex = Java._bytesPreview(v, 16)
+    \\        if kind then
+    \\            return truncateTraceStr(string.format("%s[%d]{%s}", kind, total, hex), maxLen)
+    \\        end
+    \\    end
     \\    local ok, str = pcall(tostring, v)
     \\    return truncateTraceStr(ok and tostring(str) or ("<" .. t .. ">"), maxLen)
     \\end
@@ -4183,12 +4472,27 @@ const LUA_JAVA_OO_SCRIPT =
     \\    return tracker
     \\end
     \\
-    \\function Java.array(typeName, len_or_tbl)
-    \\    if type(len_or_tbl) == "table" then
-    \\        return wrapInstance(Java._newArray(tostring(typeName), #len_or_tbl, len_or_tbl))
+    \\function Java.toBytes(obj, offset, len)
+    \\        if obj == nil then return nil end
+    \\        return Java._toBytes(obj, offset, len)
     \\    end
-    \\    return wrapInstance(Java._newArray(tostring(typeName), tonumber(len_or_tbl) or 0, nil))
-    \\end
+    \\
+    \\    function Java.fromBytes(data)
+    \\        if data == nil then return nil end
+    \\        return wrapInstance(Java._fromBytes(data))
+    \\    end
+    \\    Java.bytes = Java.fromBytes
+    \\
+    \\    function Java.array(typeName, len_or_tbl)
+    \\        local tn = tostring(typeName)
+    \\        if type(len_or_tbl) == "string" and (tn == "byte" or tn == "B") then
+    \\            return Java.fromBytes(len_or_tbl)
+    \\        end
+    \\        if type(len_or_tbl) == "table" then
+    \\            return wrapInstance(Java._newArray(tn, #len_or_tbl, len_or_tbl))
+    \\        end
+    \\        return wrapInstance(Java._newArray(tn, tonumber(len_or_tbl) or 0, nil))
+    \\    end
     \\
     \\function Java.proxy(ifaces, handlers_or_fn, loader)
     \\    local ifaceList = type(ifaces) == "table" and ifaces or { tostring(ifaces) }
@@ -4288,6 +4592,9 @@ fn luaopen_java(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "_loadDex", .func = l_load_dex },
         .{ .name = "_loadDexExt", .func = l_load_dex_ext },
         .{ .name = "_loadDexBytes", .func = l_load_dex_bytes },
+        .{ .name = "_toBytes", .func = l_raw_to_bytes },
+        .{ .name = "_fromBytes", .func = l_raw_from_bytes },
+        .{ .name = "_bytesPreview", .func = l_raw_bytes_preview },
         .{ .name = "_application", .func = l_raw_application },
         .{ .name = "_topActivity", .func = l_raw_top_activity },
         .{ .name = "_findClass", .func = l_raw_find_class },
@@ -4367,5 +4674,6 @@ fn luaopen_java(L: ?*lua.lua_State) callconv(.c) c_int {
 
 /// 在 package.preload["Java"] 中注册 Java 模块
 pub fn register(L: ?*lua.lua_State) void {
+    helpers.registerExternalBytesExtractor(&extractJavaBytesForHelpers);
     helpers.preloadModule(L, "Java", luaopen_java);
 }

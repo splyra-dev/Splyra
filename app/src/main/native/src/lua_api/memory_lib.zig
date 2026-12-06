@@ -927,9 +927,10 @@ fn l_write_bytes(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_pushboolean(L, 0);
         return 1;
     };
-    var len: usize = 0;
-    const ptr = lua.luaL_checklstring(L, 2, &len);
-    lua.lua_pushboolean(L, if (memory.io.writeBytes(addr, ptr[0..len])) 1 else 0);
+    const alloc = std.heap.page_allocator;
+    const bv = helpers.checkBytes(L, 2, alloc, false);
+    defer bv.deinit(alloc);
+    lua.lua_pushboolean(L, if (memory.io.writeBytes(addr, bv.data)) 1 else 0);
     return 1;
 }
 
@@ -1007,13 +1008,14 @@ fn l_patch_bytes(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_pushnil(L);
         return 1;
     };
-    var len: usize = 0;
-    const ptr = lua.luaL_checklstring(L, 2, &len);
+    const alloc = std.heap.page_allocator;
+    const bv = helpers.checkBytes(L, 2, alloc, false);
+    defer bv.deinit(alloc);
     const auto_apply = if (lua.lua_gettop(L) >= 3 and !lua.lua_isnil(L, 3))
         lua.lua_toboolean(L, 3) != 0
     else
         true;
-    var p = memory.patch.MemoryPatch.createWithBytes(addr, ptr[0..len]) orelse {
+    var p = memory.patch.MemoryPatch.createWithBytes(addr, bv.data) orelse {
         lua.lua_pushnil(L);
         return 1;
     };
@@ -1307,9 +1309,12 @@ fn l_scan_mask(L: ?*lua.lua_State) callconv(.c) c_int {
 /// Native.disasm(addr, [countOrOpts]) / ptr:disasm([countOrOpts])
 fn l_disasm(L: ?*lua.lua_State) callconv(.c) c_int {
     var count: usize = 16;
+    const allocator = std.heap.page_allocator;
     var raw_mode = false;
     var annotate = true;
     var stop_at_ret = false;
+    var explicit_bytes_view: ?helpers.ByteView = null;
+    defer if (explicit_bytes_view) |v| v.deinit(allocator);
     var explicit_bytes: ?[]const u8 = null;
 
     if (lua.lua_gettop(L) >= 2 and !lua.lua_isnil(L, 2)) {
@@ -1337,10 +1342,13 @@ fn l_disasm(L: ?*lua.lua_State) callconv(.c) c_int {
             lua.lua_pop(L, 1);
 
             lua.lua_getfield(L, 2, "bytes");
-            if (lua.lua_isstring(L, -1) != 0) {
-                var blen: usize = 0;
-                const bptr = lua.lua_tolstring(L, -1, &blen);
-                if (bptr != null and blen > 0) explicit_bytes = bptr[0..blen];
+            if (helpers.tryBytes(L, -1, allocator)) |bv| {
+                if (bv.data.len > 0) {
+                    explicit_bytes_view = bv;
+                    explicit_bytes = bv.data;
+                } else {
+                    bv.deinit(allocator);
+                }
             }
             lua.lua_pop(L, 1);
         } else {
@@ -1362,7 +1370,6 @@ fn l_disasm(L: ?*lua.lua_State) callconv(.c) c_int {
         return lua.luaL_error(L, "Native.disasm live memory mode currently supports arm64 only (pass opts.bytes for offline ARM64 bytes)");
     }
 
-    const allocator = std.heap.page_allocator;
     if (raw_mode) {
         lua.lua_createtable(L, 0, 0);
         const arr_idx = lua.lua_gettop(L);

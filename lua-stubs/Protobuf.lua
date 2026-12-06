@@ -31,25 +31,25 @@ local Protobuf = {}
 ---@field message? table 若被递归识别为嵌套 Protobuf 则附带解码结果
 
 --- 无 Schema 递归解析 Protobuf Wire 二进制；非法输入返回 (nil, err)
----@param bytes string
+---@param bytes string|any 支持 Lua 字节串、Java byte[] 或 ByteBuffer
 ---@param opts? ProtobufDecodeOpts
 ---@return ProtobufFieldEntry[]|table<integer, any>|nil decoded, string|nil err
 function Protobuf.decodeRaw(bytes, opts) end
 
---- 将原始 Protobuf 字节串或 decodeRaw 结果格式化为 protoc --decode_raw 风格缩进文本
----@param bytesOrDecoded string|table
+--- 将原始 Protobuf 字节串、Java byte[]/ByteBuffer 或 decodeRaw 结果格式化为 protoc --decode_raw 风格缩进文本
+---@param bytesOrDecoded string|table|any
 ---@param opts? ProtobufDecodeOpts
 ---@return string|nil text, string|nil err
 function Protobuf.format(bytesOrDecoded, opts) end
 
 --- Protobuf.format 的别名
----@param bytesOrDecoded string|table
+---@param bytesOrDecoded string|table|any
 ---@param opts? ProtobufDecodeOpts
 ---@return string|nil text, string|nil err
 function Protobuf.dump(bytesOrDecoded, opts) end
 
 --- 启发式快速判断二进制载荷是否为合法 Protobuf（纯文本直接返回 false）
----@param bytes string
+---@param bytes string|any 支持 Lua 字节串、Java byte[] 或 ByteBuffer
 ---@return boolean
 function Protobuf.isProtobuf(bytes) end
 

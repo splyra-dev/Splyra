@@ -245,12 +245,11 @@ fn pushWireError(L: ?*lua.lua_State, err: wire.WireError) c_int {
 
 /// Protobuf.decodeRaw(bytes, [opts]) -> table | (nil, err)
 fn l_decode_raw(L: ?*lua.lua_State) callconv(.c) c_int {
-    var blen: usize = 0;
-    const bptr = lua.luaL_checklstring(L, 1, &blen);
-    const bytes: []const u8 = if (bptr != null and blen > 0) bptr[0..blen] else "";
+    const bv = helpers.checkBytes(L, 1, allocator, false);
+    defer bv.deinit(allocator);
     const opts = parseOpts(L, 2);
 
-    decodeIntoLuaTable(L, bytes, 0, opts) catch |err| {
+    decodeIntoLuaTable(L, bv.data, 0, opts) catch |err| {
         return pushWireError(L, err);
     };
     return 1;
@@ -258,12 +257,15 @@ fn l_decode_raw(L: ?*lua.lua_State) callconv(.c) c_int {
 
 /// Protobuf.format(bytes, [opts]) -> formatted string | (nil, err)
 fn l_format_raw_c(L: ?*lua.lua_State) callconv(.c) c_int {
-    var blen: usize = 0;
-    const bptr = lua.luaL_checklstring(L, 1, &blen);
-    const bytes: []const u8 = if (bptr != null and blen > 0) bptr[0..blen] else "";
+    const bv = helpers.tryBytes(L, 1, allocator) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "Protobuf.format expects raw bytes string, Java byte[], ByteBuffer, or decoded table");
+        return 2;
+    };
+    defer bv.deinit(allocator);
     const opts = parseOpts(L, 2);
 
-    const out = wire.formatRawAlloc(allocator, bytes, opts.recursive, opts.max_depth) catch |err| switch (err) {
+    const out = wire.formatRawAlloc(allocator, bv.data, opts.recursive, opts.max_depth) catch |err| switch (err) {
         error.EmptyInput,
         error.TruncatedVarint,
         error.VarintOverflow,
@@ -285,14 +287,12 @@ fn l_format_raw_c(L: ?*lua.lua_State) callconv(.c) c_int {
 
 /// Protobuf.isProtobuf(bytes) -> boolean
 fn l_is_protobuf(L: ?*lua.lua_State) callconv(.c) c_int {
-    if (lua.lua_type(L, 1) != lua.LUA_TSTRING) {
+    const bv = helpers.tryBytes(L, 1, allocator) orelse {
         lua.lua_pushboolean(L, 0);
         return 1;
-    }
-    var blen: usize = 0;
-    const bptr = lua.lua_tolstring(L, 1, &blen);
-    const bytes: []const u8 = if (bptr != null and blen > 0) bptr[0..blen] else "";
-    lua.lua_pushboolean(L, if (wire.isProtobufHeuristic(bytes)) 1 else 0);
+    };
+    defer bv.deinit(allocator);
+    lua.lua_pushboolean(L, if (wire.isProtobufHeuristic(bv.data)) 1 else 0);
     return 1;
 }
 
@@ -345,11 +345,12 @@ const LUA_PROTOBUF_FORMAT =
     \\    end
     \\end
     \\function Protobuf.format(bytesOrDecoded, opts)
-    \\    if type(bytesOrDecoded) == "string" then
+    \\    local t = type(bytesOrDecoded)
+    \\    if t == "string" or t == "userdata" then
     \\        return Protobuf._formatBytes(bytesOrDecoded, opts)
     \\    end
-    \\    if type(bytesOrDecoded) ~= "table" then
-    \\        return nil, "Protobuf.format expects raw bytes string or decoded table"
+    \\    if t ~= "table" then
+    \\        return nil, "Protobuf.format expects raw bytes string, Java byte[], ByteBuffer, or decoded table"
     \\    end
     \\    local out = {}
     \\    if #bytesOrDecoded > 0 then

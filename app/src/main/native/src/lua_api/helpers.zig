@@ -10,6 +10,56 @@ const LUA_TCDATA: c_int = 10;
 pub const PTR_MT_NAME: [*:0]const u8 = "Splyra.Ptr";
 pub const MODULE_MT_NAME: [*:0]const u8 = "Splyra.Module";
 
+pub const ByteView = struct {
+    data: []const u8,
+    owned: ?[]u8 = null,
+
+    pub fn deinit(self: ByteView, alloc: std.mem.Allocator) void {
+        if (self.owned) |buf| alloc.free(buf);
+    }
+};
+
+pub const ExternalBytesExtractor = *const fn (L: ?*lua.lua_State, idx: c_int, alloc: std.mem.Allocator) ?[]u8;
+var g_external_bytes_extractor: ?ExternalBytesExtractor = null;
+
+pub fn registerExternalBytesExtractor(cb: ExternalBytesExtractor) void {
+    g_external_bytes_extractor = cb;
+}
+
+/// 尝试将参数读取为原始字节（支持 Lua string、Java byte[] 与 java.nio.ByteBuffer）；不触发数字转字符串。
+pub fn tryBytes(L: ?*lua.lua_State, idx: c_int, alloc: std.mem.Allocator) ?ByteView {
+    const abs_idx = if (idx < 0) lua.lua_gettop(L) + idx + 1 else idx;
+    if (abs_idx <= 0 or abs_idx > lua.lua_gettop(L)) return null;
+    const t = lua.lua_type(L, abs_idx);
+    if (t == lua.LUA_TSTRING) {
+        var len: usize = 0;
+        const ptr = lua.lua_tolstring(L, abs_idx, &len);
+        return .{ .data = if (ptr != null and len > 0) ptr[0..len] else "" };
+    }
+    if (g_external_bytes_extractor) |extract| {
+        if (t == lua.LUA_TUSERDATA or t == lua.LUA_TTABLE) {
+            if (extract(L, abs_idx, alloc)) |buf| {
+                return .{ .data = buf, .owned = buf };
+            }
+        }
+    }
+    return null;
+}
+
+/// 强制读取原始字节参数（allow_number=true 时兼容数字自动转字符串）；非法类型抛出清晰的 Lua 错误。
+pub fn checkBytes(L: ?*lua.lua_State, idx: c_int, alloc: std.mem.Allocator, allow_number: bool) ByteView {
+    const abs_idx = if (idx < 0) lua.lua_gettop(L) + idx + 1 else idx;
+    if (tryBytes(L, abs_idx, alloc)) |bv| return bv;
+    if (allow_number and abs_idx > 0 and abs_idx <= lua.lua_gettop(L) and lua.lua_type(L, abs_idx) == lua.LUA_TNUMBER) {
+        var len: usize = 0;
+        const ptr = lua.lua_tolstring(L, abs_idx, &len);
+        return .{ .data = if (ptr != null and len > 0) ptr[0..len] else "" };
+    }
+    const tname = lua.lua_typename(L, lua.lua_type(L, abs_idx));
+    _ = lua.luaL_error(L, "bad argument #%d (bytes string, Java byte[], or ByteBuffer expected, got %s)", idx, tname);
+    unreachable;
+}
+
 /// [-0, +0, -] 将模块注册函数挂载到 package.preload[name]
 pub fn preloadModule(L: ?*lua.lua_State, name: [*:0]const u8, open_fn: lua.lua_CFunction) void {
     const top = lua.lua_gettop(L);

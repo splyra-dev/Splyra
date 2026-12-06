@@ -88,9 +88,9 @@ fn l_read(L: ?*lua.lua_State) callconv(.c) c_int {
 fn writeImpl(L: ?*lua.lua_State, append_mode: bool) c_int {
     var path_buf: [MAX_PATH_BYTES + 1]u8 = undefined;
     const path_z = checkPathArg(L, 1, &path_buf);
-    var dlen: usize = 0;
-    const dptr = lua.luaL_checklstring(L, 2, &dlen);
-    const payload = if (dlen > 0) dptr[0..dlen] else "";
+    const bv = helpers.checkBytes(L, 2, allocator, true);
+    defer bv.deinit(allocator);
+    const payload = bv.data;
 
     const flags = std.os.linux.O{
         .ACCMODE = .WRONLY,

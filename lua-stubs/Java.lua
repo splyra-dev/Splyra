@@ -122,10 +122,28 @@ function Java.instanceOf(obj, cls) end
 function Java.classOf(obj) end
 
 --- 创建强类型 Java 数组
+--- 当 typeName == "byte" 时，第二个参数也可直接传入 Lua 原始字节串
 ---@param typeName string 如 "byte" / "String" / "android.view.View"
----@param len_or_tbl integer|any[]
+---@param len_or_tbl integer|any[]|string
 ---@return any
 function Java.array(typeName, len_or_tbl) end
+
+--- 将 Java byte[] 或 java.nio.ByteBuffer 零损转为 Lua 二进制字节串（可指定 0 起始 offset 与最大长度）
+---@param obj any Java byte[]、java.nio.ByteBuffer 或 Lua string
+---@param offset? integer 起始字节偏移（0-based，默认 0）
+---@param len? integer 最多读取字节数（默认读取全部剩余字节）
+---@return string|nil
+function Java.toBytes(obj, offset, len) end
+
+--- 将 Lua 二进制字节串、字节整数数组({ 0x08, 0x96 })或 ByteBuffer 封装为 Java byte[]
+---@param data string|integer[]|any
+---@return any Java byte[] 实例
+function Java.fromBytes(data) end
+
+--- Java.fromBytes 的别名
+---@param data string|integer[]|any
+---@return any Java byte[] 实例
+function Java.bytes(data) end
 
 --- java.lang.reflect.Proxy 动态代理
 ---@param ifaces string[]

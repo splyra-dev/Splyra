@@ -140,7 +140,11 @@ Java.int(1337); Java.long(1); Java.float(0.5)
 
 -- 其他
 Java.cast(o, C); Java.instanceOf(o, C)
-Java.array("byte", 16)
+Java.array("byte", 16)                          -- 或直接传入 Lua 字节串
+Java.toBytes(byteArrOrBuf, [off], [len])        -- Java byte[] / ByteBuffer -> Lua 字节串
+Java.fromBytes(luaStrOrTbl)                     -- -> Java byte[]（别名 Java.bytes）
+Java.array("byte", luaStr)                      -- 直接由 Lua 字节串建 byte[]
+-- Protobuf/Crypto/Log/Fs/Json/Native 都直通 byte[] / ByteBuffer，无需先 toBytes
 Java.proxy({"java.lang.Runnable"}, function(m, args) end)
 Java.topActivity(); Java.application(); Java.context()
 Java.backtrace("tag")
@@ -339,7 +343,7 @@ local raw = Crypto.gunzip(gz)                   -- 64MB 解压上限防炸弹
 local z = Crypto.deflate(data)                  -- 默认 zlib；传 true 走 raw deflate
 local back = Crypto.inflate(z)                  -- 自动回退 raw deflate
 
-local Protobuf = require("Protobuf")
+local Protobuf = require("Protobuf")            -- Protobuf/Crypto/Log.hex/Fs.write/Json.decode 均直通 byte[] / ByteBuffer
 Protobuf.isProtobuf(data)                       -- 启发式判定
 print(Protobuf.format(data))                    -- protoc --decode_raw 风格
 local d = Protobuf.decodeRaw(data, { recursive = true, maxDepth = 8 })

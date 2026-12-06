@@ -417,9 +417,17 @@ fn l_encode(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 fn decodeImpl(L: ?*lua.lua_State, throw_on_err: bool) c_int {
-    var slen: usize = 0;
-    const sptr = lua.luaL_checklstring(L, 1, &slen);
-    const input = if (slen > 0) sptr[0..slen] else "";
+    const alloc = std.heap.page_allocator;
+    const bv = helpers.tryBytes(L, 1, alloc) orelse {
+        if (throw_on_err) {
+            return lua.luaL_error(L, "Json.decode expects string, Java byte[], or ByteBuffer");
+        }
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "InvalidInputType");
+        return 2;
+    };
+    defer bv.deinit(alloc);
+    const input = bv.data;
 
     var keep_null = false;
     if (lua.lua_gettop(L) >= 2 and lua.lua_istable(L, 2)) {
@@ -428,7 +436,6 @@ fn decodeImpl(L: ?*lua.lua_State, throw_on_err: bool) c_int {
         lua.lua_pop(L, 1);
     }
 
-    const alloc = std.heap.page_allocator;
     var scanner = std.json.Scanner.initCompleteInput(alloc, input);
     defer scanner.deinit();
 

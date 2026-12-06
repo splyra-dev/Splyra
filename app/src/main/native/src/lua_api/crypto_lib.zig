@@ -7,10 +7,26 @@ const flate_codec = @import("../core/flate_codec.zig");
 const allocator = std.heap.page_allocator;
 const HEX_CHARS = "0123456789abcdef";
 
-fn checkLString(L: ?*lua.lua_State, idx: c_int) []const u8 {
-    var len: usize = 0;
-    const ptr = lua.luaL_checklstring(L, idx, &len);
-    return if (len > 0) ptr[0..len] else "";
+fn tryBytesOrNumber(L: ?*lua.lua_State, idx: c_int) ?helpers.ByteView {
+    if (helpers.tryBytes(L, idx, allocator)) |bv| return bv;
+    const abs_idx = if (idx < 0) lua.lua_gettop(L) + idx + 1 else idx;
+    if (abs_idx > 0 and abs_idx <= lua.lua_gettop(L) and lua.lua_type(L, abs_idx) == lua.LUA_TNUMBER) {
+        var len: usize = 0;
+        const ptr = lua.lua_tolstring(L, abs_idx, &len);
+        return .{ .data = if (ptr != null and len > 0) ptr[0..len] else "" };
+    }
+    return null;
+}
+
+fn checkTwoBytes(L: ?*lua.lua_State) struct { key: helpers.ByteView, data: helpers.ByteView } {
+    const key = helpers.checkBytes(L, 1, allocator, true);
+    const data = tryBytesOrNumber(L, 2) orelse {
+        key.deinit(allocator);
+        const tname = lua.lua_typename(L, lua.lua_type(L, 2));
+        _ = lua.luaL_error(L, "bad argument #2 (bytes string, Java byte[], or ByteBuffer expected, got %s)", tname);
+        unreachable;
+    };
+    return .{ .key = key, .data = data };
 }
 
 fn pushHexOrRaw(L: ?*lua.lua_State, bytes: []const u8, raw: bool) c_int {
@@ -42,70 +58,79 @@ fn isRawArg(L: ?*lua.lua_State, idx: c_int) bool {
 }
 
 fn l_md5(L: ?*lua.lua_State) callconv(.c) c_int {
-    const data = checkLString(L, 1);
+    const data = helpers.checkBytes(L, 1, allocator, true);
+    defer data.deinit(allocator);
     var out: [std.crypto.hash.Md5.digest_length]u8 = undefined;
-    std.crypto.hash.Md5.hash(data, &out, .{});
+    std.crypto.hash.Md5.hash(data.data, &out, .{});
     return pushHexOrRaw(L, &out, isRawArg(L, 2));
 }
 
 fn l_sha1(L: ?*lua.lua_State) callconv(.c) c_int {
-    const data = checkLString(L, 1);
+    const data = helpers.checkBytes(L, 1, allocator, true);
+    defer data.deinit(allocator);
     var out: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
-    std.crypto.hash.Sha1.hash(data, &out, .{});
+    std.crypto.hash.Sha1.hash(data.data, &out, .{});
     return pushHexOrRaw(L, &out, isRawArg(L, 2));
 }
 
 fn l_sha256(L: ?*lua.lua_State) callconv(.c) c_int {
-    const data = checkLString(L, 1);
+    const data = helpers.checkBytes(L, 1, allocator, true);
+    defer data.deinit(allocator);
     var out: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(data, &out, .{});
+    std.crypto.hash.sha2.Sha256.hash(data.data, &out, .{});
     return pushHexOrRaw(L, &out, isRawArg(L, 2));
 }
 
 fn l_sha512(L: ?*lua.lua_State) callconv(.c) c_int {
-    const data = checkLString(L, 1);
+    const data = helpers.checkBytes(L, 1, allocator, true);
+    defer data.deinit(allocator);
     var out: [std.crypto.hash.sha2.Sha512.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha512.hash(data, &out, .{});
+    std.crypto.hash.sha2.Sha512.hash(data.data, &out, .{});
     return pushHexOrRaw(L, &out, isRawArg(L, 2));
 }
 
 fn l_hmac_md5(L: ?*lua.lua_State) callconv(.c) c_int {
-    const key = checkLString(L, 1);
-    const data = checkLString(L, 2);
+    const args = checkTwoBytes(L);
+    defer args.key.deinit(allocator);
+    defer args.data.deinit(allocator);
     const H = std.crypto.auth.hmac.Hmac(std.crypto.hash.Md5);
     var out: [H.mac_length]u8 = undefined;
-    H.create(&out, data, key);
+    H.create(&out, args.data.data, args.key.data);
     return pushHexOrRaw(L, &out, isRawArg(L, 3));
 }
 
 fn l_hmac_sha1(L: ?*lua.lua_State) callconv(.c) c_int {
-    const key = checkLString(L, 1);
-    const data = checkLString(L, 2);
+    const args = checkTwoBytes(L);
+    defer args.key.deinit(allocator);
+    defer args.data.deinit(allocator);
     const H = std.crypto.auth.hmac.Hmac(std.crypto.hash.Sha1);
     var out: [H.mac_length]u8 = undefined;
-    H.create(&out, data, key);
+    H.create(&out, args.data.data, args.key.data);
     return pushHexOrRaw(L, &out, isRawArg(L, 3));
 }
 
 fn l_hmac_sha256(L: ?*lua.lua_State) callconv(.c) c_int {
-    const key = checkLString(L, 1);
-    const data = checkLString(L, 2);
+    const args = checkTwoBytes(L);
+    defer args.key.deinit(allocator);
+    defer args.data.deinit(allocator);
     const H = std.crypto.auth.hmac.Hmac(std.crypto.hash.sha2.Sha256);
     var out: [H.mac_length]u8 = undefined;
-    H.create(&out, data, key);
+    H.create(&out, args.data.data, args.key.data);
     return pushHexOrRaw(L, &out, isRawArg(L, 3));
 }
 
 fn l_crc32(L: ?*lua.lua_State) callconv(.c) c_int {
-    const data = checkLString(L, 1);
-    const crc = std.hash.Crc32.hash(data);
+    const data = helpers.checkBytes(L, 1, allocator, true);
+    defer data.deinit(allocator);
+    const crc = std.hash.Crc32.hash(data.data);
     lua.lua_pushnumber(L, @floatFromInt(crc));
     return 1;
 }
 
 fn l_hex_encode(L: ?*lua.lua_State) callconv(.c) c_int {
-    const data = checkLString(L, 1);
-    return pushHexOrRaw(L, data, false);
+    const data = helpers.checkBytes(L, 1, allocator, true);
+    defer data.deinit(allocator);
+    return pushHexOrRaw(L, data.data, false);
 }
 
 fn hexNibble(c: u8) ?u8 {
@@ -118,7 +143,9 @@ fn hexNibble(c: u8) ?u8 {
 }
 
 fn l_hex_decode(L: ?*lua.lua_State) callconv(.c) c_int {
-    const hex = std.mem.trim(u8, checkLString(L, 1), " \t\r\n");
+    const data = helpers.checkBytes(L, 1, allocator, true);
+    defer data.deinit(allocator);
+    const hex = std.mem.trim(u8, data.data, " \t\r\n");
     if (hex.len % 2 != 0) {
         lua.lua_pushnil(L);
         lua.lua_pushstring(L, "hex length must be even");
@@ -146,19 +173,22 @@ fn l_hex_decode(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 fn l_base64_encode(L: ?*lua.lua_State) callconv(.c) c_int {
-    const data = checkLString(L, 1);
+    const data = helpers.checkBytes(L, 1, allocator, true);
+    defer data.deinit(allocator);
     const url_safe = isRawArg(L, 2);
     const enc = if (url_safe) std.base64.url_safe.Encoder else std.base64.standard.Encoder;
-    const out_len = enc.calcSize(data.len);
+    const out_len = enc.calcSize(data.data.len);
     const buf = allocator.alloc(u8, out_len) catch return lua.luaL_error(L, "out of memory");
     defer allocator.free(buf);
-    const res = enc.encode(buf, data);
+    const res = enc.encode(buf, data.data);
     lua.lua_pushlstring(L, res.ptr, res.len);
     return 1;
 }
 
 fn l_base64_decode(L: ?*lua.lua_State) callconv(.c) c_int {
-    const b64 = std.mem.trim(u8, checkLString(L, 1), " \t\r\n");
+    const data = helpers.checkBytes(L, 1, allocator, true);
+    defer data.deinit(allocator);
+    const b64 = std.mem.trim(u8, data.data, " \t\r\n");
     const url_safe = isRawArg(L, 2);
     const dec = if (!std.mem.endsWith(u8, b64, "=") and (b64.len % 4 != 0))
         (if (url_safe) std.base64.url_safe_no_pad.Decoder else std.base64.standard_no_pad.Decoder)
@@ -217,10 +247,16 @@ const AesMode = enum { cbc, ecb, ctr, gcm };
 
 const AesOpts = struct {
     mode: AesMode = .cbc,
-    iv: []const u8 = "",
+    iv: helpers.ByteView = .{ .data = "" },
     pkcs7: bool = true,
-    aad: []const u8 = "",
-    tag: []const u8 = "",
+    aad: helpers.ByteView = .{ .data = "" },
+    tag: helpers.ByteView = .{ .data = "" },
+
+    pub fn deinit(self: AesOpts, alloc: std.mem.Allocator) void {
+        self.iv.deinit(alloc);
+        self.aad.deinit(alloc);
+        self.tag.deinit(alloc);
+    }
 };
 
 fn getOptString(L: ?*lua.lua_State, tbl_idx: c_int, key: [*:0]const u8) ?[]const u8 {
@@ -236,38 +272,11 @@ fn getOptString(L: ?*lua.lua_State, tbl_idx: c_int, key: [*:0]const u8) ?[]const
     return null;
 }
 
-fn parseAesOpts(L: ?*lua.lua_State, idx: c_int) AesOpts {
-    var out = AesOpts{};
-    if (lua.lua_gettop(L) < idx or !lua.lua_istable(L, idx)) return out;
-
-    if (getOptString(L, idx, "mode")) |m| {
-        if (std.ascii.eqlIgnoreCase(m, "cbc")) {
-            out.mode = .cbc;
-        } else if (std.ascii.eqlIgnoreCase(m, "ecb")) {
-            out.mode = .ecb;
-        } else if (std.ascii.eqlIgnoreCase(m, "ctr")) {
-            out.mode = .ctr;
-            out.pkcs7 = false;
-        } else if (std.ascii.eqlIgnoreCase(m, "gcm")) {
-            out.mode = .gcm;
-            out.pkcs7 = false;
-        } else {
-            _ = lua.luaL_error(L, "unsupported AES mode (expected cbc|ecb|ctr|gcm)");
-        }
-    }
-    if (getOptString(L, idx, "iv")) |iv| out.iv = iv;
-    if (getOptString(L, idx, "aad")) |aad| out.aad = aad;
-    if (getOptString(L, idx, "tag")) |tag| out.tag = tag;
-    if (getOptString(L, idx, "padding")) |p| {
-        if (std.ascii.eqlIgnoreCase(p, "none") or std.ascii.eqlIgnoreCase(p, "nopadding")) {
-            out.pkcs7 = false;
-        } else if (std.ascii.eqlIgnoreCase(p, "pkcs7") or std.ascii.eqlIgnoreCase(p, "pkcs5")) {
-            out.pkcs7 = true;
-        } else {
-            _ = lua.luaL_error(L, "unsupported AES padding (expected pkcs7|none)");
-        }
-    }
-    return out;
+fn getOptBytes(L: ?*lua.lua_State, tbl_idx: c_int, key: [*:0]const u8) ?helpers.ByteView {
+    lua.lua_getfield(L, tbl_idx, key);
+    const res = helpers.tryBytes(L, -1, allocator);
+    lua.lua_pop(L, 1);
+    return res;
 }
 
 fn aesEncBlock(comptime key_bits: u16, key: []const u8, dst: *[16]u8, src: *const [16]u8) void {
@@ -301,14 +310,18 @@ fn incCounterBe(ctr: *[16]u8) void {
 
 fn aesEncryptWithBits(L: ?*lua.lua_State, comptime key_bits: u16, key: []const u8, plain: []const u8, opts: AesOpts) c_int {
     if (opts.mode == .gcm) {
-        if (opts.iv.len != 12) return lua.luaL_error(L, "AES-GCM requires 12-byte iv");
+        if (opts.iv.data.len != 12) {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "AES-GCM requires 12-byte iv");
+            return 2;
+        }
         const out = allocator.alloc(u8, plain.len) catch return lua.luaL_error(L, "out of memory");
         defer allocator.free(out);
         var tag: [16]u8 = undefined;
         if (key_bits == 128) {
-            std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out, &tag, plain, opts.aad, opts.iv[0..12].*, key[0..16].*);
+            std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out, &tag, plain, opts.aad.data, opts.iv.data[0..12].*, key[0..16].*);
         } else {
-            std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(out, &tag, plain, opts.aad, opts.iv[0..12].*, key[0..32].*);
+            std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(out, &tag, plain, opts.aad.data, opts.iv.data[0..12].*, key[0..32].*);
         }
         lua.lua_pushlstring(L, out.ptr, out.len);
         lua.lua_pushlstring(L, &tag, 16);
@@ -316,10 +329,10 @@ fn aesEncryptWithBits(L: ?*lua.lua_State, comptime key_bits: u16, key: []const u
     }
 
     if (opts.mode == .ctr) {
-        if (opts.iv.len != 16) return lua.luaL_error(L, "AES-CTR requires 16-byte iv");
+        if (opts.iv.data.len != 16) return lua.luaL_error(L, "AES-CTR requires 16-byte iv");
         const out = allocator.alloc(u8, plain.len) catch return lua.luaL_error(L, "out of memory");
         defer allocator.free(out);
-        var ctr: [16]u8 = opts.iv[0..16].*;
+        var ctr: [16]u8 = opts.iv.data[0..16].*;
         var off: usize = 0;
         while (off < plain.len) {
             var ks: [16]u8 = undefined;
@@ -333,7 +346,7 @@ fn aesEncryptWithBits(L: ?*lua.lua_State, comptime key_bits: u16, key: []const u
         return 1;
     }
 
-    if (opts.mode == .cbc and opts.iv.len != 16) {
+    if (opts.mode == .cbc and opts.iv.data.len != 16) {
         return lua.luaL_error(L, "AES-CBC requires 16-byte iv");
     }
     if (!opts.pkcs7 and (plain.len % 16 != 0)) {
@@ -344,7 +357,7 @@ fn aesEncryptWithBits(L: ?*lua.lua_State, comptime key_bits: u16, key: []const u
     const out = allocator.alloc(u8, total_len) catch return lua.luaL_error(L, "out of memory");
     defer allocator.free(out);
 
-    var prev: [16]u8 = if (opts.mode == .cbc) opts.iv[0..16].* else @splat(0);
+    var prev: [16]u8 = if (opts.mode == .cbc) opts.iv.data[0..16].* else @splat(0);
     const blocks = total_len / 16;
     const pad_val: u8 = @intCast(total_len - plain.len);
 
@@ -366,14 +379,14 @@ fn aesEncryptWithBits(L: ?*lua.lua_State, comptime key_bits: u16, key: []const u
 
 fn aesDecryptWithBits(L: ?*lua.lua_State, comptime key_bits: u16, key: []const u8, cipher: []const u8, opts: AesOpts) c_int {
     if (opts.mode == .gcm) {
-        if (opts.iv.len != 12) return lua.luaL_error(L, "AES-GCM requires 12-byte iv");
-        if (opts.tag.len != 16) return lua.luaL_error(L, "AES-GCM decrypt requires 16-byte tag");
+        if (opts.iv.data.len != 12) return lua.luaL_error(L, "AES-GCM requires 12-byte iv");
+        if (opts.tag.data.len != 16) return lua.luaL_error(L, "AES-GCM decrypt requires 16-byte tag");
         const out = allocator.alloc(u8, cipher.len) catch return lua.luaL_error(L, "out of memory");
         defer allocator.free(out);
         const res = if (key_bits == 128)
-            std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out, cipher, opts.tag[0..16].*, opts.aad, opts.iv[0..12].*, key[0..16].*)
+            std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out, cipher, opts.tag.data[0..16].*, opts.aad.data, opts.iv.data[0..12].*, key[0..16].*)
         else
-            std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(out, cipher, opts.tag[0..16].*, opts.aad, opts.iv[0..12].*, key[0..32].*);
+            std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(out, cipher, opts.tag.data[0..16].*, opts.aad.data, opts.iv.data[0..12].*, key[0..32].*);
         res catch {
             lua.lua_pushnil(L);
             lua.lua_pushstring(L, "AES-GCM authentication failed");
@@ -387,7 +400,7 @@ fn aesDecryptWithBits(L: ?*lua.lua_State, comptime key_bits: u16, key: []const u
         return aesEncryptWithBits(L, key_bits, key, cipher, opts);
     }
 
-    if (opts.mode == .cbc and opts.iv.len != 16) {
+    if (opts.mode == .cbc and opts.iv.data.len != 16) {
         return lua.luaL_error(L, "AES-CBC requires 16-byte iv");
     }
     if (cipher.len == 0 or cipher.len % 16 != 0) {
@@ -399,7 +412,7 @@ fn aesDecryptWithBits(L: ?*lua.lua_State, comptime key_bits: u16, key: []const u
     const out = allocator.alloc(u8, cipher.len) catch return lua.luaL_error(L, "out of memory");
     defer allocator.free(out);
 
-    var prev: [16]u8 = if (opts.mode == .cbc) opts.iv[0..16].* else @splat(0);
+    var prev: [16]u8 = if (opts.mode == .cbc) opts.iv.data[0..16].* else @splat(0);
     const blocks = cipher.len / 16;
     for (0..blocks) |b| {
         const base = b * 16;
@@ -435,26 +448,106 @@ fn aesDecryptWithBits(L: ?*lua.lua_State, comptime key_bits: u16, key: []const u
     return 1;
 }
 
-fn l_aes_encrypt(L: ?*lua.lua_State) callconv(.c) c_int {
-    const key = checkLString(L, 1);
-    const plain = checkLString(L, 2);
-    const opts = parseAesOpts(L, 3);
-    return switch (key.len) {
-        16 => aesEncryptWithBits(L, 128, key, plain, opts),
-        32 => aesEncryptWithBits(L, 256, key, plain, opts),
-        else => lua.luaL_error(L, "AES key must be 16 bytes (AES-128) or 32 bytes (AES-256)"),
+fn validateAesArgsAndRun(L: ?*lua.lua_State, is_decrypt: bool) c_int {
+    const args = checkTwoBytes(L);
+    if (args.key.data.len != 16 and args.key.data.len != 32) {
+        args.key.deinit(allocator);
+        args.data.deinit(allocator);
+        return lua.luaL_error(L, "AES key must be 16 bytes (AES-128) or 32 bytes (AES-256)");
+    }
+    var opts = AesOpts{};
+    if (lua.lua_gettop(L) >= 3 and lua.lua_istable(L, 3)) {
+        if (getOptString(L, 3, "mode")) |m| {
+            if (std.ascii.eqlIgnoreCase(m, "cbc")) {
+                opts.mode = .cbc;
+            } else if (std.ascii.eqlIgnoreCase(m, "ecb")) {
+                opts.mode = .ecb;
+            } else if (std.ascii.eqlIgnoreCase(m, "ctr")) {
+                opts.mode = .ctr;
+                opts.pkcs7 = false;
+            } else if (std.ascii.eqlIgnoreCase(m, "gcm")) {
+                opts.mode = .gcm;
+                opts.pkcs7 = false;
+            } else {
+                args.key.deinit(allocator);
+                args.data.deinit(allocator);
+                opts.deinit(allocator);
+                return lua.luaL_error(L, "unsupported AES mode (expected cbc|ecb|ctr|gcm)");
+            }
+        }
+        if (getOptBytes(L, 3, "iv")) |iv| opts.iv = iv;
+        if (getOptBytes(L, 3, "aad")) |aad| opts.aad = aad;
+        if (getOptBytes(L, 3, "tag")) |tag| opts.tag = tag;
+        if (getOptString(L, 3, "padding")) |p| {
+            if (std.ascii.eqlIgnoreCase(p, "none") or std.ascii.eqlIgnoreCase(p, "nopadding")) {
+                opts.pkcs7 = false;
+            } else if (std.ascii.eqlIgnoreCase(p, "pkcs7") or std.ascii.eqlIgnoreCase(p, "pkcs5")) {
+                opts.pkcs7 = true;
+            } else {
+                args.key.deinit(allocator);
+                args.data.deinit(allocator);
+                opts.deinit(allocator);
+                return lua.luaL_error(L, "unsupported AES padding (expected pkcs7|none)");
+            }
+        }
+    }
+
+    // 在进入可能触发 luaL_error 的加解密分支前检查参数合法性并释放内存
+    if (opts.mode == .gcm and opts.iv.data.len != 12) {
+        args.key.deinit(allocator);
+        args.data.deinit(allocator);
+        opts.deinit(allocator);
+        return lua.luaL_error(L, "AES-GCM requires 12-byte iv");
+    }
+    if (is_decrypt and opts.mode == .gcm and opts.tag.data.len != 16) {
+        args.key.deinit(allocator);
+        args.data.deinit(allocator);
+        opts.deinit(allocator);
+        return lua.luaL_error(L, "AES-GCM decrypt requires 16-byte tag");
+    }
+    if (opts.mode == .ctr and opts.iv.data.len != 16) {
+        args.key.deinit(allocator);
+        args.data.deinit(allocator);
+        opts.deinit(allocator);
+        return lua.luaL_error(L, "AES-CTR requires 16-byte iv");
+    }
+    if (opts.mode == .cbc and opts.iv.data.len != 16) {
+        args.key.deinit(allocator);
+        args.data.deinit(allocator);
+        opts.deinit(allocator);
+        return lua.luaL_error(L, "AES-CBC requires 16-byte iv");
+    }
+    if (!is_decrypt and (opts.mode == .cbc or opts.mode == .ecb) and !opts.pkcs7 and (args.data.data.len % 16 != 0)) {
+        args.key.deinit(allocator);
+        args.data.deinit(allocator);
+        opts.deinit(allocator);
+        return lua.luaL_error(L, "AES without padding requires plaintext multiple of 16 bytes");
+    }
+
+    defer args.key.deinit(allocator);
+    defer args.data.deinit(allocator);
+    defer opts.deinit(allocator);
+
+    if (is_decrypt) {
+        return switch (args.key.data.len) {
+            16 => aesDecryptWithBits(L, 128, args.key.data, args.data.data, opts),
+            32 => aesDecryptWithBits(L, 256, args.key.data, args.data.data, opts),
+            else => unreachable,
+        };
+    }
+    return switch (args.key.data.len) {
+        16 => aesEncryptWithBits(L, 128, args.key.data, args.data.data, opts),
+        32 => aesEncryptWithBits(L, 256, args.key.data, args.data.data, opts),
+        else => unreachable,
     };
 }
 
+fn l_aes_encrypt(L: ?*lua.lua_State) callconv(.c) c_int {
+    return validateAesArgsAndRun(L, false);
+}
+
 fn l_aes_decrypt(L: ?*lua.lua_State) callconv(.c) c_int {
-    const key = checkLString(L, 1);
-    const cipher = checkLString(L, 2);
-    const opts = parseAesOpts(L, 3);
-    return switch (key.len) {
-        16 => aesDecryptWithBits(L, 128, key, cipher, opts),
-        32 => aesDecryptWithBits(L, 256, key, cipher, opts),
-        else => lua.luaL_error(L, "AES key must be 16 bytes (AES-128) or 32 bytes (AES-256)"),
-    };
+    return validateAesArgsAndRun(L, true);
 }
 
 fn pushFlateError(L: ?*lua.lua_State, prefix: []const u8, err: anyerror) c_int {
@@ -496,12 +589,13 @@ fn parseDeflateOpts(L: ?*lua.lua_State, idx: c_int) DeflateOpts {
 }
 
 fn l_gzip(L: ?*lua.lua_State) callconv(.c) c_int {
-    const data = checkLString(L, 1);
+    const data = helpers.checkBytes(L, 1, allocator, true);
+    defer data.deinit(allocator);
     const level: i64 = if (lua.lua_gettop(L) >= 2 and !lua.lua_isnil(L, 2))
         @intCast(lua.luaL_checkinteger(L, 2))
     else
         6;
-    const out = flate_codec.compressFlateAlloc(allocator, data, .gzip, level) catch |err| {
+    const out = flate_codec.compressFlateAlloc(allocator, data.data, .gzip, level) catch |err| {
         return pushFlateError(L, "Crypto.gzip failed", err);
     };
     defer allocator.free(out);
@@ -510,8 +604,9 @@ fn l_gzip(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 fn l_gunzip(L: ?*lua.lua_State) callconv(.c) c_int {
-    const data = checkLString(L, 1);
-    const out = flate_codec.decompressFlateAlloc(allocator, data, .gzip, flate_codec.DEFAULT_MAX_DECOMPRESS_BYTES) catch |err| {
+    const data = helpers.checkBytes(L, 1, allocator, true);
+    defer data.deinit(allocator);
+    const out = flate_codec.decompressFlateAlloc(allocator, data.data, .gzip, flate_codec.DEFAULT_MAX_DECOMPRESS_BYTES) catch |err| {
         return pushFlateError(L, "Crypto.gunzip failed", err);
     };
     defer allocator.free(out);
@@ -520,10 +615,11 @@ fn l_gunzip(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 fn l_deflate(L: ?*lua.lua_State) callconv(.c) c_int {
-    const data = checkLString(L, 1);
+    const data = helpers.checkBytes(L, 1, allocator, true);
+    defer data.deinit(allocator);
     const opts = parseDeflateOpts(L, 2);
     const container: std.compress.flate.Container = if (opts.explicit == true) .raw else .zlib;
-    const out = flate_codec.compressFlateAlloc(allocator, data, container, opts.level) catch |err| {
+    const out = flate_codec.compressFlateAlloc(allocator, data.data, container, opts.level) catch |err| {
         return pushFlateError(L, "Crypto.deflate failed", err);
     };
     defer allocator.free(out);
@@ -532,12 +628,13 @@ fn l_deflate(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 fn l_inflate(L: ?*lua.lua_State) callconv(.c) c_int {
-    const data = checkLString(L, 1);
+    const data = helpers.checkBytes(L, 1, allocator, true);
+    defer data.deinit(allocator);
     const opts = parseDeflateOpts(L, 2);
     const out = if (opts.explicit) |raw|
-        flate_codec.decompressFlateAlloc(allocator, data, if (raw) .raw else .zlib, flate_codec.DEFAULT_MAX_DECOMPRESS_BYTES)
+        flate_codec.decompressFlateAlloc(allocator, data.data, if (raw) .raw else .zlib, flate_codec.DEFAULT_MAX_DECOMPRESS_BYTES)
     else
-        flate_codec.inflateAutoAlloc(allocator, data, flate_codec.DEFAULT_MAX_DECOMPRESS_BYTES);
+        flate_codec.inflateAutoAlloc(allocator, data.data, flate_codec.DEFAULT_MAX_DECOMPRESS_BYTES);
     const bytes = out catch |err| {
         return pushFlateError(L, "Crypto.inflate failed", err);
     };

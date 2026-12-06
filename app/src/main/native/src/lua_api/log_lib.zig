@@ -204,8 +204,10 @@ fn formatHexdump(allocator: std.mem.Allocator, base_addr: usize, bytes: []const 
 }
 
 fn buildHexDumpFromArgs(L: ?*lua.lua_State, allocator: std.mem.Allocator) ?[]u8 {
-    // 若第 1 个参数是字符串，优先识别是否为 "0x..." 十六进制地址；否则按原始字节流处理
-    var raw_slice: ?[]const u8 = null;
+    // 若第 1 个参数是字符串，优先识别是否为 "0x..." 十六进制地址；否则按原始字节流处理；
+    // 若第 1 个参数是 Java byte[] 或 ByteBuffer，也直接按字节流转储。
+    var raw_view: ?helpers.ByteView = null;
+    defer if (raw_view) |v| v.deinit(allocator);
     var base_addr: usize = 0;
 
     if (lua.lua_type(L, 1) == lua.LUA_TSTRING) {
@@ -215,13 +217,16 @@ fn buildHexDumpFromArgs(L: ?*lua.lua_State, allocator: std.mem.Allocator) ?[]u8 
         if (std.mem.startsWith(u8, s, "0x") or std.mem.startsWith(u8, s, "0X")) {
             base_addr = helpers.checkAddr(L, 1) orelse return null;
         } else {
-            raw_slice = s;
+            raw_view = .{ .data = s };
         }
+    } else if (helpers.tryBytes(L, 1, allocator)) |bv| {
+        raw_view = bv;
     } else {
         base_addr = helpers.checkAddr(L, 1) orelse return null;
     }
 
-    if (raw_slice) |bytes| {
+    if (raw_view) |bv| {
+        const bytes = bv.data;
         const dump_len: usize = if (lua.lua_gettop(L) >= 2 and !lua.lua_isnil(L, 2)) blk: {
             const req = lua.luaL_checkinteger(L, 2);
             if (req <= 0) return allocator.dupe(u8, "") catch null;

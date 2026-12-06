@@ -560,6 +560,26 @@ object JavaBridge {
         return InMemoryDexClassLoader(ByteBuffer.wrap(dexBytes), parent ?: getAppClassLoader())
     }
 
+    @JvmStatic
+    fun byteBufferRemaining(buf: ByteBuffer): Int {
+        return buf.remaining()
+    }
+
+    @JvmStatic
+    fun copyByteBufferBytes(buf: ByteBuffer, offset: Int, length: Int): ByteArray {
+        val dup = buf.duplicate()
+        val avail = dup.remaining()
+        if (avail <= 0) return ByteArray(0)
+        val start = offset.coerceIn(0, avail)
+        val maxLen = avail - start
+        val count = if (length < 0) maxLen else length.coerceIn(0, maxLen)
+        if (count <= 0) return ByteArray(0)
+        dup.position(dup.position() + start)
+        val out = ByteArray(count)
+        dup.get(out)
+        return out
+    }
+
     // ==================== 类、方法、字段反射 ====================
 
     private fun safeDeclaredMethods(cls: Class<*>): Array<Method> {

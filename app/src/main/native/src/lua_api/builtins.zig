@@ -116,6 +116,15 @@ const LUA_DUMP_SCRIPT =
     \\-- ==================== REPL 自动摘要格式化 ====================
     \\function __SPLYRA_REPL_FORMAT(val)
     \\    local t = type(val)
+    \\    if t == "userdata" then
+    \\        local JavaMod = package.loaded["Java"]
+    \\        if type(JavaMod) == "table" and type(JavaMod._bytesPreview) == "function" then
+    \\            local ok, kind, total, hex = pcall(JavaMod._bytesPreview, val, 24)
+    \\            if ok and kind then
+    \\                return string.format("%s  (%s[%d]: %s)", tostring(val), kind, total, hex)
+    \\            end
+    \\        end
+    \\    end
     \\    if t == "table" then
     \\        local mt = getmetatable(val)
     \\        if mt and mt.__tostring then
