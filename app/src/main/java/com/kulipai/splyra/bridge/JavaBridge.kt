@@ -63,7 +63,10 @@ object JavaBridge {
     private var topActivityRef: WeakReference<Activity>? = null
 
     private val logFileInitialized = AtomicBoolean(false)
-    private const val MAX_LOG_FILES = 30
+    const val DEFAULT_MAX_LOG_FILES = 30
+
+    @Volatile
+    var maxLogFiles = DEFAULT_MAX_LOG_FILES
 
     @Volatile
     private var packageReady = false
@@ -363,14 +366,17 @@ object JavaBridge {
                     Log.w(TAG, "Persistent log disabled: no writable splyra_logs dir for ${app.packageName}")
                     return@Thread
                 }
-                val existing = dir.listFiles { f -> f.isFile && f.name.endsWith(".log") }
-                if (existing != null && existing.size >= MAX_LOG_FILES) {
-                    existing.sortBy { it.lastModified() }
-                    val removeCount = existing.size - (MAX_LOG_FILES - 1)
-                    for (i in 0 until removeCount) {
-                        try {
-                            existing[i].delete()
-                        } catch (_: Throwable) {
+                val limit = maxLogFiles
+                if (limit > 0) {
+                    val existing = dir.listFiles { f -> f.isFile && f.name.endsWith(".log") }
+                    if (existing != null && existing.size >= limit) {
+                        existing.sortBy { it.lastModified() }
+                        val removeCount = existing.size - (limit - 1)
+                        for (i in 0 until removeCount) {
+                            try {
+                                existing[i].delete()
+                            } catch (_: Throwable) {
+                            }
                         }
                     }
                 }

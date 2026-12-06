@@ -100,6 +100,7 @@ import top.yukonga.miuix.kmp.icon.extended.Edit
 import top.yukonga.miuix.kmp.icon.extended.Folder
 import top.yukonga.miuix.kmp.icon.extended.Import
 import top.yukonga.miuix.kmp.icon.extended.More
+import top.yukonga.miuix.kmp.icon.extended.Notes
 import top.yukonga.miuix.kmp.icon.extended.Play
 import top.yukonga.miuix.kmp.icon.extended.Refresh
 import top.yukonga.miuix.kmp.icon.extended.SelectAll
@@ -162,20 +163,20 @@ fun ProjectsScreen(
 
     fun toggleDeploymentPause(item: DeployedScriptItem, nextPaused: Boolean) {
         deployments = deployments.map { current ->
-            if (current.packageName == item.packageName && current.isGlobalDefault == item.isGlobalDefault) {
+            if (current.deploymentKey == item.deploymentKey) {
                 current.copy(isPaused = nextPaused)
             } else {
                 current
             }
         }
-        toggleJobs[item.packageName]?.cancel()
-        toggleJobs[item.packageName] = scope.launch {
+        toggleJobs[item.deploymentKey]?.cancel()
+        toggleJobs[item.deploymentKey] = scope.launch {
             val ok = withContext(Dispatchers.IO) {
                 DeploymentRepository.setPaused(context, lsposedService, item, nextPaused)
             }
             if (!ok) {
                 deployments = deployments.map { current ->
-                    if (current.packageName == item.packageName && current.isGlobalDefault == item.isGlobalDefault) {
+                    if (current.deploymentKey == item.deploymentKey) {
                         current.copy(isPaused = !nextPaused)
                     } else {
                         current
@@ -194,6 +195,42 @@ fun ProjectsScreen(
         }
     }
 
+    fun toggleProjectLog(project: SplyraProject) {
+        val nextEnabled = !project.logEnabled
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                ProjectRepository.setProjectLogEnabled(context, project, nextEnabled)
+                DeploymentRepository.setLogEnabledForProject(context, lsposedService, project, nextEnabled)
+            }
+            reloadProjects()
+            reloadDeployments()
+            toast.info(
+                context.getString(
+                    if (nextEnabled) R.string.projects_log_toggled_on else R.string.projects_log_toggled_off,
+                    project.name,
+                ),
+            )
+        }
+    }
+
+    fun toggleDeploymentLog(item: DeployedScriptItem, matchedProject: SplyraProject?) {
+        val nextEnabled = !item.logEnabled
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                matchedProject?.let { ProjectRepository.setProjectLogEnabled(context, it, nextEnabled) }
+                DeploymentRepository.setLogEnabled(context, lsposedService, item, nextEnabled)
+            }
+            reloadProjects()
+            reloadDeployments()
+            toast.info(
+                context.getString(
+                    if (nextEnabled) R.string.projects_log_toggled_on else R.string.projects_log_toggled_off,
+                    item.projectName ?: item.appLabel,
+                ),
+            )
+        }
+    }
+
     LaunchedEffect(refreshTick, lsposedService, mediaTreeUri) {
         reloadProjects()
         deployments = withContext(Dispatchers.IO) {
@@ -201,8 +238,19 @@ fun ProjectsScreen(
         }
     }
 
-    val deploymentsByPkg = remember(deployments) {
-        deployments.filter { !it.isGlobalDefault }.associateBy { it.packageName }
+    fun findDeployedForProject(project: SplyraProject): DeployedScriptItem? {
+        if (project.targetPackage.isBlank()) return null
+        val slot = ProjectRepository.sanitizeSlotId(project.id)
+        return deployments.firstOrNull { !it.isGlobalDefault && it.projectId == project.id }
+            ?: deployments.firstOrNull {
+                !it.isGlobalDefault && it.slotId == slot && it.packageName == project.targetPackage
+            }
+            ?: deployments.firstOrNull {
+                !it.isGlobalDefault &&
+                    it.slotId == null &&
+                    it.packageName == project.targetPackage &&
+                    (it.matchedLocalProjectId == project.id || it.projectName == project.name)
+            }
     }
 
     LaunchedEffect(isPageActive) {
@@ -464,10 +512,8 @@ fun ProjectsScreen(
                         } else {
                             items(projects, key = { it.id }) { project ->
                                 val isSelected = project.id in selectedIds
-                                val deployedItem = if (project.targetPackage.isNotEmpty()) {
-                                    deploymentsByPkg[project.targetPackage]
-                                } else {
-                                    null
+                                val deployedItem = remember(deployments, project.id, project.targetPackage, project.name) {
+                                    findDeployedForProject(project)
                                 }
                                 ProjectItemCard(
                                     project = project,
@@ -543,6 +589,18 @@ fun ProjectsScreen(
                                             }
                                             add(
                                                 GlassMenuItem(
+                                                    id = "toggle_log",
+                                                    label = context.getString(R.string.projects_menu_log_file),
+                                                    summary = context.getString(
+                                                        if (project.logEnabled) R.string.projects_log_on else R.string.projects_log_off,
+                                                    ),
+                                                    icon = MiuixIcons.Regular.Notes,
+                                                    selected = project.logEnabled,
+                                                    onClick = { toggleProjectLog(project) },
+                                                ),
+                                            )
+                                            add(
+                                                GlassMenuItem(
                                                     id = "build_apk",
                                                     label = context.getString(R.string.projects_menu_build_apk),
                                                     icon = MiuixIcons.Download,
@@ -590,7 +648,7 @@ fun ProjectsScreen(
                         } else {
                             items(
                                 deployments,
-                                key = { "dep_${if (it.isGlobalDefault) "__global__" else it.packageName}" },
+                                key = { "dep_${it.deploymentKey}" },
                             ) { item ->
                                 DeployedScriptCard(
                                     item = item,
@@ -621,6 +679,20 @@ fun ProjectsScreen(
                                             val matchedProject = item.matchedLocalProjectId?.let { id ->
                                                 projects.firstOrNull { it.id == id }
                                             }
+                                            if (item.slotId != null) {
+                                                add(
+                                                    GlassMenuItem(
+                                                        id = "toggle_log_deployed",
+                                                        label = context.getString(R.string.projects_menu_log_file),
+                                                        summary = context.getString(
+                                                            if (item.logEnabled) R.string.projects_log_on else R.string.projects_log_off,
+                                                        ),
+                                                        icon = MiuixIcons.Regular.Notes,
+                                                        selected = item.logEnabled,
+                                                        onClick = { toggleDeploymentLog(item, matchedProject) },
+                                                    ),
+                                                )
+                                            }
                                             if (matchedProject != null) {
                                                 add(
                                                     GlassMenuItem(
@@ -645,7 +717,7 @@ fun ProjectsScreen(
                                         menuState.open(
                                             anchorBounds = anchorBounds,
                                             horizontalAlignment = Alignment.End,
-                                            anchorKey = "deployed_${item.packageName}",
+                                            anchorKey = "deployed_${item.deploymentKey}",
                                             items = menuItems,
                                         )
                                     },
@@ -685,12 +757,23 @@ fun ProjectsScreen(
             projects = targets,
             onDismiss = { pendingDeleteProjects = null },
             onConfirmDelete = {
-                val count = ProjectRepository.deleteProjects(targets)
                 pendingDeleteProjects = null
                 selectionMode = false
                 selectedIds = emptySet()
-                reloadProjects()
-                toast.success(context.getString(R.string.projects_deleted_count, count))
+                scope.launch {
+                    val (count, purged) = withContext(Dispatchers.IO) {
+                        val removedDeps = DeploymentRepository.removeDeploymentsForProjects(context, lsposedService, targets)
+                        val deletedProjs = ProjectRepository.deleteProjects(targets)
+                        deletedProjs to removedDeps
+                    }
+                    reloadProjects()
+                    reloadDeployments()
+                    if (purged > 0) {
+                        toast.success(context.getString(R.string.projects_deleted_with_deploy_count, count, purged))
+                    } else {
+                        toast.success(context.getString(R.string.projects_deleted_count, count))
+                    }
+                }
             },
         )
     }
@@ -1077,6 +1160,22 @@ private fun DeployedScriptCard(
                         maxLines = 1,
                     )
                 }
+                if (item.slotId != null && !item.logEnabled) {
+                    Box(
+                        modifier = Modifier
+                            .clip(Capsule())
+                            .background(colors.errorContainer.copy(alpha = 0.72f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.projects_log_disabled_badge),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.onErrorContainer,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
     }
@@ -1182,6 +1281,22 @@ private fun ProjectItemCard(
                                 } else {
                                     colors.onPrimaryContainer
                                 },
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    if (!project.logEnabled) {
+                        Box(
+                            modifier = Modifier
+                                .clip(Capsule())
+                                .background(colors.errorContainer.copy(alpha = 0.72f))
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.projects_log_disabled_badge),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onErrorContainer,
                                 maxLines = 1,
                             )
                         }

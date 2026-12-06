@@ -130,6 +130,209 @@ fn nativeStartEngineBundle(
     runMountedBundleLocked(L);
 }
 
+const CREATE_PROJECT_ENV_LUA: [*:0]const u8 =
+    \\function __SPLYRA_CREATE_PROJECT_ENV(slotIdx, slotId, scopedBundle)
+    \\    local env = setmetatable({}, { __index = _G })
+    \\    local localLoaded = {}
+    \\    env.Bundle = scopedBundle
+    \\    env.require = function(modName)
+    \\        if modName == "Bundle" then
+    \\            return scopedBundle
+    \\        end
+    \\        local cached = localLoaded[modName]
+    \\        if cached ~= nil then
+    \\            return cached
+    \\        end
+    \\        local loader, err = __SPLYRA_LOAD_SLOT_MODULE(slotIdx, modName)
+    \\        if err ~= nil then
+    \\            error(err)
+    \\        end
+    \\        if type(loader) == "function" then
+    \\            setfenv(loader, env)
+    \\            local res = loader(modName)
+    \\            if res == nil then res = true end
+    \\            localLoaded[modName] = res
+    \\            return res
+    \\        end
+    \\        return _G.require(modName)
+    \\    end
+    \\    local envs = rawget(_G, "__SPLYRA_PROJECT_ENVS")
+    \\    if type(envs) ~= "table" then
+    \\        envs = {}
+    \\        rawset(_G, "__SPLYRA_PROJECT_ENVS", envs)
+    \\    end
+    \\    table.insert(envs, { id = slotId, slot = slotIdx, env = env })
+    \\    return env
+    \\end
+;
+
+fn ensureScopedEnvHelperLocked(L: ?*lua.lua_State) bool {
+    _ = lua.lua_getglobal(L, "__SPLYRA_CREATE_PROJECT_ENV");
+    const exists = lua.lua_isfunction(L, -1);
+    lua.lua_pop(L, 1);
+    if (exists) return true;
+
+    if (lua.luaL_loadstring(L, CREATE_PROJECT_ENV_LUA) != lua.LUA_OK or
+        lua.lua_pcall(L, 0, 0, 0) != lua.LUA_OK)
+    {
+        var err_len: usize = 0;
+        const err_ptr = lua.lua_tolstring(L, -1, &err_len);
+        const err: []const u8 = if (err_ptr != null) err_ptr[0..err_len] else "unknown error";
+        log.e(TAG, "Failed to install __SPLYRA_CREATE_PROJECT_ENV: {s}", .{err});
+        lua.lua_pop(L, 1);
+        return false;
+    }
+    return true;
+}
+
+fn runScopedBundleLocked(L: ?*lua.lua_State, slot_idx: usize, slot_id: []const u8) void {
+    const entry = bundle.resolveEntryScriptInSlot(slot_idx) orelse {
+        log.e(TAG, "[{s}] No entry script found inside .sly bundle", .{slot_id});
+        return;
+    };
+    if (!ensureScopedEnvHelperLocked(L)) return;
+
+    const top = lua.lua_gettop(L);
+    defer lua.lua_settop(L, top);
+
+    bundle.setActiveSlot(slot_idx);
+
+    _ = lua.lua_getglobal(L, "__SPLYRA_CREATE_PROJECT_ENV");
+    lua.lua_pushinteger(L, @intCast(slot_idx));
+    lua.lua_pushlstring(L, slot_id.ptr, slot_id.len);
+    bundle_lib.pushScopedBundle(L, slot_idx);
+    if (lua.lua_pcall(L, 3, 1, 0) != lua.LUA_OK) {
+        var err_len: usize = 0;
+        const err_ptr = lua.lua_tolstring(L, -1, &err_len);
+        const err: []const u8 = if (err_ptr != null) err_ptr[0..err_len] else "unknown error";
+        log.e(TAG, "[{s}] create env error: {s}", .{ slot_id, err });
+        return;
+    }
+    const env_idx = lua.lua_gettop(L);
+
+    var chunk_buf: [320:0]u8 = @splat(0);
+    const chunk_prefix = std.fmt.bufPrint(&chunk_buf, "@{s}/{s}", .{ slot_id, entry.name }) catch "@bundle";
+    const c_len = @min(chunk_prefix.len, chunk_buf.len - 1);
+    chunk_buf[c_len] = 0;
+
+    if (lua.luaL_loadbuffer(L, entry.data.ptr, entry.data.len, @ptrCast(&chunk_buf)) != lua.LUA_OK) {
+        var err_len: usize = 0;
+        const err_ptr = lua.lua_tolstring(L, -1, &err_len);
+        const err: []const u8 = if (err_ptr != null) err_ptr[0..err_len] else "unknown error";
+        log.e(TAG, "[{s}] Lua load error: {s}", .{ slot_id, err });
+        return;
+    }
+
+    lua.lua_pushvalue(L, env_idx);
+    _ = lua.lua_setfenv(L, -2);
+    if (lua.lua_pcall(L, 0, lua.LUA_MULTRET, 0) != lua.LUA_OK) {
+        var err_len: usize = 0;
+        const err_ptr = lua.lua_tolstring(L, -1, &err_len);
+        const err: []const u8 = if (err_ptr != null) err_ptr[0..err_len] else "unknown error";
+        log.e(TAG, "[{s}] Lua init error: {s}", .{ slot_id, err });
+        return;
+    }
+
+    lua.lua_pushstring(L, "onNativeInit");
+    lua.lua_rawget(L, env_idx);
+    if (lua.lua_isfunction(L, -1)) {
+        if (lua.lua_pcall(L, 0, 0, 0) != lua.LUA_OK) {
+            var err_len: usize = 0;
+            const err_ptr = lua.lua_tolstring(L, -1, &err_len);
+            const err: []const u8 = if (err_ptr != null) err_ptr[0..err_len] else "unknown error";
+            log.e(TAG, "[{s}] onNativeInit error: {s}", .{ slot_id, err });
+        }
+    }
+}
+
+fn nativeStartEngineMultiBundle(
+    env: [*c]jni.JNIEnv,
+    thiz: jni.jobject,
+    code_fds: jni.jintArray,
+    res_fds: jni.jintArray,
+    slot_ids: jni.jobjectArray,
+    process_name: jni.jstring,
+) callconv(.c) void {
+    if (code_fds == null or res_fds == null or slot_ids == null) return;
+    const get_len = env.*.*.GetArrayLength orelse return;
+    const raw_len = get_len(env, code_fds);
+    if (raw_len <= 0) return;
+
+    const get_int_elems = env.*.*.GetIntArrayElements orelse return;
+    const rel_int_elems = env.*.*.ReleaseIntArrayElements orelse return;
+    const code_ptr = get_int_elems(env, code_fds, null) orelse return;
+    defer rel_int_elems(env, code_fds, code_ptr, 2);
+
+    const res_len = get_len(env, res_fds);
+    const res_ptr = get_int_elems(env, res_fds, null);
+    defer if (res_ptr != null) rel_int_elems(env, res_fds, res_ptr, 2);
+
+    const id_len = get_len(env, slot_ids);
+    const total: usize = @intCast(raw_len);
+    const mounted_cap: usize = @min(total, bundle.MAX_SLOTS);
+
+    bundle.unmountAll();
+    const MountedMeta = struct {
+        slot_idx: usize = 0,
+        id_buf: [64]u8 = @splat(0),
+        id_len: usize = 0,
+    };
+    var mounted: [bundle.MAX_SLOTS]MountedMeta = @splat(.{});
+    var mounted_n: usize = 0;
+
+    var i: usize = 0;
+    while (i < total) : (i += 1) {
+        const cfd: c_int = @intCast(code_ptr[i]);
+        const rfd: c_int = if (res_ptr != null and i < @as(usize, @intCast(res_len))) @intCast(res_ptr[i]) else -1;
+        if (i >= mounted_cap) {
+            if (cfd >= 0) _ = bionic.close(cfd);
+            if (rfd >= 0) _ = bionic.close(rfd);
+            continue;
+        }
+        if (bundle.appendFds(cfd, rfd)) |slot_idx| {
+            var meta: MountedMeta = .{ .slot_idx = slot_idx };
+            var resolved = false;
+            if (i < @as(usize, @intCast(id_len))) {
+                if (env.*.*.GetObjectArrayElement) |get_obj| {
+                    if (get_obj(env, slot_ids, @intCast(i))) |obj| {
+                        defer if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, obj);
+                        const jstr: jni.jstring = @ptrCast(obj);
+                        if (env.*.*.GetStringUTFChars.?(env, jstr, null)) |cstr| {
+                            defer env.*.*.ReleaseStringUTFChars.?(env, jstr, cstr);
+                            const span = std.mem.span(@as([*:0]const u8, @ptrCast(cstr)));
+                            const cn = @min(span.len, meta.id_buf.len);
+                            if (cn > 0) @memcpy(meta.id_buf[0..cn], span[0..cn]);
+                            meta.id_len = cn;
+                            resolved = cn > 0;
+                        }
+                    }
+                }
+            }
+            if (!resolved) {
+                const fb = std.fmt.bufPrint(&meta.id_buf, "slot_{d}", .{slot_idx}) catch "slot";
+                meta.id_len = fb.len;
+            }
+            mounted[mounted_n] = meta;
+            mounted_n += 1;
+        }
+    }
+
+    lua_engine.lock();
+    defer lua_engine.unlock();
+
+    const L = initEngineLocked(env, thiz, process_name, true) orelse return;
+    if (mounted_n == 0) {
+        log.e(TAG, "Multi-bundle mount failed; skipping startup scripts", .{});
+        return;
+    }
+
+    var k: usize = 0;
+    while (k < mounted_n) : (k += 1) {
+        runScopedBundleLocked(L, mounted[k].slot_idx, mounted[k].id_buf[0..mounted[k].id_len]);
+    }
+    bundle.setActiveSlot(0);
+}
+
 fn nativeStartEngineEmbeddedApk(
     env: [*c]jni.JNIEnv,
     thiz: jni.jobject,
@@ -444,6 +647,11 @@ const splyra_module_methods = [_]jni.JNINativeMethod{
         .name = "nativeStartEngineBundle",
         .signature = "(IILjava/lang/String;)V",
         .fnPtr = @ptrCast(@constCast(&nativeStartEngineBundle)),
+    },
+    .{
+        .name = "nativeStartEngineMultiBundle",
+        .signature = "([I[I[Ljava/lang/String;Ljava/lang/String;)V",
+        .fnPtr = @ptrCast(@constCast(&nativeStartEngineMultiBundle)),
     },
     .{
         .name = "nativeStartEngineEmbeddedApk",

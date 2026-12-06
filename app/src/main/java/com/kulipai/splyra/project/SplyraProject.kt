@@ -16,6 +16,7 @@ data class SplyraProject(
     val description: String,
     val lastModified: Long,
     val fileCount: Int,
+    val logEnabled: Boolean = true,
 )
 
 enum class ProjectTemplate(

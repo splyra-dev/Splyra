@@ -56,6 +56,7 @@ object ProjectRepository {
         val targetPkg = json?.optString("package", "")?.trim().orEmpty()
         val entry = json?.optString("entry", "")?.takeIf { it.isNotBlank() } ?: "src/main.lua"
         val description = json?.optString("description", "")?.trim().orEmpty()
+        val logEnabled = json?.optBoolean("logEnabled", true) ?: true
 
         var latestMod = dir.lastModified()
         var fileCount = 0
@@ -76,6 +77,7 @@ object ProjectRepository {
             description = description,
             lastModified = latestMod,
             fileCount = fileCount,
+            logEnabled = logEnabled,
         )
     }
 
@@ -112,6 +114,7 @@ object ProjectRepository {
             put("package", cleanPkg)
             put("entry", "src/main.lua")
             put("luac", false)
+            put("logEnabled", true)
             put("description", description.trim().ifEmpty { "Splyra Xposed Module ($cleanName)" })
             put("author", "")
             put("scope", JSONArray().apply { if (cleanPkg.isNotEmpty()) put(cleanPkg) })
@@ -140,6 +143,25 @@ object ProjectRepository {
 
         return parseProject(projectDir)
             ?: throw IllegalStateException("Failed to initialize project at ${projectDir.absolutePath}")
+    }
+
+    fun sanitizeSlotId(rawId: String): String {
+        val cleaned = rawId.trim().lowercase()
+            .replace(Regex("[^a-z0-9._-]+"), "-")
+            .replace("__", "_")
+            .trim('-')
+            .take(48)
+        return cleaned.ifEmpty { "project" }
+    }
+
+    fun setProjectLogEnabled(context: Context, project: SplyraProject, enabled: Boolean): SplyraProject {
+        val manifestFile = File(project.dir, "splyra.json")
+        val json = runCatching {
+            if (manifestFile.isFile) JSONObject(manifestFile.readText(Charsets.UTF_8)) else JSONObject()
+        }.getOrElse { JSONObject() }
+        json.put("logEnabled", enabled)
+        manifestFile.writeText(json.toString(2) + "\n", Charsets.UTF_8)
+        return findProject(context, project.id) ?: project.copy(logEnabled = enabled)
     }
 
     fun deleteProjects(projects: List<SplyraProject>): Int {
@@ -281,8 +303,10 @@ object ProjectRepository {
 
         val codeBytes = buildZipStoredBytes(codeEntries)
         val resBytes = if (resEntries.isNotEmpty()) buildZipStoredBytes(resEntries) else null
+        val slotId = sanitizeSlotId(refreshed.id)
 
-        val storageMode = SplyraSettings.current(context).storageChannel
+        val settings = SplyraSettings.current(context)
+        val storageMode = settings.storageChannel
         val hasRemote = storageMode != StorageChannelMode.MEDIA_SAF_ONLY &&
             service != null &&
             runCatching { (service.frameworkProperties and XposedService.PROP_CAP_REMOTE) != 0L }
@@ -290,16 +314,52 @@ object ProjectRepository {
 
         if (hasRemote && service != null) {
             val remoteOk = runCatching {
-                val codeName = "splyra_code_$pkg.sly"
-                val resName = "splyra_res_$pkg.sly"
-                runCatching { service.deleteRemoteFile("splyra_$pkg.lua") }
-                runCatching { service.deleteRemoteFile("splyra_$pkg.luac") }
-                runCatching { service.deleteRemoteFile("splyra_disabled_$pkg") }
+                val codeName = "splyra_pcode_${pkg}__${slotId}.sly"
+                val resName = "splyra_pres_${pkg}__${slotId}.sly"
+                val idxName = "splyra_idx_$pkg.json"
                 writeRemoteFile(service, codeName, codeBytes)
                 if (resBytes != null) {
                     writeRemoteFile(service, resName, resBytes)
                 } else {
                     runCatching { service.deleteRemoteFile(resName) }
+                }
+
+                val existingIdx = DeploymentRepository.readRemoteText(service, idxName)
+                val updatedIdx = DeploymentRepository.upsertIndexedProjectJson(
+                    existingRaw = existingIdx,
+                    entry = DeploymentRepository.IndexedProjectEntry(
+                        id = refreshed.id,
+                        slot = slotId,
+                        name = refreshed.name,
+                        version = refreshed.version,
+                        paused = false,
+                        logEnabled = refreshed.logEnabled,
+                        hasRes = resBytes != null,
+                        updatedAt = System.currentTimeMillis(),
+                    ),
+                    maxLogFiles = settings.maxLogFiles,
+                )
+                writeRemoteFile(service, idxName, updatedIdx.toByteArray(Charsets.UTF_8))
+                writeRemoteFile(
+                    service,
+                    DeploymentRepository.REMOTE_CONFIG_FILE,
+                    DeploymentRepository.buildGlobalConfigJson(settings.maxLogFiles).toByteArray(Charsets.UTF_8),
+                )
+
+                val legacyCodeName = "splyra_code_$pkg.sly"
+                val existingRemoteFiles = runCatching { service.listRemoteFiles().toHashSet() }.getOrDefault(emptySet())
+                if (legacyCodeName in existingRemoteFiles) {
+                    val legacySize = runCatching { service.openRemoteFile(legacyCodeName).use { it.statSize } }.getOrDefault(-1L)
+                    if (legacySize == 0L) {
+                        runCatching { service.deleteRemoteFile(legacyCodeName) }
+                    } else {
+                        val legacyMeta = DeploymentRepository.readManifestFromRemoteZip(service, legacyCodeName)
+                        if (legacyMeta != null && legacyMeta.first == refreshed.name) {
+                            runCatching { service.deleteRemoteFile(legacyCodeName) }
+                            runCatching { service.deleteRemoteFile("splyra_res_$pkg.sly") }
+                            runCatching { service.deleteRemoteFile("splyra_disabled_$pkg") }
+                        }
+                    }
                 }
             }
             if (remoteOk.isSuccess) {
@@ -321,14 +381,40 @@ object ProjectRepository {
         }
 
         if (MediaSafStorage.getAuthorizedTreeUri(context) != null) {
-            val codeOk = MediaSafStorage.writePackageFile(context, pkg, "code.sly", codeBytes)
+            val codeOk = MediaSafStorage.writePackageFile(context, pkg, "pcode_$slotId.sly", codeBytes)
             val resOk = if (resBytes != null) {
-                MediaSafStorage.writePackageFile(context, pkg, "res.sly", resBytes)
+                MediaSafStorage.writePackageFile(context, pkg, "pres_$slotId.sly", resBytes)
             } else {
+                MediaSafStorage.deletePackageFile(context, pkg, "pres_$slotId.sly")
                 true
             }
             if (codeOk && resOk) {
-                MediaSafStorage.setPackageDisabled(context, pkg, false)
+                val existingIdx = MediaSafStorage.readPackageFileBytes(context, pkg, "index.json")
+                    ?.toString(Charsets.UTF_8)
+                val updatedIdx = DeploymentRepository.upsertIndexedProjectJson(
+                    existingRaw = existingIdx,
+                    entry = DeploymentRepository.IndexedProjectEntry(
+                        id = refreshed.id,
+                        slot = slotId,
+                        name = refreshed.name,
+                        version = refreshed.version,
+                        paused = false,
+                        logEnabled = refreshed.logEnabled,
+                        hasRes = resBytes != null,
+                        updatedAt = System.currentTimeMillis(),
+                    ),
+                    maxLogFiles = settings.maxLogFiles,
+                )
+                MediaSafStorage.writePackageFile(context, pkg, "index.json", updatedIdx.toByteArray(Charsets.UTF_8))
+
+                val legacyCodeBytes = MediaSafStorage.readPackageFileBytes(context, pkg, "code.sly")
+                val legacyMeta = legacyCodeBytes?.let { DeploymentRepository.readManifestFromZipBytes(it) }
+                if (legacyMeta != null && legacyMeta.first == refreshed.name) {
+                    MediaSafStorage.deletePackageFile(context, pkg, "code.sly")
+                    MediaSafStorage.deletePackageFile(context, pkg, "res.sly")
+                    MediaSafStorage.setPackageDisabled(context, pkg, false)
+                }
+
                 val resNote = if (resBytes != null) " + res.sly" else ""
                 return PushResult(
                     success = true,

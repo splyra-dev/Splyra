@@ -187,6 +187,24 @@
     <string name="projects_menu_purge">彻底清除持久化脚本</string>
     <string name="projects_created">已创建项目「%1$s」</string>
     <string name="projects_deleted_count">已永久删除 %1$d 个项目</string>
+    <string name="projects_deleted_with_deploy_count">已永久删除 %1$d 个项目，并清理了 %2$d 个对应部署</string>
+    <string name="projects_menu_log_file">写入会话日志</string>
+    <string name="projects_log_on">已开启</string>
+    <string name="projects_log_off">已关闭</string>
+    <string name="projects_log_disabled_badge">不记日志</string>
+    <string name="projects_log_toggled_on">已为「%1$s」开启会话日志写入</string>
+    <string name="projects_log_toggled_off">已为「%1$s」关闭会话日志写入</string>
+    <string name="settings_max_log_files_title">日志最大保留数量</string>
+    <string name="settings_max_log_files_summary">每个目标应用最多保留 %1$d 个会话日志，超出自动清理最旧文件</string>
+    <string name="settings_max_log_files_unlimited_summary">不限制（保留全部会话日志，请注意存储占用）</string>
+    <string name="settings_max_log_files_count">%1$d 个</string>
+    <string name="settings_max_log_files_unlimited">不限制</string>
+    <string name="settings_max_log_files_custom">自定义…</string>
+    <string name="settings_max_log_files_dialog_title">设置日志最大保留数量</string>
+    <string name="settings_max_log_files_dialog_summary">输入每个目标应用保留的日志上限（0 表示不限制，默认 30）</string>
+    <string name="settings_max_log_files_hint">最大保留数量 (0=不限制)</string>
+    <string name="settings_max_log_files_saved">已更新日志保留上限：%1$s</string>
+    <string name="settings_max_log_files_invalid">请输入 0 到 10000 之间的整数</string>
     <string name="projects_purge_title">清除已部署脚本</string>
     <string name="projects_purge_summary">确定要从 %1$s 中彻底移除「%2$s (%3$s)」的持久化脚本及缓存吗？本地源码项目不会被删除。</string>
     <string name="projects_purge_confirm">确认清除</string>
@@ -218,8 +236,8 @@
     <string name="projects_field_desc">模块简介（可选）</string>
     <string name="projects_field_template">起手模板</string>
     <string name="projects_create_open">创建并打开</string>
-    <string name="projects_delete_one_summary">确定要永久删除项目「%1$s」及其全部源码与资源文件吗？此操作不可撤销。</string>
-    <string name="projects_delete_many_summary">确定要永久删除选中的 %1$d 个项目（%2$s）吗？此操作不可撤销。</string>
+    <string name="projects_delete_one_summary">确定要永久删除项目「%1$s」及其全部源码、资源与对应已部署脚本吗？此操作不可撤销。</string>
+    <string name="projects_delete_many_summary">确定要永久删除选中的 %1$d 个项目（%2$s）及其对应已部署脚本吗？此操作不可撤销。</string>
     <string name="projects_delete_joiner">、</string>
     <string name="projects_delete_title">确认删除</string>
     <string name="projects_delete_confirm">确认删除</string>
@@ -356,8 +374,6 @@
     <string name="editor_word_wrap">自动换行</string>
     <string name="editor_on">已开启</string>
     <string name="editor_off">已关闭</string>
-    <string name="editor_font_inc">增大字号 (%1$dsp)</string>
-    <string name="editor_font_dec">减小字号 (%1$dsp)</string>
     <string name="editor_save_all">保存全部文件</string>
     <string name="editor_share_chooser">分享 %1$s.sly</string>
     <string name="editor_back_to_list">返回项目列表</string>

@@ -188,6 +188,8 @@ object MediaSafStorage {
         val lastModified: Long,
         val manifestName: String?,
         val manifestVersion: String?,
+        val indexJsonText: String? = null,
+        val extraFiles: Map<String, SafDeployedFile> = emptyMap(),
     )
 
     private val DEPLOYED_PAYLOAD_FILES = setOf(
@@ -197,6 +199,51 @@ object MediaSafStorage {
         "script.lua",
         "script.luac",
     )
+
+    private fun isIndexedPayloadFile(name: String): Boolean =
+        name == "index.json" ||
+            (name.startsWith("pcode_") && name.endsWith(".sly")) ||
+            (name.startsWith("pres_") && name.endsWith(".sly"))
+
+    fun readPackageFileBytes(context: Context, pkg: String, fileName: String): ByteArray? {
+        if (pkg.isBlank() || fileName.isBlank()) return null
+        val treeUri = getAuthorizedTreeUri(context) ?: return null
+        val (_, splyraDirUri) = resolveSplyraDirUri(context, pkg) ?: return null
+        val splyraDocId = runCatching { DocumentsContract.getDocumentId(splyraDirUri) }.getOrNull() ?: return null
+        val childUri = findChildDocument(context, treeUri, splyraDocId, fileName) ?: return null
+        return runCatching {
+            context.contentResolver.openInputStream(childUri)?.use { it.readBytes() }
+        }.getOrNull()
+    }
+
+    fun deletePackageFile(context: Context, pkg: String, fileName: String): Boolean {
+        if (pkg.isBlank() || fileName.isBlank()) return false
+        val treeUri = getAuthorizedTreeUri(context) ?: return false
+        val (_, splyraDirUri) = resolveSplyraDirUri(context, pkg) ?: return false
+        val splyraDocId = runCatching { DocumentsContract.getDocumentId(splyraDirUri) }.getOrNull() ?: return false
+        val childUri = findChildDocument(context, treeUri, splyraDocId, fileName) ?: return false
+        val ok = deleteDocument(context, childUri)
+        cleanupEmptySplyraDir(context, treeUri, splyraDirUri, splyraDocId)
+        return ok
+    }
+
+    private fun cleanupEmptySplyraDir(
+        context: Context,
+        treeUri: Uri,
+        splyraDirUri: Uri,
+        splyraDocId: String,
+    ) {
+        val remaining = listChildNames(context, treeUri, splyraDocId)
+        val nonNomedia = remaining.filter { it != ".nomedia" }
+        if (nonNomedia.isEmpty()) {
+            if (".nomedia" in remaining) {
+                findChildDocument(context, treeUri, splyraDocId, ".nomedia")?.let {
+                    deleteDocument(context, it)
+                }
+            }
+            deleteDocument(context, splyraDirUri)
+        }
+    }
 
     fun listDeployedPackages(context: Context): List<SafDeployedPackage> {
         val treeUri = getAuthorizedTreeUri(context) ?: return emptyList()
@@ -216,8 +263,10 @@ object MediaSafStorage {
                 DocumentsContract.Document.COLUMN_LAST_MODIFIED,
             )
             val payloadFiles = ArrayList<SafDeployedFile>()
+            val extraFiles = LinkedHashMap<String, SafDeployedFile>()
             var disabled = false
             var codeSlyUri: Uri? = null
+            var indexUri: Uri? = null
             runCatching {
                 context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
                     val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
@@ -235,20 +284,24 @@ object MediaSafStorage {
                             disabled = true
                             continue
                         }
-                        if (name !in DEPLOYED_PAYLOAD_FILES) continue
+                        val isLegacy = name in DEPLOYED_PAYLOAD_FILES
+                        val isIndexed = isIndexedPayloadFile(name)
+                        if (!isLegacy && !isIndexed) continue
                         val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                         val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
                         val mtime = if (mtimeIdx >= 0 && !cursor.isNull(mtimeIdx)) cursor.getLong(mtimeIdx) else 0L
-                        payloadFiles.add(
-                            SafDeployedFile(
-                                name = name,
-                                uri = uri,
-                                sizeBytes = size.coerceAtLeast(0L),
-                                lastModified = mtime.coerceAtLeast(0L),
-                            ),
+                        val df = SafDeployedFile(
+                            name = name,
+                            uri = uri,
+                            sizeBytes = size.coerceAtLeast(0L),
+                            lastModified = mtime.coerceAtLeast(0L),
                         )
-                        if (name == "code.sly") {
-                            codeSlyUri = uri
+                        if (isLegacy) {
+                            payloadFiles.add(df)
+                            if (name == "code.sly") codeSlyUri = uri
+                        } else {
+                            extraFiles[name] = df
+                            if (name == "index.json") indexUri = uri
                         }
                     }
                 }
@@ -256,9 +309,14 @@ object MediaSafStorage {
                 Log.w(TAG, "Failed querying SAF .splyra for $pkgName", it)
             }
 
-            if (payloadFiles.isEmpty()) return
+            if (payloadFiles.isEmpty() && extraFiles.isEmpty()) return
             val (manifestName, manifestVersion) = codeSlyUri?.let { readManifestFromZipUri(context, it) }
                 ?: (null to null)
+            val indexText = indexUri?.let { uri ->
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+                }.getOrNull()
+            }
             results.add(
                 SafDeployedPackage(
                     packageName = pkgName,
@@ -268,6 +326,8 @@ object MediaSafStorage {
                     lastModified = payloadFiles.maxOfOrNull { it.lastModified } ?: 0L,
                     manifestName = manifestName,
                     manifestVersion = manifestVersion,
+                    indexJsonText = indexText,
+                    extraFiles = extraFiles,
                 ),
             )
         }
@@ -326,25 +386,19 @@ object MediaSafStorage {
         val treeUri = getAuthorizedTreeUri(context) ?: return false
         val (_, splyraDirUri) = resolveSplyraDirUri(context, pkg) ?: return false
         val splyraDocId = runCatching { DocumentsContract.getDocumentId(splyraDirUri) }.getOrNull() ?: return false
-        val targetNames = DEPLOYED_PAYLOAD_FILES + ".disabled"
+        val existingNames = listChildNames(context, treeUri, splyraDocId)
+        val staticTargets = DEPLOYED_PAYLOAD_FILES + ".disabled" + "index.json"
         var deletedAny = false
-        for (name in targetNames) {
-            val childUri = findChildDocument(context, treeUri, splyraDocId, name) ?: continue
-            if (deleteDocument(context, childUri)) {
-                deletedAny = true
+        for (name in existingNames) {
+            if (name in staticTargets || isIndexedPayloadFile(name)) {
+                val childUri = findChildDocument(context, treeUri, splyraDocId, name) ?: continue
+                if (deleteDocument(context, childUri)) {
+                    deletedAny = true
+                }
             }
         }
         // 仅当 .splyra 目录内再无其他用户文件时顺带清理 .nomedia 和空 .splyra 目录
-        val remaining = listChildNames(context, treeUri, splyraDocId)
-        val nonNomedia = remaining.filter { it != ".nomedia" }
-        if (nonNomedia.isEmpty()) {
-            if (".nomedia" in remaining) {
-                findChildDocument(context, treeUri, splyraDocId, ".nomedia")?.let {
-                    deleteDocument(context, it)
-                }
-            }
-            deleteDocument(context, splyraDirUri)
-        }
+        cleanupEmptySplyraDir(context, treeUri, splyraDirUri, splyraDocId)
         return deletedAny
     }
 

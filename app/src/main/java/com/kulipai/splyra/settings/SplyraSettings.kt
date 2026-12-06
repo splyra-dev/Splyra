@@ -86,9 +86,11 @@ data class SplyraSettingsState(
     val privilegeMode: PrivilegeMode = PrivilegeMode.ROOTLESS,
     val rootGranted: Boolean = false,
     val rootDetail: String = "",
+    val maxLogFiles: Int = 30,
 )
 
 object SplyraSettings {
+    const val DEFAULT_MAX_LOG_FILES = 30
     private const val PREFS_NAME = "splyra_settings"
     private const val KEY_LANGUAGE = "language"
     private const val KEY_UI_STYLE = "ui_style"
@@ -98,6 +100,7 @@ object SplyraSettings {
     private const val KEY_PRIVILEGE_MODE = "privilege_mode"
     private const val KEY_ROOT_GRANTED = "root_granted"
     private const val KEY_ROOT_DETAIL = "root_detail"
+    private const val KEY_MAX_LOG_FILES = "max_log_files"
 
     @Volatile
     private var initialized = false
@@ -120,6 +123,7 @@ object SplyraSettings {
             privilegeMode = PrivilegeMode.fromName(sp.getString(KEY_PRIVILEGE_MODE, null)),
             rootGranted = sp.getBoolean(KEY_ROOT_GRANTED, false),
             rootDetail = sp.getString(KEY_ROOT_DETAIL, "") ?: "",
+            maxLogFiles = sp.getInt(KEY_MAX_LOG_FILES, DEFAULT_MAX_LOG_FILES).coerceIn(0, 10000),
         )
     }
 
@@ -154,6 +158,7 @@ object SplyraSettings {
             .putString(KEY_PRIVILEGE_MODE, next.privilegeMode.name)
             .putBoolean(KEY_ROOT_GRANTED, next.rootGranted)
             .putString(KEY_ROOT_DETAIL, next.rootDetail)
+            .putInt(KEY_MAX_LOG_FILES, next.maxLogFiles.coerceIn(0, 10000))
         if (synchronous) {
             editor.commit()
         } else {
@@ -189,6 +194,10 @@ object SplyraSettings {
         update(context) { it.copy(rootGranted = granted, rootDetail = detail) }
     }
 
+    fun setMaxLogFiles(context: Context, maxFiles: Int) {
+        update(context) { it.copy(maxLogFiles = maxFiles.coerceIn(0, 10000)) }
+    }
+
     fun exportJson(context: Context): String {
         val cur = current(context)
         return JSONObject().apply {
@@ -198,6 +207,7 @@ object SplyraSettings {
             put(KEY_DYNAMIC_COLOR, cur.dynamicColor)
             put(KEY_STORAGE_CHANNEL, cur.storageChannel.name)
             put(KEY_PRIVILEGE_MODE, cur.privilegeMode.name)
+            put(KEY_MAX_LOG_FILES, cur.maxLogFiles)
         }.toString(2)
     }
 
@@ -211,6 +221,7 @@ object SplyraSettings {
             val dynamic = obj.optBoolean(KEY_DYNAMIC_COLOR, true)
             val channel = StorageChannelMode.fromName(obj.optString(KEY_STORAGE_CHANNEL, null))
             val priv = PrivilegeMode.fromName(obj.optString(KEY_PRIVILEGE_MODE, null))
+            val maxLog = obj.optInt(KEY_MAX_LOG_FILES, DEFAULT_MAX_LOG_FILES).coerceIn(0, 10000)
             update(context) { cur ->
                 cur.copy(
                     language = lang,
@@ -219,6 +230,7 @@ object SplyraSettings {
                     dynamicColor = dynamic,
                     storageChannel = channel,
                     privilegeMode = priv,
+                    maxLogFiles = maxLog,
                 )
             }
             true

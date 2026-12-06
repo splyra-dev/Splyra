@@ -113,6 +113,40 @@ object SplyraEditorIcons {
             }
         }.build()
     }
+
+    val WordWrap: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "SplyraWordWrap",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                // Top line
+                moveTo(4f, 6f)
+                lineTo(20f, 6f)
+                // Middle line curving right and wrapping left
+                moveTo(4f, 12f)
+                lineTo(16.5f, 12f)
+                curveTo(19f, 12f, 20.5f, 13.3f, 20.5f, 15f)
+                curveTo(20.5f, 16.7f, 19f, 18f, 16.5f, 18f)
+                lineTo(12.5f, 18f)
+                // Left arrowhead
+                moveTo(15f, 15.5f)
+                lineTo(12.5f, 18f)
+                lineTo(15f, 20.5f)
+                // Bottom short line
+                moveTo(4f, 18f)
+                lineTo(8.5f, 18f)
+            }
+        }.build()
+    }
 }
 
 private val LuaIcon: ImageVector by lazy {

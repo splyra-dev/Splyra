@@ -38,7 +38,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -69,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.kulipai.splyra.R
+import com.kulipai.splyra.project.DeploymentRepository
 import com.kulipai.splyra.project.ProjectFileNode
 import com.kulipai.splyra.project.ProjectRepository
 import com.kulipai.splyra.project.SplyraProject
@@ -122,6 +122,7 @@ import top.yukonga.miuix.kmp.icon.extended.Folder
 import top.yukonga.miuix.kmp.icon.extended.FolderFill
 import top.yukonga.miuix.kmp.icon.extended.Import
 import top.yukonga.miuix.kmp.icon.extended.More
+import top.yukonga.miuix.kmp.icon.extended.Notes
 import top.yukonga.miuix.kmp.icon.extended.Play
 import top.yukonga.miuix.kmp.icon.extended.Redo
 import top.yukonga.miuix.kmp.icon.extended.Refresh
@@ -234,7 +235,6 @@ fun ProjectEditorScreen(
     val toast = LocalSplyraToast.current
 
     var wordWrap by rememberSaveable { mutableStateOf(false) }
-    var editorFontSize by rememberSaveable { mutableFloatStateOf(14f) }
 
     var showSearchBar by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -391,10 +391,9 @@ fun ProjectEditorScreen(
         }
     }
 
-    LaunchedEffect(editorRef, wordWrap, editorFontSize) {
+    LaunchedEffect(editorRef, wordWrap) {
         val ed = editorRef ?: return@LaunchedEffect
         ed.isWordwrap = wordWrap
-        ed.setTextSize(editorFontSize)
     }
 
     LaunchedEffect(showSearchBar, searchQuery, appliedTabPath) {
@@ -656,20 +655,55 @@ fun ProjectEditorScreen(
                                         id = "wordwrap",
                                         label = context.getString(R.string.editor_word_wrap),
                                         summary = context.getString(if (wordWrap) R.string.editor_on else R.string.editor_off),
+                                        icon = SplyraEditorIcons.WordWrap,
                                         selected = wordWrap,
                                         onClick = { wordWrap = !wordWrap },
                                     ),
                                     GlassMenuItem(
-                                        id = "font_up",
-                                        label = context.getString(R.string.editor_font_inc, editorFontSize.toInt()),
-                                        enabled = editorFontSize < 24f,
-                                        onClick = { editorFontSize = (editorFontSize + 1f).coerceAtMost(24f) },
-                                    ),
-                                    GlassMenuItem(
-                                        id = "font_down",
-                                        label = context.getString(R.string.editor_font_dec, editorFontSize.toInt()),
-                                        enabled = editorFontSize > 10f,
-                                        onClick = { editorFontSize = (editorFontSize - 1f).coerceAtLeast(10f) },
+                                        id = "log_file",
+                                        label = context.getString(R.string.projects_menu_log_file),
+                                        summary = context.getString(
+                                            if (activeProject.logEnabled) R.string.projects_log_on else R.string.projects_log_off,
+                                        ),
+                                        icon = MiuixIcons.Regular.Notes,
+                                        selected = activeProject.logEnabled,
+                                        onClick = {
+                                            val targetProj = ProjectRepository.findProject(context, projectId) ?: activeProject
+                                            val nextEnabled = !targetProj.logEnabled
+                                            scope.launch {
+                                                val updated = withContext(Dispatchers.IO) {
+                                                    val saved = ProjectRepository.setProjectLogEnabled(context, targetProj, nextEnabled)
+                                                    DeploymentRepository.setLogEnabledForProject(context, lsposedService, saved, nextEnabled)
+                                                    saved
+                                                }
+                                                project = updated
+                                                val manifestTab = openTabs.firstOrNull { it.relativePath == "splyra.json" }
+                                                if (manifestTab != null && !manifestTab.isDirty) {
+                                                    val newText = runCatching {
+                                                        File(updated.dir, "splyra.json").readText(Charsets.UTF_8)
+                                                    }.getOrNull()
+                                                    if (newText != null) {
+                                                        isApplyingProgrammaticChange = true
+                                                        try {
+                                                            manifestTab.content.replace(0, manifestTab.content.length, newText)
+                                                            manifestTab.isDirty = false
+                                                            if (activeTab?.file?.absolutePath == manifestTab.file.absolutePath) {
+                                                                editorRef?.setText(manifestTab.content, true, null)
+                                                            }
+                                                        } finally {
+                                                            isApplyingProgrammaticChange = false
+                                                        }
+                                                    }
+                                                }
+                                                refreshTree()
+                                                toast.info(
+                                                    context.getString(
+                                                        if (nextEnabled) R.string.projects_log_toggled_on else R.string.projects_log_toggled_off,
+                                                        updated.name,
+                                                    ),
+                                                )
+                                            }
+                                        },
                                     ),
                                     GlassMenuItem(
                                         id = "save_all",
@@ -876,8 +910,8 @@ fun ProjectEditorScreen(
                                 Text(
                                     text = previewSnippet,
                                     fontFamily = previewFont,
-                                    fontSize = editorFontSize.sp,
-                                    lineHeight = (editorFontSize * 1.45f).sp,
+                                    fontSize = 14.sp,
+                                    lineHeight = (14f * 1.45f).sp,
                                     color = colors.onSurface.copy(alpha = 0.85f),
                                 )
                             }
@@ -892,7 +926,7 @@ fun ProjectEditorScreen(
                                         setBackgroundColor(colors.surface.toArgb())
                                         typefaceText = SoraTextMateManager.monoTypeface(ctx)
                                         typefaceLineNumber = SoraTextMateManager.monoTypeface(ctx)
-                                        setTextSize(editorFontSize)
+                                        setTextSize(14f)
                                         setTabWidth(4)
                                         isWordwrap = wordWrap
                                         isLineNumberEnabled = true

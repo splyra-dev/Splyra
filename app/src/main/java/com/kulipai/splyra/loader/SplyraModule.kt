@@ -6,6 +6,7 @@ import com.kulipai.splyra.bridge.JavaBridge
 import com.kulipai.splyra.bridge.XposedLifecycleBridge
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
+import org.json.JSONObject
 import java.io.File
 
 
@@ -81,6 +82,13 @@ class SplyraModule : XposedModule() {
 
     private external fun nativeStartEngineBundle(codeFd: Int, resFd: Int, processName: String)
 
+    private external fun nativeStartEngineMultiBundle(
+        codeFds: IntArray,
+        resFds: IntArray,
+        slotIds: Array<String>,
+        processName: String,
+    )
+
     private external fun nativeStartEngineEmbeddedApk(apkFd: Int, processName: String, flags: Int): Boolean
 
     private external fun nativeStartEngineBundleBytes(
@@ -90,10 +98,148 @@ class SplyraModule : XposedModule() {
         flags: Int,
     ): Boolean
 
+    private data class RuntimeBundleSpec(
+        val slotId: String,
+        val codeFd: Int,
+        val resFd: Int,
+        val logEnabled: Boolean,
+        val label: String,
+    )
+
+    private fun closeFdQuietly(fd: Int) {
+        if (fd >= 0) {
+            try {
+                ParcelFileDescriptor.adoptFd(fd).close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun readRemoteText(name: String): String? {
+        if (remoteUnsupported) return null
+        return try {
+            val pfd: ParcelFileDescriptor? = openRemoteFile(name)
+            if (pfd == null) return null
+            pfd.use {
+                if (it.statSize == 0L) return null
+                val bytes = java.io.FileInputStream(it.fileDescriptor).readBytes()
+                if (bytes.isEmpty()) null else bytes.toString(Charsets.UTF_8)
+            }
+        } catch (_: java.io.FileNotFoundException) {
+            null
+        } catch (e: UnsupportedOperationException) {
+            if (!remoteUnsupported) {
+                remoteUnsupported = true
+                Log.w(TAG, "RemoteFile unsupported by framework: ${e.message}")
+            }
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read RemoteFile text '$name': $e")
+            null
+        }
+    }
+
+    private fun readLocalText(path: String): String? {
+        val f = File(path)
+        if (!f.isFile || !f.canRead() || f.length() <= 0L) return null
+        return try {
+            f.readText(Charsets.UTF_8)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read local text '$path': $e")
+            null
+        }
+    }
+
+    private fun applyGlobalMaxLogFiles(): Boolean {
+        val raw = readRemoteText("splyra_config.json") ?: return false
+        return try {
+            val obj = JSONObject(raw)
+            if (obj.has("maxLogFiles")) {
+                val n = obj.optInt("maxLogFiles", JavaBridge.DEFAULT_MAX_LOG_FILES)
+                JavaBridge.maxLogFiles = n.coerceIn(0, 10000)
+                true
+            } else {
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun collectIndexedBundles(
+        rawJson: String?,
+        sourceIsRemote: Boolean,
+        mainPkg: String,
+        mediaDir: String,
+        seenSlots: MutableSet<String>,
+        out: MutableList<RuntimeBundleSpec>,
+        updateMaxLogFiles: Boolean,
+    ): Boolean {
+        if (rawJson.isNullOrBlank()) return false
+        return try {
+            val obj = JSONObject(rawJson)
+            if (updateMaxLogFiles && obj.has("maxLogFiles")) {
+                val n = obj.optInt("maxLogFiles", JavaBridge.DEFAULT_MAX_LOG_FILES)
+                JavaBridge.maxLogFiles = n.coerceIn(0, 10000)
+            }
+            val arr = obj.optJSONArray("projects") ?: return false
+            var anyEntry = false
+            for (i in 0 until arr.length()) {
+                val pObj = arr.optJSONObject(i) ?: continue
+                val slot = pObj.optString("slot", "").trim()
+                if (slot.isEmpty()) continue
+                anyEntry = true
+                if (!seenSlots.add(slot)) continue
+                val paused = pObj.optBoolean("paused", false)
+                if (paused) continue
+                val logEnabled = pObj.optBoolean("logEnabled", true)
+                val codeFd: Int
+                val resFd: Int
+                val label: String
+                if (sourceIsRemote) {
+                    val codeName = "splyra_pcode_${mainPkg}__$slot.sly"
+                    val resName = "splyra_pres_${mainPkg}__$slot.sly"
+                    codeFd = openRemoteFd(codeName)
+                    resFd = if (codeFd >= 0) openRemoteFd(resName) else -1
+                    label = "RemoteFile:$codeName"
+                } else {
+                    val codePath = "$mediaDir/pcode_$slot.sly"
+                    val resPath = "$mediaDir/pres_$slot.sly"
+                    codeFd = openLocalFd(codePath)
+                    resFd = if (codeFd >= 0) openLocalFd(resPath) else -1
+                    label = "Media:$codePath"
+                }
+                if (codeFd >= 0) {
+                    out.add(
+                        RuntimeBundleSpec(
+                            slotId = slot,
+                            codeFd = codeFd,
+                            resFd = resFd,
+                            logEnabled = logEnabled,
+                            label = label,
+                        ),
+                    )
+                }
+            }
+            anyEntry
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to parse deployment index (remote=$sourceIsRemote): $e")
+            false
+        }
+    }
+
     private fun hasRemoteMarker(name: String): Boolean {
         if (remoteUnsupported) return false
         return try {
-            openRemoteFile(name).use { it.statSize > 0L }
+            val pfd: ParcelFileDescriptor? = openRemoteFile(name)
+            if (pfd == null) return false
+            pfd.use {
+                when {
+                    it.statSize > 0L -> true
+                    it.statSize == 0L -> false
+                    else -> java.io.FileInputStream(it.fileDescriptor).read() != -1
+                }
+            }
         } catch (_: java.io.FileNotFoundException) {
             false
         } catch (e: UnsupportedOperationException) {
@@ -258,47 +404,119 @@ class SplyraModule : XposedModule() {
             val mainPkg = param.processName.substringBefore(":")
             val mediaDir = "/storage/emulated/0/Android/media/$mainPkg/.splyra"
 
-            // 0.5 软暂停检查：用户关闭持久化运行开关时跳过自动注入，保留部署文件与资源缓存
+            // 0.25 读取全局与按包部署索引配置，支持同一目标多项目隔离运行与日志控制
+            val hasGlobalConfig = applyGlobalMaxLogFiles()
+            val bundles = ArrayList<RuntimeBundleSpec>()
+            val seenSlots = HashSet<String>()
+            var hasIndexedEntries = false
+
+            val remoteIdxJson = readRemoteText("splyra_idx_$mainPkg.json")
+            if (collectIndexedBundles(
+                    rawJson = remoteIdxJson,
+                    sourceIsRemote = true,
+                    mainPkg = mainPkg,
+                    mediaDir = mediaDir,
+                    seenSlots = seenSlots,
+                    out = bundles,
+                    updateMaxLogFiles = !hasGlobalConfig,
+                )
+            ) {
+                hasIndexedEntries = true
+            }
+
+            val mediaIdxJson = readLocalText("$mediaDir/index.json")
+            if (collectIndexedBundles(
+                    rawJson = mediaIdxJson,
+                    sourceIsRemote = false,
+                    mainPkg = mainPkg,
+                    mediaDir = mediaDir,
+                    seenSlots = seenSlots,
+                    out = bundles,
+                    updateMaxLogFiles = !hasGlobalConfig && remoteIdxJson == null,
+                )
+            ) {
+                hasIndexedEntries = true
+            }
+
+            // 0.5 兼容单项目历史/CLI 软暂停检查（多项目部署各自通过 index.json 的 paused 字段控制）
             val pausedByRemote = hasRemoteMarker("splyra_disabled_$mainPkg")
             val pausedByMedia = File("$mediaDir/.disabled").exists()
-            if (pausedByRemote || pausedByMedia) {
+            val legacyPaused = pausedByRemote || pausedByMedia
+
+            if (!legacyPaused) {
+                var legacyCodeFd = openRemoteFd("splyra_code_$mainPkg.sly")
+                var legacyResFd = if (legacyCodeFd >= 0) openRemoteFd("splyra_res_$mainPkg.sly") else -1
+                var legacyLabel = "RemoteFile:splyra_code_$mainPkg.sly"
+                if (legacyCodeFd < 0) {
+                    legacyCodeFd = openLocalFd("$mediaDir/code.sly")
+                    legacyResFd = if (legacyCodeFd >= 0) openLocalFd("$mediaDir/res.sly") else -1
+                    legacyLabel = "Media:$mediaDir/code.sly"
+                }
+                if (legacyCodeFd < 0) {
+                    legacyCodeFd = openLocalFd("/data/local/tmp/splyra_code_$mainPkg.sly")
+                    legacyResFd = if (legacyCodeFd >= 0) openLocalFd("/data/local/tmp/splyra_res_$mainPkg.sly") else -1
+                    legacyLabel = "Tmp:/data/local/tmp/splyra_code_$mainPkg.sly"
+                }
+                if (legacyCodeFd >= 0) {
+                    bundles.add(
+                        RuntimeBundleSpec(
+                            slotId = "__legacy__",
+                            codeFd = legacyCodeFd,
+                            resFd = legacyResFd,
+                            logEnabled = true,
+                            label = legacyLabel,
+                        ),
+                    )
+                }
+            }
+
+            if (bundles.size == 1) {
+                val b = bundles[0]
+                JavaBridge.enableSessionLogFile = b.logEnabled
+                Log.i(TAG, "Loaded bundle (${b.label}, logFile=${b.logEnabled})")
+                nativeStartEngineBundle(b.codeFd, b.resFd, param.processName)
+                engineStarted = true
+                return
+            } else if (bundles.size > 1) {
+                JavaBridge.enableSessionLogFile = bundles.any { it.logEnabled }
+                val limit = minOf(bundles.size, 16)
+                val codeFds = IntArray(limit)
+                val resFds = IntArray(limit)
+                val slotIds = Array(limit) { "" }
+                for (i in 0 until limit) {
+                    codeFds[i] = bundles[i].codeFd
+                    resFds[i] = bundles[i].resFd
+                    slotIds[i] = bundles[i].slotId
+                    Log.i(TAG, "Mounted multi-bundle [$i] slot=${bundles[i].slotId} log=${bundles[i].logEnabled} (${bundles[i].label})")
+                }
+                for (i in limit until bundles.size) {
+                    closeFdQuietly(bundles[i].codeFd)
+                    closeFdQuietly(bundles[i].resFd)
+                }
+                nativeStartEngineMultiBundle(codeFds, resFds, slotIds, param.processName)
+                engineStarted = true
+                return
+            } else if (hasIndexedEntries) {
+                Log.i(TAG, "All deployed projects are paused for $mainPkg; skipping script load")
+                return
+            } else if (legacyPaused) {
                 Log.i(TAG, "Auto-run paused for $mainPkg (remote=$pausedByRemote, media=$pausedByMedia); skipping script load")
                 return
             }
 
-            // 1. Tier 1: LSPosed RemoteFile (per-package bundle / script)
-            if (tryStartRemoteBundle("splyra_code_$mainPkg.sly", "splyra_res_$mainPkg.sly", param.processName)) {
-                engineStarted = true
-                return
-            }
+            // 单脚本回退 (per-package CLI / script.lua)
             var resolved = readRemoteScript("splyra_$mainPkg.luac", "splyra_$mainPkg.lua")?.let { (n, b) ->
                 "RemoteFile:$n" to b
             }
 
-            // 2. Tier 2: Android/media/<pkg>/.splyra/ (per-package bundle / script)
             if (resolved == null) {
-                if (tryStartLocalBundle("Media", "$mediaDir/code.sly", "$mediaDir/res.sly", param.processName)) {
-                    engineStarted = true
-                    return
-                }
                 resolved = readFirstExistingWithPath(
                     "$mediaDir/script.luac",
                     "$mediaDir/script.lua",
                 )
             }
 
-            // 3. Tier 3: /data/local/tmp/ (per-package bundle / script)
             if (resolved == null) {
-                if (tryStartLocalBundle(
-                        "Tmp",
-                        "/data/local/tmp/splyra_code_$mainPkg.sly",
-                        "/data/local/tmp/splyra_res_$mainPkg.sly",
-                        param.processName,
-                    )
-                ) {
-                    engineStarted = true
-                    return
-                }
                 resolved = readFirstExistingWithPath(
                     "/data/local/tmp/splyra_$mainPkg.luac",
                     "/data/local/tmp/splyra_$mainPkg.lua",

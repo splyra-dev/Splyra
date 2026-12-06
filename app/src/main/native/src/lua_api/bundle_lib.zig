@@ -8,10 +8,71 @@ const memory_lib = @import("memory_lib.zig");
 const sys_lib = @import("sys_lib.zig");
 const helpers = @import("helpers.zig");
 
-/// 注册 package.preload["Bundle"] 并向 package.loaders 注入 `.sly` 虚拟加载器
+/// 注册 package.preload["Bundle"]、package.loaders `.sly` 虚拟加载器与多槽位模块加载辅助
 pub fn register(L: ?*lua.lua_State) void {
     helpers.preloadModule(L, "Bundle", luaopen_bundle);
+    lua.lua_pushcfunction(L, l_load_slot_module);
+    lua.lua_setglobal(L, "__SPLYRA_LOAD_SLOT_MODULE");
     installPackageLoader(L);
+}
+
+fn resolveSlot(L: ?*lua.lua_State) usize {
+    if (lua.lua_type(L, lua.lua_upvalueindex(1)) == lua.LUA_TNUMBER) {
+        const raw = lua.lua_tointeger(L, lua.lua_upvalueindex(1));
+        if (raw >= 0) return @intCast(raw);
+    }
+    return bundle.activeSlot();
+}
+
+pub fn pushScopedBundle(L: ?*lua.lua_State, slot_idx: usize) void {
+    lua.lua_createtable(L, 0, 8);
+    const t = lua.lua_gettop(L);
+
+    const Reg = struct { name: [*:0]const u8, func: lua.lua_CFunction };
+    const funcs = [_]Reg{
+        .{ .name = "read", .func = l_bundle_read },
+        .{ .name = "exists", .func = l_bundle_exists },
+        .{ .name = "list", .func = l_bundle_list },
+        .{ .name = "info", .func = l_bundle_info },
+        .{ .name = "extract", .func = l_bundle_extract },
+        .{ .name = "loadSo", .func = l_bundle_load_so },
+        .{ .name = "loadDex", .func = l_bundle_load_dex },
+    };
+    for (funcs) |entry| {
+        lua.lua_pushinteger(L, @intCast(slot_idx));
+        lua.lua_pushcclosure(L, entry.func, 1);
+        lua.lua_setfield(L, t, entry.name);
+    }
+}
+
+pub fn l_load_slot_module(L: ?*lua.lua_State) callconv(.c) c_int {
+    const slot_raw = lua.luaL_checkinteger(L, 1);
+    const slot_idx: usize = if (slot_raw >= 0) @intCast(slot_raw) else 0;
+    var mod_len: usize = 0;
+    const mod_ptr = lua.luaL_checklstring(L, 2, &mod_len);
+    const mod_name = if (mod_ptr != null) mod_ptr[0..mod_len] else "";
+
+    const entry = bundle.resolveLuaModuleInSlot(slot_idx, mod_name) orelse {
+        lua.lua_pushnil(L);
+        return 1;
+    };
+
+    var chunk_buf: [300:0]u8 = @splat(0);
+    const chunk_len = @min(entry.name.len + 1, chunk_buf.len);
+    chunk_buf[0] = '@';
+    const copy_n = chunk_len - 1;
+    if (copy_n > 0) @memcpy(chunk_buf[1..][0..copy_n], entry.name[0..copy_n]);
+    chunk_buf[chunk_len] = 0;
+
+    if (lua.luaL_loadbuffer(L, entry.data.ptr, entry.data.len, @ptrCast(&chunk_buf)) != lua.LUA_OK) {
+        const err_ptr = lua.lua_tolstring(L, -1, null);
+        const err_cstr: [*:0]const u8 = if (err_ptr != null) err_ptr else "syntax/load error";
+        lua.lua_pop(L, 1);
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, err_cstr);
+        return 2;
+    }
+    return 1;
 }
 
 fn installPackageLoader(L: ?*lua.lua_State) void {
@@ -95,10 +156,11 @@ pub fn luaopen_bundle(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 fn l_bundle_read(L: ?*lua.lua_State) callconv(.c) c_int {
+    const slot = resolveSlot(L);
     var len: usize = 0;
     const ptr = lua.luaL_checklstring(L, 1, &len);
     const path = if (ptr != null) ptr[0..len] else "";
-    const data = bundle.findFile(path) orelse {
+    const data = bundle.findFileInSlot(slot, path) orelse {
         lua.lua_pushnil(L);
         return 1;
     };
@@ -107,10 +169,11 @@ fn l_bundle_read(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 fn l_bundle_exists(L: ?*lua.lua_State) callconv(.c) c_int {
+    const slot = resolveSlot(L);
     var len: usize = 0;
     const ptr = lua.luaL_checklstring(L, 1, &len);
     const path = if (ptr != null) ptr[0..len] else "";
-    lua.lua_pushboolean(L, if (bundle.findFile(path) != null) 1 else 0);
+    lua.lua_pushboolean(L, if (bundle.findFileInSlot(slot, path) != null) 1 else 0);
     return 1;
 }
 
@@ -122,6 +185,7 @@ fn containsSlice(list: []const []const u8, item: []const u8) bool {
 }
 
 fn l_bundle_list(L: ?*lua.lua_State) callconv(.c) c_int {
+    const slot = resolveSlot(L);
     var prefix: []const u8 = "";
     if (lua.lua_gettop(L) >= 1 and !lua.lua_isnil(L, 1)) {
         var plen: usize = 0;
@@ -137,7 +201,7 @@ fn l_bundle_list(L: ?*lua.lua_State) callconv(.c) c_int {
     defer seen.deinit(alloc);
 
     var out_idx: c_int = 1;
-    const sources = [_][]const bundle.Entry{ bundle.codeEntries(), bundle.resEntries() };
+    const sources = [_][]const bundle.Entry{ bundle.codeEntriesInSlot(slot), bundle.resEntriesInSlot(slot) };
     for (sources) |entries| {
         for (entries) |e| {
             if (prefix.len > 0 and !std.mem.startsWith(u8, e.name, prefix)) continue;
@@ -152,9 +216,10 @@ fn l_bundle_list(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 fn l_bundle_info(L: ?*lua.lua_State) callconv(.c) c_int {
-    const code_entries = bundle.codeEntries();
-    const res_entries = bundle.resEntries();
-    const active = bundle.isActive();
+    const slot = resolveSlot(L);
+    const code_entries = bundle.codeEntriesInSlot(slot);
+    const res_entries = bundle.resEntriesInSlot(slot);
+    const active = code_entries.len > 0 or bundle.isActive();
 
     lua.lua_createtable(L, 0, 5);
     lua.lua_pushboolean(L, if (active) 1 else 0);
@@ -166,7 +231,7 @@ fn l_bundle_info(L: ?*lua.lua_State) callconv(.c) c_int {
     lua.lua_pushinteger(L, @intCast(res_entries.len));
     lua.lua_setfield(L, -2, "resCount");
 
-    const entry_name = bundle.entryName();
+    const entry_name = bundle.entryNameInSlot(slot);
     if (entry_name.len > 0) {
         lua.lua_pushlstring(L, entry_name.ptr, entry_name.len);
     } else {
@@ -174,7 +239,7 @@ fn l_bundle_info(L: ?*lua.lua_State) callconv(.c) c_int {
     }
     lua.lua_setfield(L, -2, "entry");
 
-    if (bundle.findFile("splyra.json")) |mf| {
+    if (bundle.findFileInSlot(slot, "splyra.json")) |mf| {
         lua.lua_pushlstring(L, mf.ptr, mf.len);
     } else {
         lua.lua_pushnil(L);
@@ -195,11 +260,12 @@ fn luaGetOptString(L: ?*lua.lua_State, idx: c_int, key: [*:0]const u8, buf: *[51
 }
 
 fn l_bundle_extract(L: ?*lua.lua_State) callconv(.c) c_int {
+    const slot = resolveSlot(L);
     var len: usize = 0;
     const ptr = lua.luaL_checklstring(L, 1, &len);
     const path = if (ptr != null) ptr[0..len] else "";
 
-    const entry = bundle.findEntry(path) orelse {
+    const entry = bundle.findEntryInSlot(slot, path) orelse {
         lua.lua_pushnil(L);
         var msg_buf: [300]u8 = undefined;
         const msg = std.fmt.bufPrint(&msg_buf, "entry not found in bundle: {s}", .{path}) catch "entry not found in bundle";
@@ -264,11 +330,12 @@ fn l_bundle_extract(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 fn l_bundle_load_so(L: ?*lua.lua_State) callconv(.c) c_int {
+    const slot = resolveSlot(L);
     var len: usize = 0;
     const ptr = lua.luaL_checklstring(L, 1, &len);
     const name_or_path = if (ptr != null) ptr[0..len] else "";
 
-    const entry = bundle.findSoEntry(name_or_path) orelse {
+    const entry = bundle.findSoEntryInSlot(slot, name_or_path) orelse {
         const abi = sys_lib.currentAbi();
         var abi_z: [64:0]u8 = @splat(0);
         const acopy = @min(abi.len, abi_z.len - 1);
@@ -327,11 +394,12 @@ fn l_bundle_load_so(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 fn l_bundle_load_dex(L: ?*lua.lua_State) callconv(.c) c_int {
+    const slot = resolveSlot(L);
     var len: usize = 0;
     const ptr = lua.luaL_checklstring(L, 1, &len);
     const name_or_path = if (ptr != null) ptr[0..len] else "";
 
-    const entry = bundle.findDexEntry(name_or_path) orelse {
+    const entry = bundle.findDexEntryInSlot(slot, name_or_path) orelse {
         return lua.luaL_error(L, "Bundle.loadDex: '%s' not found in bundle", ptr);
     };
 

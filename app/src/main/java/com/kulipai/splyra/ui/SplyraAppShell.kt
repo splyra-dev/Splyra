@@ -36,6 +36,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.kulipai.splyra.R
 import com.kulipai.splyra.app.App
+import com.kulipai.splyra.project.DeploymentRepository
 import com.kulipai.splyra.storage.MediaSafStorage
 import com.kulipai.splyra.ui.components.GlassMenuState
 import com.kulipai.splyra.ui.components.LocalSplyraToast
@@ -117,6 +118,14 @@ fun SplyraAppShell(
         App.addServiceStateListener(listener, notifyImmediately = true)
         onDispose {
             App.removeServiceStateListener(listener)
+        }
+    }
+
+    LaunchedEffect(lsposedService) {
+        if (lsposedService != null) {
+            withContext(Dispatchers.IO) {
+                DeploymentRepository.syncRuntimeConfig(context, lsposedService)
+            }
         }
     }
 
@@ -242,6 +251,7 @@ fun SplyraAppShell(
                                     )
 
                                     SplyraTab.SETTINGS -> SettingsScreen(
+                                        lsposedService = lsposedService,
                                         mediaTreeUri = mediaTreeUri,
                                         bottomBarClearance = bottomBarClearance,
                                         isPageActive = isPageActive,

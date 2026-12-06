@@ -808,6 +808,31 @@ fn hasGlobalFn(L: ?*lua.lua_State, name: [*:0]const u8) bool {
     return is_fn;
 }
 
+fn hasAnyLifecycleListener(L: ?*lua.lua_State, name: [*:0]const u8) bool {
+    if (hasGlobalFn(L, name)) return true;
+    const top = lua.lua_gettop(L);
+    defer lua.lua_settop(L, top);
+
+    _ = lua.lua_getglobal(L, "__SPLYRA_PROJECT_ENVS");
+    if (lua.lua_type(L, -1) != lua.LUA_TTABLE) return false;
+    const envs_idx = lua.lua_gettop(L);
+    const n: c_int = @intCast(lua.lua_objlen(L, envs_idx));
+    var i: c_int = 1;
+    while (i <= n) : (i += 1) {
+        lua.lua_rawgeti(L, envs_idx, i);
+        if (lua.lua_type(L, -1) == lua.LUA_TTABLE) {
+            _ = lua.lua_getfield(L, -1, "env");
+            if (lua.lua_type(L, -1) == lua.LUA_TTABLE) {
+                lua.lua_pushstring(L, name);
+                lua.lua_rawget(L, -2);
+                if (lua.lua_isfunction(L, -1)) return true;
+            }
+        }
+        lua.lua_settop(L, envs_idx);
+    }
+    return false;
+}
+
 fn ensureJavaModuleLoaded(L: ?*lua.lua_State) bool {
     if (hasGlobalFn(L, "__SPLYRA_JAVA_ON_LIFECYCLE")) return true;
     _ = lua.lua_getglobal(L, "require");
@@ -860,7 +885,7 @@ pub fn onNativePackageLoaded(
     defer lua.lua_settop(L, top);
 
     const event_name: [*:0]const u8 = if (is_first) "onPackageLoaded" else "onSubPackageLoaded";
-    if (!hasGlobalFn(L, event_name)) return;
+    if (!hasAnyLifecycleListener(L, event_name)) return;
     if (!ensureJavaModuleLoaded(L)) return;
 
     lua.lua_createtable(L, 0, 5);
@@ -896,7 +921,7 @@ pub fn onNativePackageReady(
     defer lua.lua_settop(L, top);
 
     const event_name: [*:0]const u8 = if (is_first) "onPackageReady" else "onSubPackageReady";
-    const has_user_cb = hasGlobalFn(L, event_name);
+    const has_user_cb = hasAnyLifecycleListener(L, event_name);
     const has_java_loaded = is_first and hasGlobalFn(L, "__SPLYRA_JAVA_ON_LIFECYCLE");
     if (!has_user_cb and !has_java_loaded) return;
     if (!ensureJavaModuleLoaded(L)) return;
@@ -927,7 +952,7 @@ pub fn onNativeSystemServerStarting(env: [*c]jni.JNIEnv, loader: jni.jobject) vo
     const top = lua.lua_gettop(L);
     defer lua.lua_settop(L, top);
 
-    const has_user_cb = hasGlobalFn(L, "onSystemServerStarting");
+    const has_user_cb = hasAnyLifecycleListener(L, "onSystemServerStarting");
     const has_java_loaded = hasGlobalFn(L, "__SPLYRA_JAVA_ON_LIFECYCLE");
     if (!has_user_cb and !has_java_loaded) return;
     if (!ensureJavaModuleLoaded(L)) return;
@@ -950,7 +975,7 @@ pub fn onNativeApplicationCreate(env: [*c]jni.JNIEnv, app: jni.jobject) void {
     const top = lua.lua_gettop(L);
     defer lua.lua_settop(L, top);
 
-    if (!hasGlobalFn(L, "onApplicationCreate")) return;
+    if (!hasAnyLifecycleListener(L, "onApplicationCreate")) return;
     if (!ensureJavaModuleLoaded(L)) return;
 
     _ = pushJavaGlobalRef(L, env, app);
@@ -2767,6 +2792,20 @@ const LUA_JAVA_OO_SCRIPT =
     \\        local ok, err = xpcall(function() userFn(param) end, debug.traceback)
     \\        if not ok then
     \\            Log.e(eventName .. " error:", err)
+    \\        end
+    \\    end
+    \\
+    \\    local projEnvs = rawget(_G, "__SPLYRA_PROJECT_ENVS")
+    \\    if type(projEnvs) == "table" then
+    \\        for _, p in ipairs(projEnvs) do
+    \\            local pEnv = type(p) == "table" and p.env or nil
+    \\            local pFn = type(pEnv) == "table" and rawget(pEnv, eventName) or nil
+    \\            if type(pFn) == "function" then
+    \\                local ok, err = xpcall(function() pFn(param) end, debug.traceback)
+    \\                if not ok then
+    \\                    Log.e("[" .. tostring(p.id or p.slot) .. "] " .. eventName .. " error:", err)
+    \\                end
+    \\            end
     \\        end
     \\    end
     \\

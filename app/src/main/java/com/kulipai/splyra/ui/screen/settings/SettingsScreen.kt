@@ -17,12 +17,16 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,6 +49,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -52,6 +57,7 @@ import androidx.compose.ui.unit.sp
 import com.kulipai.splyra.BuildConfig
 import com.kulipai.splyra.R
 import com.kulipai.splyra.logs.LogRepository
+import com.kulipai.splyra.project.DeploymentRepository
 import com.kulipai.splyra.runtime.RootAppController
 import com.kulipai.splyra.settings.AppLanguage
 import com.kulipai.splyra.settings.AppThemeMode
@@ -70,6 +76,7 @@ import com.kulipai.splyra.ui.components.rememberGlassMenuState
 // import com.kulipai.splyra.ui.theme.SplyraUiStyle
 import com.kyant.backdrop.backdrops.layerBackdrop as kyantLayerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop as rememberKyantLayerBackdrop
+import io.github.libxposed.service.XposedService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -85,6 +92,7 @@ import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.icon.MiuixIcons
@@ -92,12 +100,14 @@ import top.yukonga.miuix.kmp.icon.basic.Close
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
+import top.yukonga.miuix.kmp.window.WindowDialog
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 @Composable
 fun SettingsScreen(
+    lsposedService: XposedService? = null,
     mediaTreeUri: Uri?,
     bottomBarClearance: Dp,
     isPageActive: Boolean = true,
@@ -112,7 +122,24 @@ fun SettingsScreen(
 
     val toast = LocalSplyraToast.current
     var isProbingRoot by remember { mutableStateOf(false) }
+    var showMaxLogDialog by remember { mutableStateOf(false) }
     val menuState = rememberGlassMenuState()
+
+    fun applyMaxLogLimit(limit: Int) {
+        val clamped = limit.coerceIn(0, 10000)
+        SplyraSettings.setMaxLogFiles(context, clamped)
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                DeploymentRepository.syncRuntimeConfig(context, lsposedService)
+            }
+        }
+        val label = if (clamped <= 0) {
+            context.getString(R.string.settings_max_log_files_unlimited)
+        } else {
+            context.getString(R.string.settings_max_log_files_count, clamped)
+        }
+        toast.success(context.getString(R.string.settings_max_log_files_saved, label))
+    }
 
     LaunchedEffect(isPageActive) {
         if (!isPageActive) {
@@ -400,6 +427,7 @@ fun SettingsScreen(
 
                     item(key = "card_storage") {
                         var channelBounds by remember { mutableStateOf(Rect.Zero) }
+                        var maxLogBounds by remember { mutableStateOf(Rect.Zero) }
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -477,6 +505,60 @@ fun SettingsScreen(
                                 title = stringResource(R.string.settings_project_dir_title),
                                 summary = "${context.filesDir.absolutePath}/projects",
                             )
+                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                            Box(modifier = Modifier.onGloballyPositioned { maxLogBounds = it.boundsInWindow() }) {
+                                val currentLimit = settings.maxLogFiles
+                                val currentLabel = if (currentLimit <= 0) {
+                                    stringResource(R.string.settings_max_log_files_unlimited)
+                                } else {
+                                    stringResource(R.string.settings_max_log_files_count, currentLimit)
+                                }
+                                BasicComponent(
+                                    title = stringResource(R.string.settings_max_log_files_title),
+                                    summary = if (currentLimit <= 0) {
+                                        stringResource(R.string.settings_max_log_files_unlimited_summary)
+                                    } else {
+                                        stringResource(R.string.settings_max_log_files_summary, currentLimit)
+                                    },
+                                    endActions = {
+                                        SplyraBlurText(
+                                            text = currentLabel,
+                                            fontSize = 13.sp,
+                                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                            maxLines = 1,
+                                            transition = SplyraBlurTransitions.Replace,
+                                            contentAlignment = Alignment.CenterEnd,
+                                        )
+                                    },
+                                    onClick = {
+                                        val presets = listOf(10, 20, 30, 50, 100, 200, 0)
+                                        val items = presets.map { v ->
+                                            val itemLabel = if (v <= 0) {
+                                                context.getString(R.string.settings_max_log_files_unlimited)
+                                            } else {
+                                                context.getString(R.string.settings_max_log_files_count, v)
+                                            }
+                                            GlassMenuItem(
+                                                id = "maxlog_$v",
+                                                label = itemLabel,
+                                                selected = currentLimit == v,
+                                                onClick = { applyMaxLogLimit(v) },
+                                            )
+                                        } + GlassMenuItem(
+                                            id = "maxlog_custom",
+                                            label = context.getString(R.string.settings_max_log_files_custom),
+                                            selected = currentLimit !in presets,
+                                            showDividerBefore = true,
+                                            onClick = { showMaxLogDialog = true },
+                                        )
+                                        menuState.open(
+                                            anchorBounds = maxLogBounds,
+                                            horizontalAlignment = Alignment.End,
+                                            items = items,
+                                        )
+                                    },
+                                )
+                            }
                         }
                     }
 
@@ -611,6 +693,55 @@ fun SettingsScreen(
             state = menuState,
             backdrop = menuBackdrop,
         )
+    }
+
+    if (showMaxLogDialog) {
+        var inputText by remember(showMaxLogDialog) { mutableStateOf(settings.maxLogFiles.toString()) }
+        WindowDialog(
+            show = true,
+            title = stringResource(R.string.settings_max_log_files_dialog_title),
+            summary = stringResource(R.string.settings_max_log_files_dialog_summary),
+            onDismissRequest = { showMaxLogDialog = false },
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                TextField(
+                    value = inputText,
+                    onValueChange = { raw ->
+                        if (raw.all { it.isDigit() } && raw.length <= 5) {
+                            inputText = raw
+                        }
+                    },
+                    label = stringResource(R.string.settings_max_log_files_hint),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    TextButton(
+                        text = stringResource(R.string.action_cancel),
+                        onClick = { showMaxLogDialog = false },
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        text = stringResource(R.string.editor_save),
+                        onClick = {
+                            val parsed = inputText.trim().toIntOrNull()
+                            if (parsed == null || parsed < 0 || parsed > 10000) {
+                                toast.warning(context.getString(R.string.settings_max_log_files_invalid))
+                            } else {
+                                showMaxLogDialog = false
+                                applyMaxLogLimit(parsed)
+                            }
+                        },
+                        colors = ButtonDefaults.textButtonColorsPrimary(),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
     }
 }
 

@@ -172,29 +172,61 @@ pub const ZipArchive = struct {
     }
 };
 
+pub const MAX_SLOTS: usize = 16;
+
+const BundleSlot = struct {
+    code: ZipArchive,
+    res: ?ZipArchive = null,
+    apk_mmap: ?[]const u8 = null,
+    entry_buf: [256]u8 = @splat(0),
+    entry_len: usize = 0,
+};
+
 var g_lock: sync.SpinLock = .{};
-var g_code: ?ZipArchive = null;
-var g_res: ?ZipArchive = null;
-var g_apk_mmap: ?[]const u8 = null;
-var g_entry_buf: [256]u8 = @splat(0);
-var g_entry_len: usize = 0;
+var g_slots: [MAX_SLOTS]?BundleSlot = @splat(null);
+var g_slot_count: usize = 0;
+var g_active_slot: usize = 0;
 
 fn clearAllLocked() void {
-    if (g_code) |*c| c.deinit(bundle_alloc);
-    if (g_res) |*r| r.deinit(bundle_alloc);
-    g_code = null;
-    g_res = null;
-    if (g_apk_mmap) |m| {
-        if (m.len > 0) _ = bionic.munmap(@ptrCast(@constCast(m.ptr)), m.len);
-        g_apk_mmap = null;
+    var i: usize = 0;
+    while (i < MAX_SLOTS) : (i += 1) {
+        if (g_slots[i]) |*slot| {
+            slot.code.deinit(bundle_alloc);
+            if (slot.res) |*r| r.deinit(bundle_alloc);
+            if (slot.apk_mmap) |m| {
+                if (m.len > 0) _ = bionic.munmap(@ptrCast(@constCast(m.ptr)), m.len);
+            }
+            g_slots[i] = null;
+        }
     }
-    g_entry_len = 0;
+    g_slot_count = 0;
+    g_active_slot = 0;
 }
 
 pub fn isActive() bool {
     g_lock.lock();
     defer g_lock.unlock();
-    return g_code != null;
+    return g_slot_count > 0;
+}
+
+pub fn slotCount() usize {
+    g_lock.lock();
+    defer g_lock.unlock();
+    return g_slot_count;
+}
+
+pub fn activeSlot() usize {
+    g_lock.lock();
+    defer g_lock.unlock();
+    return g_active_slot;
+}
+
+pub fn setActiveSlot(slot_idx: usize) void {
+    g_lock.lock();
+    defer g_lock.unlock();
+    if (slot_idx < g_slot_count and g_slots[slot_idx] != null) {
+        g_active_slot = slot_idx;
+    }
 }
 
 pub fn unmountAll() void {
@@ -204,15 +236,31 @@ pub fn unmountAll() void {
 }
 
 pub fn mountFds(code_fd: c_int, res_fd: c_int) bool {
+    g_lock.lock();
+    clearAllLocked();
+    g_lock.unlock();
+    return appendFds(code_fd, res_fd) != null;
+}
+
+pub fn appendFds(code_fd: c_int, res_fd: c_int) ?usize {
     if (code_fd < 0) {
         if (res_fd >= 0) _ = bionic.close(res_fd);
-        return false;
+        return null;
     }
 
-    const code_arch = ZipArchive.openFd(bundle_alloc, code_fd) catch |err| {
+    g_lock.lock();
+    const can_append = g_slot_count < MAX_SLOTS;
+    g_lock.unlock();
+    if (!can_append) {
+        _ = bionic.close(code_fd);
+        if (res_fd >= 0) _ = bionic.close(res_fd);
+        return null;
+    }
+
+    var code_arch = ZipArchive.openFd(bundle_alloc, code_fd) catch |err| {
         logErr("[Bundle] failed to mount code.sly: {s}", .{@errorName(err)});
         if (res_fd >= 0) _ = bionic.close(res_fd);
-        return false;
+        return null;
     };
 
     var res_arch: ?ZipArchive = null;
@@ -225,10 +273,18 @@ pub fn mountFds(code_fd: c_int, res_fd: c_int) bool {
 
     g_lock.lock();
     defer g_lock.unlock();
-    clearAllLocked();
-    g_code = code_arch;
-    g_res = res_arch;
-    return true;
+    if (g_slot_count >= MAX_SLOTS) {
+        code_arch.deinit(bundle_alloc);
+        if (res_arch) |*r| r.deinit(bundle_alloc);
+        return null;
+    }
+    const idx = g_slot_count;
+    g_slots[idx] = .{
+        .code = code_arch,
+        .res = res_arch,
+    };
+    g_slot_count += 1;
+    return idx;
 }
 
 /// 在只读 APK/ZIP 内存中静默检索指定的 ZIP_STORED (method=0) 条目切片（零拷贝、不分配内存）
@@ -336,19 +392,35 @@ pub fn mountEmbeddedFromApkFd(apk_fd: c_int) bool {
     g_lock.lock();
     defer g_lock.unlock();
     clearAllLocked();
-    g_code = code_arch;
-    g_res = res_arch;
-    g_apk_mmap = apk_raw;
+    g_slots[0] = .{
+        .code = code_arch,
+        .res = res_arch,
+        .apk_mmap = apk_raw,
+    };
+    g_slot_count = 1;
+    g_active_slot = 0;
     // code_arch / res_arch 已接管成功；若上述分支提前 return 均已自行 munmap
     _ = &code_arch;
     return true;
 }
 
 pub fn mountBytes(code_bytes: []const u8, res_bytes: ?[]const u8) bool {
-    const code_copy = bundle_alloc.dupe(u8, code_bytes) catch return false;
-    const code_arch = ZipArchive.parse(bundle_alloc, code_copy, false, code_copy) catch {
+    g_lock.lock();
+    clearAllLocked();
+    g_lock.unlock();
+    return appendBytes(code_bytes, res_bytes) != null;
+}
+
+pub fn appendBytes(code_bytes: []const u8, res_bytes: ?[]const u8) ?usize {
+    g_lock.lock();
+    const can_append = g_slot_count < MAX_SLOTS;
+    g_lock.unlock();
+    if (!can_append) return null;
+
+    const code_copy = bundle_alloc.dupe(u8, code_bytes) catch return null;
+    var code_arch = ZipArchive.parse(bundle_alloc, code_copy, false, code_copy) catch {
         bundle_alloc.free(code_copy);
-        return false;
+        return null;
     };
 
     var res_arch: ?ZipArchive = null;
@@ -365,33 +437,55 @@ pub fn mountBytes(code_bytes: []const u8, res_bytes: ?[]const u8) bool {
 
     g_lock.lock();
     defer g_lock.unlock();
-    clearAllLocked();
-    g_code = code_arch;
-    g_res = res_arch;
-    return true;
+    if (g_slot_count >= MAX_SLOTS) {
+        code_arch.deinit(bundle_alloc);
+        if (res_arch) |*r| r.deinit(bundle_alloc);
+        return null;
+    }
+    const idx = g_slot_count;
+    g_slots[idx] = .{
+        .code = code_arch,
+        .res = res_arch,
+    };
+    g_slot_count += 1;
+    return idx;
 }
 
-fn findEntryLocked(path: []const u8) ?Entry {
-    if (g_code) |*c| {
-        if (c.find(path)) |e| return e;
-    }
-    if (g_res) |*r| {
+fn slotPtrLocked(slot_idx: usize) ?*BundleSlot {
+    if (slot_idx >= MAX_SLOTS) return null;
+    return if (g_slots[slot_idx]) |*s| s else null;
+}
+
+fn findEntryLocked(slot_idx: usize, path: []const u8) ?Entry {
+    const slot = slotPtrLocked(slot_idx) orelse return null;
+    if (slot.code.find(path)) |e| return e;
+    if (slot.res) |*r| {
         if (r.find(path)) |e| return e;
     }
     return null;
 }
 
+pub fn findEntryInSlot(slot_idx: usize, path: []const u8) ?Entry {
+    g_lock.lock();
+    defer g_lock.unlock();
+    return findEntryLocked(slot_idx, path);
+}
+
 pub fn findEntry(path: []const u8) ?Entry {
     g_lock.lock();
     defer g_lock.unlock();
-    return findEntryLocked(path);
+    return findEntryLocked(g_active_slot, path);
+}
+
+pub fn findFileInSlot(slot_idx: usize, path: []const u8) ?[]const u8 {
+    return if (findEntryInSlot(slot_idx, path)) |e| e.data else null;
 }
 
 pub fn findFile(path: []const u8) ?[]const u8 {
     return if (findEntry(path)) |e| e.data else null;
 }
 
-pub fn findSoEntry(name_or_path: []const u8) ?Entry {
+pub fn findSoEntryInSlot(slot_idx: usize, name_or_path: []const u8) ?Entry {
     if (name_or_path.len == 0 or name_or_path.len > 220) return null;
     if (std.mem.indexOf(u8, name_or_path, "..") != null) return null;
     const raw = normalizePath(name_or_path);
@@ -401,38 +495,42 @@ pub fn findSoEntry(name_or_path: []const u8) ?Entry {
     g_lock.lock();
     defer g_lock.unlock();
 
-    if (findEntryLocked(raw)) |e| return e;
+    if (findEntryLocked(slot_idx, raw)) |e| return e;
 
     var buf: [320]u8 = undefined;
     if (std.fmt.bufPrint(&buf, "libs/{s}/{s}", .{ abi, raw })) |p| {
-        if (findEntryLocked(p)) |e| return e;
+        if (findEntryLocked(slot_idx, p)) |e| return e;
     } else |_| {}
 
     const has_so = std.mem.endsWith(u8, raw, ".so");
     const has_lib_prefix = std.mem.startsWith(u8, raw, "lib");
     if (!has_lib_prefix and !has_so) {
         if (std.fmt.bufPrint(&buf, "libs/{s}/lib{s}.so", .{ abi, raw })) |p| {
-            if (findEntryLocked(p)) |e| return e;
+            if (findEntryLocked(slot_idx, p)) |e| return e;
         } else |_| {}
     }
     if (!has_so) {
         if (std.fmt.bufPrint(&buf, "libs/{s}/{s}.so", .{ abi, raw })) |p| {
-            if (findEntryLocked(p)) |e| return e;
+            if (findEntryLocked(slot_idx, p)) |e| return e;
         } else |_| {}
     }
 
     if (std.fmt.bufPrint(&buf, "jni/{s}/{s}", .{ abi, raw })) |p| {
-        if (findEntryLocked(p)) |e| return e;
+        if (findEntryLocked(slot_idx, p)) |e| return e;
     } else |_| {}
     if (!has_lib_prefix and !has_so) {
         if (std.fmt.bufPrint(&buf, "jni/{s}/lib{s}.so", .{ abi, raw })) |p| {
-            if (findEntryLocked(p)) |e| return e;
+            if (findEntryLocked(slot_idx, p)) |e| return e;
         } else |_| {}
     }
     return null;
 }
 
-pub fn findDexEntry(name_or_path: []const u8) ?Entry {
+pub fn findSoEntry(name_or_path: []const u8) ?Entry {
+    return findSoEntryInSlot(activeSlot(), name_or_path);
+}
+
+pub fn findDexEntryInSlot(slot_idx: usize, name_or_path: []const u8) ?Entry {
     if (name_or_path.len == 0 or name_or_path.len > 220) return null;
     if (std.mem.indexOf(u8, name_or_path, "..") != null) return null;
     const raw = normalizePath(name_or_path);
@@ -441,11 +539,11 @@ pub fn findDexEntry(name_or_path: []const u8) ?Entry {
     g_lock.lock();
     defer g_lock.unlock();
 
-    if (findEntryLocked(raw)) |e| return e;
+    if (findEntryLocked(slot_idx, raw)) |e| return e;
 
     var buf: [320]u8 = undefined;
     if (std.fmt.bufPrint(&buf, "dex/{s}", .{raw})) |p| {
-        if (findEntryLocked(p)) |e| return e;
+        if (findEntryLocked(slot_idx, p)) |e| return e;
     } else |_| {}
 
     const has_ext = std.mem.endsWith(u8, raw, ".dex") or
@@ -453,10 +551,14 @@ pub fn findDexEntry(name_or_path: []const u8) ?Entry {
         std.mem.endsWith(u8, raw, ".apk");
     if (!has_ext) {
         if (std.fmt.bufPrint(&buf, "dex/{s}.dex", .{raw})) |p| {
-            if (findEntryLocked(p)) |e| return e;
+            if (findEntryLocked(slot_idx, p)) |e| return e;
         } else |_| {}
     }
     return null;
+}
+
+pub fn findDexEntry(name_or_path: []const u8) ?Entry {
+    return findDexEntryInSlot(activeSlot(), name_or_path);
 }
 
 pub fn defaultModeForPath(path: []const u8) u32 {
@@ -645,22 +747,37 @@ pub fn extractEntry(entry: Entry, opts: ExtractOpts, out_buf: *[1024]u8) ![]cons
     return target_slice;
 }
 
-pub fn codeEntries() []const Entry {
+pub fn codeEntriesInSlot(slot_idx: usize) []const Entry {
     g_lock.lock();
     defer g_lock.unlock();
-    return if (g_code) |c| c.entries else &.{};
+    const slot = slotPtrLocked(slot_idx) orelse return &.{};
+    return slot.code.entries;
+}
+
+pub fn codeEntries() []const Entry {
+    return codeEntriesInSlot(activeSlot());
+}
+
+pub fn resEntriesInSlot(slot_idx: usize) []const Entry {
+    g_lock.lock();
+    defer g_lock.unlock();
+    const slot = slotPtrLocked(slot_idx) orelse return &.{};
+    return if (slot.res) |r| r.entries else &.{};
 }
 
 pub fn resEntries() []const Entry {
+    return resEntriesInSlot(activeSlot());
+}
+
+pub fn entryNameInSlot(slot_idx: usize) []const u8 {
     g_lock.lock();
     defer g_lock.unlock();
-    return if (g_res) |r| r.entries else &.{};
+    const slot = slotPtrLocked(slot_idx) orelse return "";
+    return slot.entry_buf[0..slot.entry_len];
 }
 
 pub fn entryName() []const u8 {
-    g_lock.lock();
-    defer g_lock.unlock();
-    return g_entry_buf[0..g_entry_len];
+    return entryNameInSlot(activeSlot());
 }
 
 fn extractJsonStringField(json_bytes: []const u8, key_quoted: []const u8) ?[]const u8 {
@@ -694,17 +811,18 @@ fn extractJsonStringField(json_bytes: []const u8, key_quoted: []const u8) ?[]con
     return null;
 }
 
-fn setResolvedEntryName(name: []const u8) void {
-    const n = @min(name.len, g_entry_buf.len);
-    if (n > 0) @memcpy(g_entry_buf[0..n], name[0..n]);
-    g_entry_len = n;
+fn setResolvedEntryName(slot: *BundleSlot, name: []const u8) void {
+    const n = @min(name.len, slot.entry_buf.len);
+    if (n > 0) @memcpy(slot.entry_buf[0..n], name[0..n]);
+    slot.entry_len = n;
 }
 
 fn findDeclaredOrFallback(
-    code: *const ZipArchive,
+    slot: *BundleSlot,
     json_key: []const u8,
     fallbacks: []const []const u8,
 ) ?Entry {
+    const code = &slot.code;
     if (code.find("splyra.json")) |mf| {
         if (extractJsonStringField(mf.data, json_key)) |declared| {
             if (std.mem.endsWith(u8, declared, ".lua")) {
@@ -713,13 +831,13 @@ fn findDeclaredOrFallback(
                     @memcpy(luac_buf[0..declared.len], declared);
                     luac_buf[declared.len] = 'c';
                     if (code.find(luac_buf[0 .. declared.len + 1])) |e| {
-                        setResolvedEntryName(e.name);
+                        setResolvedEntryName(slot, e.name);
                         return e;
                     }
                 }
             }
             if (code.find(declared)) |e| {
-                setResolvedEntryName(e.name);
+                setResolvedEntryName(slot, e.name);
                 return e;
             }
         }
@@ -727,40 +845,48 @@ fn findDeclaredOrFallback(
 
     for (fallbacks) |cand| {
         if (code.find(cand)) |e| {
-            setResolvedEntryName(e.name);
+            setResolvedEntryName(slot, e.name);
             return e;
         }
     }
     return null;
 }
 
-pub fn resolveEntryScript() ?Entry {
+pub fn resolveEntryScriptInSlot(slot_idx: usize) ?Entry {
     g_lock.lock();
     defer g_lock.unlock();
-    const code = if (g_code) |*c| c else return null;
+    const slot = slotPtrLocked(slot_idx) orelse return null;
     const fallbacks = [_][]const u8{
         "src/main.luac",
         "src/main.lua",
         "main.luac",
         "main.lua",
     };
-    return findDeclaredOrFallback(code, "\"entry\"", &fallbacks);
+    return findDeclaredOrFallback(slot, "\"entry\"", &fallbacks);
 }
 
-pub fn resolvePageScript() ?Entry {
+pub fn resolveEntryScript() ?Entry {
+    return resolveEntryScriptInSlot(activeSlot());
+}
+
+pub fn resolvePageScriptInSlot(slot_idx: usize) ?Entry {
     g_lock.lock();
     defer g_lock.unlock();
-    const code = if (g_code) |*c| c else return null;
+    const slot = slotPtrLocked(slot_idx) orelse return null;
     const fallbacks = [_][]const u8{
         "src/page.luac",
         "src/page.lua",
         "page.luac",
         "page.lua",
     };
-    return findDeclaredOrFallback(code, "\"page\"", &fallbacks);
+    return findDeclaredOrFallback(slot, "\"page\"", &fallbacks);
 }
 
-pub fn resolveLuaModule(mod_name: []const u8) ?Entry {
+pub fn resolvePageScript() ?Entry {
+    return resolvePageScriptInSlot(activeSlot());
+}
+
+pub fn resolveLuaModuleInSlot(slot_idx: usize, mod_name: []const u8) ?Entry {
     if (mod_name.len == 0 or mod_name.len > 220) return null;
     if (std.mem.indexOf(u8, mod_name, "..") != null) return null;
 
@@ -776,7 +902,8 @@ pub fn resolveLuaModule(mod_name: []const u8) ?Entry {
 
     g_lock.lock();
     defer g_lock.unlock();
-    const code = if (g_code) |*c| c else return null;
+    const slot = slotPtrLocked(slot_idx) orelse return null;
+    const code = &slot.code;
 
     const prefixes = [_][]const u8{ "src/", "" };
     const suffixes = [_][]const u8{ ".luac", ".lua", "/init.luac", "/init.lua" };
@@ -793,6 +920,10 @@ pub fn resolveLuaModule(mod_name: []const u8) ?Entry {
         }
     }
     return null;
+}
+
+pub fn resolveLuaModule(mod_name: []const u8) ?Entry {
+    return resolveLuaModuleInSlot(activeSlot(), mod_name);
 }
 
 // ==================== 单元测试辅助：内存构造 ZIP STORE 包 ====================

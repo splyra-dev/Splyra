@@ -187,6 +187,24 @@
     <string name="projects_menu_purge">Purge persistent scripts</string>
     <string name="projects_created">Created project \"%1$s\"</string>
     <string name="projects_deleted_count">Permanently deleted %1$d projects</string>
+    <string name="projects_deleted_with_deploy_count">Permanently deleted %1$d projects and cleaned up %2$d deployments</string>
+    <string name="projects_menu_log_file">Write session log</string>
+    <string name="projects_log_on">Enabled</string>
+    <string name="projects_log_off">Disabled</string>
+    <string name="projects_log_disabled_badge">No log</string>
+    <string name="projects_log_toggled_on">Enabled session log writing for %1$s</string>
+    <string name="projects_log_toggled_off">Disabled session log writing for %1$s</string>
+    <string name="settings_max_log_files_title">Max retained session logs</string>
+    <string name="settings_max_log_files_summary">Keep up to %1$d log files per app (oldest deleted automatically)</string>
+    <string name="settings_max_log_files_unlimited_summary">Unlimited (keep all session logs; check storage usage periodically)</string>
+    <string name="settings_max_log_files_count">%1$d</string>
+    <string name="settings_max_log_files_unlimited">Unlimited</string>
+    <string name="settings_max_log_files_custom">Custom…</string>
+    <string name="settings_max_log_files_dialog_title">Max retained session logs</string>
+    <string name="settings_max_log_files_dialog_summary">Enter max log files per target app (0 = unlimited, default 30)</string>
+    <string name="settings_max_log_files_hint">Max log count (0 = unlimited)</string>
+    <string name="settings_max_log_files_saved">Updated max log limit: %1$s</string>
+    <string name="settings_max_log_files_invalid">Please enter an integer between 0 and 10000</string>
     <string name="projects_purge_title">Remove deployed scripts</string>
     <string name="projects_purge_summary">Permanently remove the persistent scripts and cache of \"%2$s (%3$s)\" from %1$s? Local source projects will not be deleted.</string>
     <string name="projects_purge_confirm">Remove</string>
@@ -218,8 +236,8 @@
     <string name="projects_field_desc">Description (optional)</string>
     <string name="projects_field_template">Starting template</string>
     <string name="projects_create_open">Create and open</string>
-    <string name="projects_delete_one_summary">Permanently delete project \"%1$s\" and all of its source and resource files? This cannot be undone.</string>
-    <string name="projects_delete_many_summary">Permanently delete the %1$d selected projects (%2$s)? This cannot be undone.</string>
+    <string name="projects_delete_one_summary">Permanently delete project \"%1$s\", its source/resource files, and any deployed runtime scripts? This cannot be undone.</string>
+    <string name="projects_delete_many_summary">Permanently delete the %1$d selected projects (%2$s) and any deployed runtime scripts? This cannot be undone.</string>
     <string name="projects_delete_joiner">, </string>
     <string name="projects_delete_title">Confirm deletion</string>
     <string name="projects_delete_confirm">Delete</string>
@@ -356,8 +374,6 @@
     <string name="editor_word_wrap">Word wrap</string>
     <string name="editor_on">On</string>
     <string name="editor_off">Off</string>
-    <string name="editor_font_inc">Increase font size (%1$dsp)</string>
-    <string name="editor_font_dec">Decrease font size (%1$dsp)</string>
     <string name="editor_save_all">Save all files</string>
     <string name="editor_share_chooser">Share %1$s.sly</string>
     <string name="editor_back_to_list">Back to project list</string>
