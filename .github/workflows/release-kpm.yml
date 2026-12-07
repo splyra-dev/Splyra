@@ -23,9 +23,9 @@ jobs:
           if [[ "${{ github.ref }}" == refs/tags/kpm-v* ]]; then
             echo "version=${GITHUB_REF_NAME#kpm-v}" >> "$GITHUB_OUTPUT"
           else
-            VER=$(sed -nE 's/^#define[[:space:]]+SPLYRA_KPM_VER[[:space:]]+"([^"]+)".*/\1/p' kpm/splyra_bridge.c | head -n 1)
+            VER=$(sed -nE 's/^#define[[:space:]]+SPLYRA_KPM_VER[[:space:]]+"([^"]+)".*/\1/p' kpm/splyra_bridge.h | head -n 1)
             if [ -z "$VER" ]; then
-              echo "Failed to resolve SPLYRA_KPM_VER from kpm/splyra_bridge.c" >&2
+              echo "Failed to resolve SPLYRA_KPM_VER from kpm/splyra_bridge.h" >&2
               exit 1
             fi
             echo "version=$VER" >> "$GITHUB_OUTPUT"

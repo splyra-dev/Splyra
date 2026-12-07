@@ -56,7 +56,10 @@
   - [11.7 `Bundle` 模块 (`require("Bundle")`) 与多文件 `.sly` 项目](#117-bundle-模块-requirebundle-与多文件-sly-项目)
   - [11.8 独立模块 APK 打包 (`./splyra build`)](#118-独立模块-apk-打包-splyra-build)
   - [11.9 `Protobuf` 模块 (`require("Protobuf")`)](#119-protobuf-模块-requireprotobuf)
-  - [11.10 `Kernel` 模块 (`require("Kernel")`)](#1110-kernel-模块-requirekernel)
+- [12. Kernel 模块 (`require("Kernel")`)](#12-kernel-模块-requirekernel)
+  - [12.1 授权握手、生命周期隔离与适用前置](#121-授权握手生命周期隔离与适用前置)
+  - [12.2 文件路径伪装、Maps 过滤与反反调试策略](#122-文件路径伪装maps-过滤与反反调试策略)
+  - [12.3 通用 Syscall 追踪/拦截引擎与 RingBuffer 监控](#123-通用-syscall-追踪拦截引擎与-ringbuffer-监控)
 
 ---
 
@@ -1189,41 +1192,73 @@ end
 
 ---
 
-### 11.10 `Kernel` 模块 (`require("Kernel")`)
+## 12. Kernel 模块 (`require("Kernel")`)
 
-基于 KernelPatch 常驻桥接模块 `splyra_bridge.kpm` 的内核级反检测与系统调用伪装接口（当前仅限 `arm64-v8a` 且需设备通过 APatch 加载配套 KPM）。
+基于 KernelPatch 常驻桥接模块 `splyra_bridge.kpm`（v0.4.1+）的内核级反检测与系统调用引擎（当前仅限 `arm64-v8a`，需设备通过 APatch 加载配套 `splyra_bridge.kpm` 并在 Splyra 设置中开启 Root 模式）。相比用户态 Hook，它直接工作在 Linux 系统调用与进程页表上下文中，可直接捕获/伪装加固二进制里的内联 `svc #0` 系统调用且不触碰目标 `.text` 段字节。
 
-- **零 SuperKey 自动授权**：在 Splyra 设置页开启 Root 模式后，Splyra 通过 `libsu` `RootService` 向内核申请针对目标 UID 的随机 Session Token，并在部署/运行时写入仅目标包可读的 `RemoteFile`；脚本启动前 `SplyraModule` 会自动完成注入，`Lua` 中可直接调用 `Kernel.isAvailable()`。
-- **进程生命周期隔离**：目标进程中注册的所有规则与策略均绑定当前 TGID，在 `Splyra.reset()` 或目标进程退出时（内核 `do_exit`）自动清理回收，不会污染系统或其它应用。
+### 12.1 授权握手、生命周期隔离与适用前置
+
+- **零 SuperKey 自动授权**：在 Splyra 设置页开启 Root 模式后，无论是 App 内部署还是通过 `./splyra -p <pkg> -s / -P / push / resume` 推送，Splyra 都会通过 `libsu` `RootService` 向 `splyra_bridge.kpm` 申请目标包 UID 的随机 64 位 Session Token，并写入仅目标 UID 可读的 `splyra_kp_token_<pkg>`；脚本启动前 `SplyraModule` 会自动完成注入，`Lua` 中可直接调用 `Kernel.isAvailable()`。
+- **进程生命周期隔离**：从目标进程注册的所有规则、策略与事件 RingBuffer 默认绑定当前 `TGID`；在 `Splyra.reset()`、CLI `scripts clear` 或目标进程退出时（内核 `do_exit` Hook），所有规则与内存自动回收清理，不会污染系统或其它进程。
 
 | API | 说明 | 返回值 |
 | :--- | :--- | :--- |
 | `Kernel.isAvailable()` | 检测配套 `splyra_bridge.kpm` 是否已加载且当前进程已完成授权握手 | `boolean` |
 | `Kernel.ping()` | 探测内核桥接模块版本、`kpver` 及当前 `uid`/`tgid` | `string \| nil, err` |
-| `Kernel.setToken(hexStrOrNum)` / `Kernel.getToken()` | 手动覆盖或读取当前会话 64 位十六进制 Token（一般无需手动调用） | `boolean / string \| nil` |
+| `Kernel.setToken(hexStrOrNum)` / `Kernel.getToken()` | 手动覆盖或读取当前会话 64 位十六进制 Token（一般无需手动调用；传 `nil` 清空） | `boolean, [err]` / `string \| nil` |
+| `Kernel.listRules()` | 查看当前进程/UID 的全部活跃隐藏/重定向/Maps/策略/Syscall 规则与命中次数 | `string \| nil, err` |
+| `Kernel.clear()` | 清空当前进程与 UID 作用域下的全部内核规则、策略与本地回调引用 | `integer \| nil, err` |
+
+### 12.2 文件路径伪装、Maps 过滤与反反调试策略
+
+| API | 说明 | 返回值 |
+| :--- | :--- | :--- |
 | `Kernel.hidePath(pattern)` | 在内核 Syscall 层（`openat`/`openat2`/`faccessat`/`faccessat2`/`newfstatat`/`readlinkat`/`getdents64`）隐藏路径与目录枚举项；返回句柄支持 `:unhook()` | `handle \| nil, err` |
-| `Kernel.unhidePath(pattern)` | 按子串移除路径隐藏规则 | `integer \| nil, err` |
-| `Kernel.redirectPath(fromPattern, toPath)` | 命中 `fromPattern` 时在内核态把路径参数替换为 `toPath`；返回句柄支持 `:unhook()` | `handle \| nil, err` |
-| `Kernel.unredirectPath(fromPattern)` | 按 `fromPattern` 移除路径重定向规则 | `integer \| nil, err` |
-| `Kernel.hideMaps(keywordOrList)` | 实时剔除目标读取 `/proc/self/maps`（含 `smaps` 及 `/proc/<tgid>/maps`）中匹配关键字的行；支持单字符串或数组 | `handle \| nil, err` |
+| `Kernel.unhidePath(pattern)` | 按子串移除路径隐藏规则，返回移除数量 | `integer \| nil, err` |
+| `Kernel.redirectPath(fromPattern, toPath)` | 命中 `fromPattern` 时在内核态将路径参数替换为 `toPath`；返回句柄支持 `:unhook()` | `handle \| nil, err` |
+| `Kernel.unredirectPath(fromPattern)` | 按 `fromPattern` 移除路径重定向规则，返回移除数量 | `integer \| nil, err` |
+| `Kernel.hideMaps(keywordOrList)` | 实时剔除目标读取 `/proc/self/maps`（含 `smaps` 及 `/proc/<tgid>/maps`）中匹配关键字的行；支持单字符串或数组，可与 `openat` 通用 Syscall 规则安全共存 | `handle \| nil, err` |
 | `Kernel.unhideMaps(keyword)` | 移除指定 `maps` 过滤关键字 | `integer \| nil, err` |
-| `Kernel.hideTracerPid([enabled])` | 实时将读取 `/proc/*/status` 返回的 `TracerPid` 改写为 `0`（默认 `true`） | `boolean, [err]` |
-| `Kernel.blockPtrace([enabled])` | 拦截内联/直调 `ptrace` 探测（`PTRACE_TRACEME` 伪装成功，`ATTACH`/`SEIZE` 返回 `-EPERM`） | `boolean, [err]` |
-| `Kernel.blockSelfKill([enabled], [opts])` | 拦截自杀致命信号（`kill`/`tkill`/`tgkill`）及非零 `exit_group`；`opts = { blockExitGroup = true }` 可一并拦 `exit_group(0)` | `boolean, [err]` |
-| `Kernel.getPolicies()` | 返回 `{ hideTracerPid, blockPtrace, blockSelfKill, blockExitGroup }` 当前策略表 | `table \| nil, err` |
-| `Kernel.listRules()` / `Kernel.clear()` | 查看或清空当前进程/UID 的全部内核规则与策略 | `string / integer \| nil, err` |
+| `Kernel.hideTracerPid([enabled])` | 实时将读取 `/proc/*/status` 返回的 `TracerPid` 改写为 `0`（默认 `true`），可与 `openat` 通用 Syscall 规则共存 | `boolean, [err]` |
+| `Kernel.blockPtrace([enabled])` | 拦截内联/直调 `ptrace` 反调试探测（`PTRACE_TRACEME` 伪装返回 `0`，`ATTACH`/`SEIZE` 返回 `-EPERM`） | `boolean, [err]` |
+| `Kernel.blockSelfKill([enabled], [opts])` | 拦截针对自身的致命信号（`kill`/`tkill`/`tgkill`）及非零 `exit_group`；`opts = { blockExitGroup = true }` 可一并拦 `exit_group(0)` | `boolean, [err]` |
+| `Kernel.getPolicies()` | 返回 `{ hideTracerPid, blockPtrace, blockSelfKill, blockExitGroup }` 当前生效策略位图 | `table \| nil, err` |
+
+### 12.3 通用 Syscall 追踪/拦截引擎与 RingBuffer 监控
+
+| API | 说明 | 返回值 |
+| :--- | :--- | :--- |
+| `Kernel.syscallNr(name)` / `Kernel.syscallName(nr)` | 常用 ARM64 系统调用名与编号互转 | `integer \| nil` / `string \| nil` |
+| `Kernel.traceSyscall(nrOrNames, [cb], [opts])` | 异步 RingBuffer 追踪指定或一组 Syscall（直接捕获内联 `svc #0`）；支持同号挂载多条独立过滤/追踪规则；`opts = { match, strArg, matchArg, matchVal }` | `handle \| nil, err` |
+| `Kernel.hookSyscall(nrOrName, opts)` | 通用声明式 Syscall 拦截/篡改；`opts = { match, strArg, matchArg, matchVal, skip, ret, setRet, trace, onMatch }`；支持 `AT_FDCWD = -100` 等有符号 32 位负值 `matchVal` 匹配 | `handle \| nil, err` |
+| `Kernel.pollEvents([maxCount])` | 非阻塞拉取当前进程 RingBuffer 事件数组。省略或传 `nil` 默认拉取最多 `16` 条；传参必须为 `1..16` 的有限整数，非法/越界返回 `nil, err` | `Event[] \| nil, err` |
+| `Kernel.ringStats()` | 查询当前进程与 UID 持久事件 RingBuffer 的状态 `{ dropped, pending, capacity }`（容量固定 `64`） | `table \| nil, err` |
+
+- **多规则叠加语义**：同一 `nr` 下挂载多条 `traceSyscall` / `hookSyscall` 规则时，所有匹配当前请求的规则都会按槽位顺序逐一评估并累计 `hits`；其中每条开启 `trace` / `onMatch` 的匹配规则都会独立投递事件，不会因首条规则提前中断（即使同号同时存在 `skip = true` 与仅追踪规则）。
+- **`Event` 结构字段**：`seq`、`tsNs`、`ruleId`、`kind`（`"trace"` / `"hook"`）、`nr`、`name`、`uid`、`tgid`、`tid`、`args`（数组 `[1]..[6]`）、`ret`、`skipped`、`hasRet`、`str`（可选，命中 `strArg` 时前 95 字节）。
 
 ```lua
 local Kernel = require("Kernel")
 
 if Kernel.isAvailable() then
-    -- 一键启用反检测与反反调试三件套（全部随进程退出或 Splyra.reset() 自动回收）
+    -- 1) 反检测与反反调试组合（随进程退出或 Splyra.reset() 自动回收）
     Kernel.hidePath("frida")
-    Kernel.hidePath("lsposed")
     Kernel.hideMaps({ "frida", "lsposed", "libsplyra", "magisk" })
     Kernel.hideTracerPid(true)
     Kernel.blockPtrace(true)
     Kernel.blockSelfKill(true)
+
+    -- 2) 同一系统调用挂载多条独立条件追踪/拦截规则（支持 AT_FDCWD=-100 等 32 位负参数）
+    Kernel.traceSyscall("openat", function(ev)
+        print(string.format("[SC %s] str=%s ret=%d", ev.name or tostring(ev.nr), tostring(ev.str), ev.ret))
+    end, { matchArg = 0, matchVal = -100 })
+
+    Kernel.hookSyscall("openat", { match = "su", skip = true, ret = -2 })
+
+    -- 3) 监控异步 RingBuffer 积压与丢包
+    local st = Kernel.ringStats()
+    if st and st.dropped > 0 then
+        print("ring dropped:", st.dropped, "pending:", st.pending)
+    end
 end
-```
 ```

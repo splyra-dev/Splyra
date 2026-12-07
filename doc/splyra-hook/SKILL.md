@@ -288,6 +288,34 @@ Ui.InspectorButton("拾取控件")
 
 `Splyra.reset()` / `Ui.closeAll()` 会自动清理吸管。详见 `references/api.md` §9。
 
+## 内核级反检测与 Syscall 引擎（Kernel）
+
+设备通过 APatch 加载 `splyra_bridge.kpm` 且 Splyra 开启 Root 模式时，可通过 `require("Kernel")` 在 Linux 内核系统调用层拦截或伪装加固应用的内联 `svc #0` 调用：
+
+```lua
+local Kernel = require("Kernel")
+
+if Kernel.isAvailable() then
+    -- 1) 反检测与反反调试组合（默认随进程退出 / Splyra.reset() 自动回收）
+    Kernel.hidePath("frida")
+    Kernel.hideMaps({ "frida", "lsposed", "libsplyra" })
+    Kernel.hideTracerPid(true)
+    Kernel.blockPtrace(true)
+    Kernel.blockSelfKill(true)
+
+    -- 2) 同一 syscall 支持多条规则叠加，matchVal 支持 AT_FDCWD (-100) 等 32 位负参数
+    Kernel.traceSyscall("openat", function(ev)
+        Log.i("[SC]", ev.name or ev.nr, ev.str, "ret=", ev.ret)
+    end, { matchArg = 0, matchVal = -100 })
+    Kernel.hookSyscall("openat", { match = "su", skip = true, ret = -2 })
+
+    -- 3) 轮询与 RingBuffer 状态监控
+    local st = Kernel.ringStats()   -- { dropped, pending, capacity = 64 }
+end
+```
+
+完整接口与规则叠加语义见 `references/api.md` §12。
+
 ## 运行与查看日志
 
 ### 运行与抓日志（推荐组合）
@@ -542,6 +570,8 @@ end
 | `-r` 跑完脚本没变化 | `-r` 是模块热重载，不重跑 Lua | 用 `eval -p <pkg> -f <script.lua>`，或去掉 `-r` 冷重启 |
 | `字节码位宽冲突 / 不兼容` | `.luac` 的 32/64 位与目标 ABI 不符 | 去掉 `--arch` 让它自动匹配，或指定 `--arch <目标位宽>` 重编 |
 | `mountMode("window")` 导致崩溃 | 早期版本重复挂载缺陷 | 升级到最新版；现在会自动剥离并回退 `"decor"` |
+| `Kernel.isAvailable()` 返回 `false` | 设备未加载 `splyra_bridge.kpm`、Splyra 未开启 Root 模式，或 Token 未完成自动下发 | 在 APatch 加载对应 KPM、Splyra 设置页开启 Root，并重推或 `scripts resume` 重新签发 Token；或用 `Kernel.setToken(...)` 手动注入 |
+| `Kernel.pollEvents()` 报错或返回 `nil, err` | 传入非整数或超出 `1..16` 范围的 `maxCount` | 省略 / 传 `nil`（默认 16），或传入 `1..16` 的正整数；用 `Kernel.ringStats()` 看积压与丢包 |
 | Logcat 里日志被截断 | logcat 单条约 940 B 上限 | 用 `./splyra logs show -p <pkg>` 看完整原文 |
 
 ## 参考

@@ -1,0 +1,383 @@
+#ifndef SPLYRA_BRIDGE_H
+#define SPLYRA_BRIDGE_H
+
+#include <asm/current.h>
+#include <common.h>
+#include <compiler.h>
+#include <hook.h>
+#include <kallsyms.h>
+#include <kpmodule.h>
+#include <kputils.h>
+#include <linux/kernel.h>
+#include <linux/pid.h>
+#include <linux/printk.h>
+#include <linux/string.h>
+#include <linux/uaccess.h>
+#include <syscall.h>
+
+#ifndef __NR_close
+#define __NR_close 57
+#endif
+#ifndef __NR_getdents64
+#define __NR_getdents64 61
+#endif
+#ifndef __NR_read
+#define __NR_read 63
+#endif
+#ifndef __NR_pread64
+#define __NR_pread64 67
+#endif
+#ifndef __NR_readlinkat
+#define __NR_readlinkat 78
+#endif
+#ifndef __NR_newfstatat
+#ifdef __NR3264_fstatat
+#define __NR_newfstatat __NR3264_fstatat
+#else
+#define __NR_newfstatat 79
+#endif
+#endif
+#ifndef __NR_exit_group
+#define __NR_exit_group 94
+#endif
+#ifndef __NR_ptrace
+#define __NR_ptrace 117
+#endif
+#ifndef __NR_kill
+#define __NR_kill 129
+#endif
+#ifndef __NR_tkill
+#define __NR_tkill 130
+#endif
+#ifndef __NR_tgkill
+#define __NR_tgkill 131
+#endif
+#ifndef __NR_rt_sigreturn
+#define __NR_rt_sigreturn 139
+#endif
+#ifndef __NR_execve
+#define __NR_execve 221
+#endif
+#ifndef __NR_openat2
+#define __NR_openat2 437
+#endif
+#ifndef __NR_faccessat2
+#define __NR_faccessat2 439
+#endif
+
+#define SPLYRA_KPM_VER "0.4.1"
+
+#define SPLYRA_PRCTL_MAGIC         0x53504C59UL
+#define SPLYRA_CMD_PING            1UL
+#define SPLYRA_CMD_HIDE_ADD        2UL
+#define SPLYRA_CMD_HIDE_DEL        3UL
+#define SPLYRA_CMD_CLEAR           4UL
+#define SPLYRA_CMD_LIST            5UL
+#define SPLYRA_CMD_REDIRECT_ADD    6UL
+#define SPLYRA_CMD_REDIRECT_DEL    7UL
+#define SPLYRA_CMD_MAPS_ADD        8UL
+#define SPLYRA_CMD_MAPS_DEL        9UL
+#define SPLYRA_CMD_POLICY_SET      10UL
+#define SPLYRA_CMD_POLICY_GET      11UL
+#define SPLYRA_CMD_SC_RULE_ADD     12UL
+#define SPLYRA_CMD_SC_RULE_DEL     13UL
+#define SPLYRA_CMD_POLL_EVENTS     14UL
+#define SPLYRA_CMD_RING_STATS      15UL
+
+#define SPLYRA_CMD_ADMIN_STATUS    0x100UL
+#define SPLYRA_CMD_ADMIN_GRANT     0x101UL
+#define SPLYRA_CMD_ADMIN_REVOKE    0x102UL
+#define SPLYRA_CMD_ADMIN_CLEAR_ALL 0x103UL
+
+#define SPLYRA_RULE_PERSIST_UID    1UL
+#define SPLYRA_POLICY_ENABLE_BIT   0x100UL
+
+#define SPLYRA_POLICY_HIDE_TRACER_PID (1U << 0)
+#define SPLYRA_POLICY_BLOCK_PTRACE    (1U << 1)
+#define SPLYRA_POLICY_BLOCK_SELF_KILL (1U << 2)
+#define SPLYRA_POLICY_BLOCK_EXIT_GRP  (1U << 3)
+#define SPLYRA_POLICY_VALID_MASK      (SPLYRA_POLICY_HIDE_TRACER_PID | \
+                                       SPLYRA_POLICY_BLOCK_PTRACE | \
+                                       SPLYRA_POLICY_BLOCK_SELF_KILL | \
+                                       SPLYRA_POLICY_BLOCK_EXIT_GRP)
+
+#define SPLYRA_OUT_MAX    512
+#define MAX_SESSIONS      16
+#define MAX_RULES         64
+#define MAX_REDIRECTS     32
+#define MAX_MAPS_RULES    32
+#define MAX_POLICIES      32
+#define MAX_TRACKED_FDS   64
+#define MAX_PATTERN_LEN   64
+#define MAX_REDIRECT_TO   192
+#define MAX_FILTER_BUF    (256UL * 1024UL)
+
+#define SPLYRA_SC_FLAG_TRACE       (1U << 0)
+#define SPLYRA_SC_FLAG_SKIP        (1U << 1)
+#define SPLYRA_SC_FLAG_SET_RET     (1U << 2)
+#define SPLYRA_SC_FLAG_PERSIST_UID (1U << 3)
+#define SPLYRA_SC_FLAG_MATCH_STR   (1U << 4)
+#define SPLYRA_SC_FLAG_MATCH_ARG   (1U << 5)
+
+#define SPLYRA_EV_FLAG_SKIPPED     (1U << 0)
+#define SPLYRA_EV_FLAG_HAS_RET     (1U << 1)
+#define SPLYRA_EV_STR_LEN          96
+#define SPLYRA_RING_CAP            64
+#define MAX_SC_RULES               64
+#define MAX_EVENT_RINGS            8
+#define MAX_DYN_SYSCALL_NR         450
+#define MAX_POLL_BATCH             16
+
+#define FD_KIND_NONE      0
+#define FD_KIND_MAPS      1
+#define FD_KIND_STATUS    2
+
+#define PTRACE_TRACEME    0UL
+#define PTRACE_ATTACH     16UL
+#define PTRACE_SEIZE      0x4206UL
+
+/*
+ * Partitioning of hook_local_t (args->local.data0 .. data7):
+ *   - data0 .. data3: exclusively owned by kpm_fs.c (openat/openat2/getdents64/read/pread64)
+ *   - data4 .. data7: exclusively owned by kpm_syscall.c (generic syscall engine)
+ * Neither module may read or overwrite the other's local slots when both hook the same nr.
+ */
+
+struct splyra_dirent64 {
+    uint64_t d_ino;
+    int64_t d_off;
+    uint16_t d_reclen;
+    uint8_t d_type;
+    char d_name[1];
+};
+
+struct splyra_session {
+    int active;
+    uid_t uid;
+    uint64_t token;
+};
+
+struct splyra_rule {
+    int active;
+    uid_t uid;
+    pid_t owner_tgid;
+    char pattern[MAX_PATTERN_LEN];
+    uint64_t hits;
+};
+
+struct splyra_redirect {
+    int active;
+    uid_t uid;
+    pid_t owner_tgid;
+    char from[MAX_PATTERN_LEN];
+    char to[MAX_REDIRECT_TO];
+    uint64_t hits;
+};
+
+struct splyra_maps_rule {
+    int active;
+    uid_t uid;
+    pid_t owner_tgid;
+    char keyword[MAX_PATTERN_LEN];
+    uint64_t hits;
+};
+
+struct splyra_policy {
+    int active;
+    uid_t uid;
+    pid_t owner_tgid;
+    uint32_t flags;
+    uint64_t hits;
+};
+
+struct splyra_tracked_fd {
+    int active;
+    uid_t uid;
+    pid_t tgid;
+    int fd;
+    int kind;
+    uint64_t seq;
+};
+
+struct splyra_sc_rule_req {
+    uint32_t nr;
+    uint32_t flags;
+    int32_t str_arg_idx;
+    int32_t match_arg_idx;
+    uint64_t match_arg_val;
+    int64_t ret_val;
+    char match_str[MAX_PATTERN_LEN];
+};
+
+struct splyra_sc_rule {
+    int active;
+    uint32_t rule_id;
+    uid_t uid;
+    pid_t owner_tgid;
+    uint32_t nr;
+    uint32_t flags;
+    int32_t str_arg_idx;
+    int32_t match_arg_idx;
+    uint64_t match_arg_val;
+    int64_t ret_val;
+    char match_str[MAX_PATTERN_LEN];
+    uint64_t hits;
+};
+
+struct splyra_event {
+    uint64_t seq;
+    uint64_t ts_ns;
+    uint32_t rule_id;
+    uint32_t kind; /* 1 = trace, 2 = hook */
+    uint32_t nr;
+    uint32_t uid;
+    int32_t tgid;
+    int32_t tid;
+    uint64_t args[6];
+    int64_t ret;
+    int32_t str_arg_idx;
+    uint32_t flags;
+    char str[SPLYRA_EV_STR_LEN];
+};
+
+struct splyra_ring_stats {
+    uint64_t dropped;
+    uint32_t pending;
+    uint32_t capacity;
+};
+
+struct splyra_event_ring {
+    int active;
+    uid_t uid;
+    pid_t owner_tgid;
+    uint32_t head;
+    uint32_t tail;
+    uint64_t dropped;
+    struct splyra_event *buf;
+};
+
+typedef pid_t (*task_pid_nr_ns_fn)(struct task_struct *task, enum pid_type type, struct pid_namespace *ns);
+typedef unsigned long (*arch_copy_from_user_fn)(void *to, const void __user *from, unsigned long n);
+typedef unsigned long (*arch_copy_to_user_fn)(void __user *to, const void *from, unsigned long n);
+typedef void *(*vmalloc_fn)(unsigned long size);
+typedef void (*vfree_fn)(const void *addr);
+typedef uint64_t (*ktime_get_ns_fn)(void);
+
+/* Shared state defined in kpm_core.c */
+extern volatile int g_lock;
+extern volatile int g_active_rules;
+extern volatile int g_active_redirects;
+extern volatile int g_active_maps_rules;
+extern volatile int g_active_policies;
+extern volatile int g_active_tracked_fds;
+extern volatile int g_active_sc_rules;
+extern volatile int g_dyn_hooked[MAX_DYN_SYSCALL_NR];
+
+extern struct splyra_session g_sessions[MAX_SESSIONS];
+extern struct splyra_rule g_rules[MAX_RULES];
+extern struct splyra_redirect g_redirects[MAX_REDIRECTS];
+extern struct splyra_maps_rule g_maps_rules[MAX_MAPS_RULES];
+extern struct splyra_policy g_policies[MAX_POLICIES];
+extern struct splyra_tracked_fd g_tracked_fds[MAX_TRACKED_FDS];
+extern struct splyra_sc_rule g_sc_rules[MAX_SC_RULES];
+extern struct splyra_event_ring g_event_rings[MAX_EVENT_RINGS];
+extern uint64_t g_total_hits;
+extern uint64_t g_fd_seq;
+extern uint64_t g_ev_seq;
+extern uint32_t g_next_rule_id;
+
+extern task_pid_nr_ns_fn g_task_pid_nr_ns;
+extern arch_copy_from_user_fn g_arch_copy_from_user;
+extern arch_copy_to_user_fn g_arch_copy_to_user;
+extern vmalloc_fn g_vmalloc;
+extern vfree_fn g_vfree;
+extern ktime_get_ns_fn g_ktime_ns;
+
+extern void *g_do_exit_addr;
+extern int g_exit_hook_installed;
+extern int g_hooked_openat2;
+extern int g_hooked_faccessat2;
+
+static inline void bridge_lock(void)
+{
+    while (__atomic_test_and_set(&g_lock, __ATOMIC_ACQUIRE)) {
+        asm volatile("yield" ::: "memory");
+    }
+}
+
+static inline void bridge_unlock(void)
+{
+    __atomic_clear(&g_lock, __ATOMIC_RELEASE);
+}
+
+/* kpm_core.c */
+pid_t splyra_get_current_tgid(void);
+pid_t splyra_get_current_pid(void);
+int splyra_valid_user_stack_ptr(const void *p);
+int splyra_safe_copy_from_user(void *dst, const void __user *src, size_t n);
+int splyra_safe_copy_to_user(void __user *dst, const void *src, size_t n);
+void splyra_copy_str_safe(char *dst, const char *src, size_t cap);
+int splyra_parse_u64_hex_str(const char *s, uint64_t *out);
+int splyra_parse_u32_dec_str(const char *s, uid_t *out, const char **rest);
+uint64_t splyra_generate_nonzero_token(void);
+void splyra_refresh_counts_locked(void);
+uint64_t splyra_get_ktime_ns(void);
+void splyra_free_detached_ring_bufs(struct splyra_event *bufs[], int count);
+void splyra_push_event_locked(uid_t uid, pid_t tgid, const struct splyra_event *ev);
+int splyra_is_authorized_locked(uid_t uid, uint64_t token);
+int splyra_upsert_session_locked(uid_t uid, uint64_t token);
+void splyra_clear_uid_rules_locked(
+    uid_t uid,
+    pid_t match_tgid,
+    int all_tgids,
+    int *removed_out,
+    struct splyra_event *free_bufs[MAX_EVENT_RINGS],
+    int *free_cnt_out);
+int splyra_revoke_uid_locked(
+    uid_t uid,
+    int *revoked_sess_out,
+    int *removed_rules_out,
+    struct splyra_event *free_bufs[MAX_EVENT_RINGS],
+    int *free_cnt_out);
+void splyra_clear_all_state_locked(struct splyra_event *free_bufs[MAX_EVENT_RINGS], int *free_cnt_out);
+int splyra_uid_has_hide_rules_locked(uid_t uid, pid_t tgid);
+int splyra_uid_has_redirects_locked(uid_t uid, pid_t tgid);
+int splyra_uid_has_maps_rules_locked(uid_t uid, pid_t tgid);
+uint32_t splyra_get_effective_policy_locked(uid_t uid, pid_t tgid);
+void splyra_record_policy_hit_locked(uid_t uid, pid_t tgid, uint32_t bit);
+
+/* kpm_fs.c */
+void splyra_before_openat(hook_fargs4_t *args, void *udata);
+void splyra_after_openat(hook_fargs4_t *args, void *udata);
+void splyra_before_openat2(hook_fargs4_t *args, void *udata);
+void splyra_after_openat2(hook_fargs4_t *args, void *udata);
+void splyra_before_faccessat(hook_fargs4_t *args, void *udata);
+void splyra_before_faccessat2(hook_fargs4_t *args, void *udata);
+void splyra_before_newfstatat(hook_fargs4_t *args, void *udata);
+void splyra_before_readlinkat(hook_fargs4_t *args, void *udata);
+void splyra_before_getdents64(hook_fargs3_t *args, void *udata);
+void splyra_after_getdents64(hook_fargs3_t *args, void *udata);
+void splyra_before_close(hook_fargs1_t *args, void *udata);
+void splyra_before_read(hook_fargs3_t *args, void *udata);
+void splyra_after_read(hook_fargs3_t *args, void *udata);
+void splyra_before_pread64(hook_fargs4_t *args, void *udata);
+void splyra_after_pread64(hook_fargs4_t *args, void *udata);
+
+/* kpm_antidebug.c */
+void splyra_before_ptrace(hook_fargs4_t *args, void *udata);
+void splyra_before_kill(hook_fargs2_t *args, void *udata);
+void splyra_before_tkill(hook_fargs2_t *args, void *udata);
+void splyra_before_tgkill(hook_fargs3_t *args, void *udata);
+void splyra_before_exit_group(hook_fargs1_t *args, void *udata);
+void splyra_before_do_exit(hook_fargs1_t *args, void *udata);
+
+/* kpm_syscall.c */
+int splyra_ensure_dyn_syscall_hooked(uint32_t nr);
+void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata);
+void splyra_after_generic_syscall(hook_fargs6_t *args, void *udata);
+
+/* kpm_ctrl.c */
+void splyra_before_prctl(hook_fargs5_t *args, void *udata);
+long splyra_ctl0(const char *args, char *__user out_msg, int outlen);
+
+#endif /* SPLYRA_BRIDGE_H */

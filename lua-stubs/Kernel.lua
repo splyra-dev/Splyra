@@ -59,6 +59,41 @@ function KernelMapsHandle:remove() end
 ---@return boolean
 function KernelMapsHandle:isUnhooked() end
 
+---@class SplyraKernelTraceHandle
+---@field ruleIds integer[] 已注册的内核规则 ID 列表
+---@field nrs integer[] 监听的 ARM64 syscall 编号列表
+local KernelTraceHandle = {}
+
+--- 停止监听并清理对应的内核 syscall 规则与 Lua 回调
+---@return boolean removed
+function KernelTraceHandle:unhook() end
+
+--- KernelTraceHandle:unhook() 的别名
+---@return boolean removed
+function KernelTraceHandle:remove() end
+
+--- 返回该追踪规则是否已被卸载
+---@return boolean
+function KernelTraceHandle:isUnhooked() end
+
+---@class SplyraKernelHookHandle
+---@field ruleId integer 已注册的内核规则 ID
+---@field nr integer ARM64 syscall 编号
+---@field name? string syscall 名称（若在内置映射表中）
+local KernelHookHandle = {}
+
+--- 卸载此声明式 syscall hook 规则与回调
+---@return boolean removed
+function KernelHookHandle:unhook() end
+
+--- KernelHookHandle:unhook() 的别名
+---@return boolean removed
+function KernelHookHandle:remove() end
+
+--- 返回该 hook 规则是否已被卸载
+---@return boolean
+function KernelHookHandle:isUnhooked() end
+
 ---@class SplyraKernelPolicies
 ---@field hideTracerPid boolean 是否在 `/proc/*/status` 中伪装 `TracerPid: 0`
 ---@field blockPtrace boolean 是否拦截 `ptrace` 反调试探测
@@ -68,7 +103,41 @@ function KernelMapsHandle:isUnhooked() end
 ---@class SplyraKernelSelfKillOpts
 ---@field blockExitGroup? boolean 若为 true 则同时拦截 `exit_group(0)`；默认仅拦非零退出码与致命信号
 
---- 基于 KernelPatch (`splyra_bridge.kpm`) 的受控内核级反检测与系统调用伪装接口
+---@class SplyraKernelEvent
+---@field seq number 全局递增事件序号
+---@field tsNs number 单调时钟纳秒时间戳
+---@field ruleId integer 命中的规则 ID
+---@field kind '"trace"'|'"hook"' 事件类型
+---@field nr integer ARM64 syscall 编号
+---@field name? string syscall 名称
+---@field uid integer 进程 UID
+---@field tgid integer 进程 TGID (PID)
+---@field tid integer 触发线程 TID
+---@field args number[] 6 个原始寄存器参数 `args[1]..args[6]`
+---@field ret integer 系统调用返回值（或 `skip`/`setRet` 覆写后的返回值）
+---@field skipped boolean 是否被 `skip` 拦截跳过原系统调用
+---@field hasRet boolean 是否包含返回值
+---@field str? string 若规则指定了字符串参数索引 (`strArg`)，读取到的前 95 字节字符串
+
+---@class SplyraKernelTraceOpts
+---@field match? string 字符串子串匹配过滤（需配字符串型 syscall 或显式 `strArg`）
+---@field strArg? integer 指定读取/匹配第几个参数（0..5，-1 关闭；路径类系统调用默认自动选中）
+---@field matchArg? integer 精确数值比较第几个参数（0..5）
+---@field matchVal? integer 期望匹配的参数数值（支持如 `AT_FDCWD = -100` 等有符号 32 位负值匹配）
+
+---@class SplyraKernelHookOpts : SplyraKernelTraceOpts
+---@field skip? boolean 若为 true 则跳过原系统调用直接返回 `ret`
+---@field ret? integer 配合 `skip` 或事后篡改返回值
+---@field setRet? integer `ret` 的别名（当 `skip` 为 false 时在原 syscall 执行后覆写返回值）
+---@field trace? boolean 命中时是否同时写入异步 RingBuffer 事件流
+---@field onMatch? fun(ev: SplyraKernelEvent) 命中回调（自动隐含 `trace = true`）
+
+---@class SplyraKernelRingStats
+---@field dropped integer RingBuffer 因满载（容量 64）而覆写丢弃的累计事件数
+---@field pending integer 当前尚未被 `pollEvents` / 后台线程消费的积压事件数
+---@field capacity integer 当前进程/UID RingBuffer 槽位容量（固定 64）
+
+--- 基于 KernelPatch (`splyra_bridge.kpm`) 的受控内核级反检测、系统调用追踪与伪装接口
 ---@class SplyraKernel
 local Kernel = {}
 
@@ -89,6 +158,16 @@ function Kernel.isAvailable() end
 --- 向 `splyra_bridge.kpm` 发送 Ping 探测并返回内核模块版本信息
 ---@return string|nil info, string|nil err
 function Kernel.ping() end
+
+--- 将 ARM64 syscall 名称解析为系统调用号（支持常见系统调用）
+---@param name string|integer
+---@return integer|nil
+function Kernel.syscallNr(name) end
+
+--- 将 ARM64 syscall 编号解析为名称
+---@param nr integer
+---@return string|nil
+function Kernel.syscallName(nr) end
 
 --- 在内核 Syscall 层 (`openat`/`openat2`/`faccessat`/`faccessat2`/`newfstatat`/`readlinkat`/`getdents64`)
 --- 为当前进程/UID 隐藏路径或目录项；从宿主目标进程添加的规则绑定当前 TGID，进程退出或重启时由内核 `do_exit` 自动回收；
@@ -145,11 +224,34 @@ function Kernel.blockSelfKill(enabled, opts) end
 ---@return SplyraKernelPolicies|nil policies, string|nil err
 function Kernel.getPolicies() end
 
---- 列出当前进程在 `splyra_bridge.kpm` 中活跃的隐藏/重定向/maps/策略规则与命中次数
+--- 通用内核态 Syscall 异步追踪（支持直接捕获内联 `svc #0`）；内核不阻塞等待 Lua，事件通过无锁 RingBuffer 异步投递
+---@param nrOrNames integer|string|(integer|string)[]
+---@param callback? fun(ev: SplyraKernelEvent)
+---@param opts? SplyraKernelTraceOpts
+---@return SplyraKernelTraceHandle|nil handle, string|nil err
+function Kernel.traceSyscall(nrOrNames, callback, opts) end
+
+--- 通用声明式 Syscall 拦截/篡改（支持条件匹配字符串或寄存器数值，跳过原系统调用或篡改返回值）
+---@param nrOrName integer|string
+---@param opts SplyraKernelHookOpts
+---@return SplyraKernelHookHandle|nil handle, string|nil err
+function Kernel.hookSyscall(nrOrName, opts) end
+
+--- 手动非阻塞批量拉取当前进程的内核 RingBuffer 事件（未传回调或手动轮询时使用）
+--- 传参时必须为 1..16 的有限整数；传入非法类型或越界值时返回 `(nil, err)`
+---@param maxCount? integer 单次最多拉取条数（1..16，默认或 nil 为 16）
+---@return SplyraKernelEvent[]|nil events, string|nil err
+function Kernel.pollEvents(maxCount) end
+
+--- 查询当前进程及同 UID 持久事件 RingBuffer 的丢包与积压统计
+---@return SplyraKernelRingStats|nil stats, string|nil err
+function Kernel.ringStats() end
+
+--- 列出当前进程在 `splyra_bridge.kpm` 中活跃的隐藏/重定向/maps/策略/syscall 规则与命中次数
 ---@return string|nil listText, string|nil err
 function Kernel.listRules() end
 
---- 清空当前进程在 `splyra_bridge.kpm` 中的全部规则与策略
+--- 清空当前进程在 `splyra_bridge.kpm` 中的全部规则、策略与事件回调
 ---@return integer|nil count, string|nil err
 function Kernel.clear() end
 

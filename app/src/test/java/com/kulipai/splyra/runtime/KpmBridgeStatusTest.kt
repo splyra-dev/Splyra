@@ -1,7 +1,9 @@
 package com.kulipai.splyra.runtime
 
+import com.kulipai.splyra.project.DeploymentRepository
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -31,5 +33,31 @@ class KpmBridgeStatusTest {
         assertTrue(partial.loaded)
         assertEquals(0, partial.sessions)
         assertFalse(partial.exitHook)
+    }
+
+    @Test
+    fun extractTargetPackageFromRemoteName_handlesBundlesScriptsAndMarkers() {
+        assertEquals(
+            "com.ad2001.frida0x8",
+            DeploymentRepository.extractTargetPackageFromRemoteName("splyra_code_com.ad2001.frida0x8.sly"),
+        )
+        assertEquals(
+            "com.example.demo",
+            DeploymentRepository.extractTargetPackageFromRemoteName("splyra_com.example.demo.lua"),
+        )
+        assertEquals(
+            "com.example.demo",
+            DeploymentRepository.extractTargetPackageFromRemoteName("splyra_com.example.demo.luac"),
+        )
+
+        assertNull(DeploymentRepository.extractTargetPackageFromRemoteName("splyra_res_com.example.demo.sly"))
+        assertNull(DeploymentRepository.extractTargetPackageFromRemoteName("splyra_default.sly"))
+        assertNull(DeploymentRepository.extractTargetPackageFromRemoteName("splyra_default.lua"))
+        assertNull(DeploymentRepository.extractTargetPackageFromRemoteName("splyra_kp_token_com.example.demo"))
+        assertNull(DeploymentRepository.extractTargetPackageFromRemoteName("splyra_disabled_com.example.demo"))
+        assertNull(DeploymentRepository.extractTargetPackageFromRemoteName("splyra_idx_com.example.demo.json"))
+        assertNull(DeploymentRepository.extractTargetPackageFromRemoteName("splyra_config.json"))
+        assertNull(DeploymentRepository.extractTargetPackageFromRemoteName("splyra_pcode_slot1.sly"))
+        assertNull(DeploymentRepository.extractTargetPackageFromRemoteName("random.lua"))
     }
 }

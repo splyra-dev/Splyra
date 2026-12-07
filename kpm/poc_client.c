@@ -18,6 +18,10 @@
 #define SPLYRA_CMD_MAPS_DEL        9UL
 #define SPLYRA_CMD_POLICY_SET      10UL
 #define SPLYRA_CMD_POLICY_GET      11UL
+#define SPLYRA_CMD_SC_RULE_ADD     12UL
+#define SPLYRA_CMD_SC_RULE_DEL     13UL
+#define SPLYRA_CMD_POLL_EVENTS     14UL
+#define SPLYRA_CMD_RING_STATS      15UL
 
 #define SPLYRA_CMD_ADMIN_STATUS    0x100UL
 #define SPLYRA_CMD_ADMIN_GRANT     0x101UL
@@ -32,28 +36,73 @@
 #define SPLYRA_POLICY_BLOCK_SELF_KILL (1UL << 2)
 #define SPLYRA_POLICY_BLOCK_EXIT_GRP  (1UL << 3)
 
+#define SPLYRA_SC_FLAG_TRACE       (1U << 0)
+#define SPLYRA_SC_FLAG_SKIP        (1U << 1)
+#define SPLYRA_SC_FLAG_SET_RET     (1U << 2)
+#define SPLYRA_SC_FLAG_PERSIST_UID (1U << 3)
+#define SPLYRA_SC_FLAG_MATCH_STR   (1U << 4)
+#define SPLYRA_SC_FLAG_MATCH_ARG   (1U << 5)
+
+struct splyra_sc_rule_req {
+    uint32_t nr;
+    uint32_t flags;
+    int32_t str_arg_idx;
+    int32_t match_arg_idx;
+    uint64_t match_arg_val;
+    int64_t ret_val;
+    char match_str[64];
+};
+
+struct splyra_event {
+    uint64_t seq;
+    uint64_t ts_ns;
+    uint32_t rule_id;
+    uint32_t kind;
+    uint32_t nr;
+    uint32_t uid;
+    int32_t tgid;
+    int32_t tid;
+    uint64_t args[6];
+    int64_t ret;
+    int32_t str_arg_idx;
+    uint32_t flags;
+    char str[96];
+};
+
+struct splyra_ring_stats {
+    uint64_t dropped;
+    uint32_t pending;
+    uint32_t capacity;
+};
+
 static void usage(const char *prog)
 {
     fprintf(stderr,
             "Usage:\n"
             "  %s <hex_token> ping\n"
-            "  %s <hex_token> hide <pattern>                   (UID-persistent)\n"
-            "  %s <hex_token> hide-proc <pattern>              (process-bound)\n"
+            "  %s <hex_token> hide <pattern>                        (UID-persistent)\n"
+            "  %s <hex_token> hide-proc <pattern>                   (process-bound)\n"
             "  %s <hex_token> unhide <pattern>\n"
-            "  %s <hex_token> redirect <from> <to>             (UID-persistent)\n"
+            "  %s <hex_token> redirect <from> <to>                  (UID-persistent)\n"
             "  %s <hex_token> unredirect <from>\n"
-            "  %s <hex_token> maps-add <keyword>               (UID-persistent)\n"
+            "  %s <hex_token> maps-add <keyword>                    (UID-persistent)\n"
             "  %s <hex_token> maps-del <keyword>\n"
             "  %s <hex_token> policy <tracer|ptrace|selfkill|exitgrp> <on|off>\n"
             "  %s <hex_token> policy-get\n"
+            "  %s <hex_token> sc-trace <nr> [str_arg] [match_str]\n"
+            "  %s <hex_token> sc-hook <nr> <ret> [str_arg] [match_str]\n"
+            "  %s <hex_token> sc-del <rule_id>\n"
+            "  %s <hex_token> poll [max_count]\n"
+            "  %s <hex_token> ring-stats\n"
             "  %s <hex_token> list\n"
             "  %s <hex_token> clear\n"
-            "  %s admin-status                                 (root uid=0)\n"
-            "  %s admin-grant <uid> [hex_token]                (root uid=0)\n"
-            "  %s admin-revoke <uid>                           (root uid=0)\n"
-            "  %s admin-clear                                  (root uid=0)\n",
-            prog, prog, prog, prog, prog, prog, prog, prog,
-            prog, prog, prog, prog, prog, prog, prog, prog);
+            "  %s admin-status\n"
+            "  %s admin-grant <uid> [hex_token]\n"
+            "  %s admin-revoke <uid>\n"
+            "  %s admin-clear\n",
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
+            prog);
 }
 
 static unsigned long parse_policy_bit(const char *name)
@@ -78,6 +127,11 @@ int main(int argc, char **argv)
     const char *op;
     char in_buf[320];
     char out_buf[512];
+    struct splyra_sc_rule_req sc_req;
+    struct splyra_event events[16];
+    struct splyra_ring_stats rstats;
+    int is_poll = 0;
+    int is_ring_stats = 0;
     long rc;
 
     if (argc < 2) {
@@ -87,6 +141,9 @@ int main(int argc, char **argv)
 
     memset(in_buf, 0, sizeof(in_buf));
     memset(out_buf, 0, sizeof(out_buf));
+    memset(&sc_req, 0, sizeof(sc_req));
+    memset(events, 0, sizeof(events));
+    memset(&rstats, 0, sizeof(rstats));
 
     if (strcmp(argv[1], "admin-status") == 0) {
         op = argv[1];
@@ -205,6 +262,56 @@ int main(int argc, char **argv)
             arg4 = SPLYRA_RULE_PERSIST_UID | (enable ? SPLYRA_POLICY_ENABLE_BIT : 0UL);
         } else if (strcmp(op, "policy-get") == 0) {
             cmd = SPLYRA_CMD_POLICY_GET;
+        } else if (strcmp(op, "sc-trace") == 0) {
+            if (argc < 4) {
+                usage(argv[0]);
+                return 2;
+            }
+            sc_req.nr = (uint32_t)strtoul(argv[3], NULL, 10);
+            sc_req.flags = SPLYRA_SC_FLAG_TRACE | SPLYRA_SC_FLAG_PERSIST_UID;
+            sc_req.str_arg_idx = (argc >= 5) ? (int32_t)strtol(argv[4], NULL, 10) : -1;
+            sc_req.match_arg_idx = -1;
+            if (argc >= 6 && argv[5][0] != '\0') {
+                sc_req.flags |= SPLYRA_SC_FLAG_MATCH_STR;
+                snprintf(sc_req.match_str, sizeof(sc_req.match_str), "%s", argv[5]);
+            }
+            cmd = SPLYRA_CMD_SC_RULE_ADD;
+            arg3 = (unsigned long)&sc_req;
+        } else if (strcmp(op, "sc-hook") == 0) {
+            if (argc < 5) {
+                usage(argv[0]);
+                return 2;
+            }
+            sc_req.nr = (uint32_t)strtoul(argv[3], NULL, 10);
+            sc_req.ret_val = (int64_t)strtoll(argv[4], NULL, 10);
+            sc_req.flags = SPLYRA_SC_FLAG_SKIP | SPLYRA_SC_FLAG_TRACE | SPLYRA_SC_FLAG_PERSIST_UID;
+            sc_req.str_arg_idx = (argc >= 6) ? (int32_t)strtol(argv[5], NULL, 10) : -1;
+            sc_req.match_arg_idx = -1;
+            if (argc >= 7 && argv[6][0] != '\0') {
+                sc_req.flags |= SPLYRA_SC_FLAG_MATCH_STR;
+                snprintf(sc_req.match_str, sizeof(sc_req.match_str), "%s", argv[6]);
+            }
+            cmd = SPLYRA_CMD_SC_RULE_ADD;
+            arg3 = (unsigned long)&sc_req;
+        } else if (strcmp(op, "sc-del") == 0) {
+            if (argc < 4) {
+                usage(argv[0]);
+                return 2;
+            }
+            cmd = SPLYRA_CMD_SC_RULE_DEL;
+            arg3 = strtoul(argv[3], NULL, 10);
+        } else if (strcmp(op, "poll") == 0) {
+            unsigned long want = (argc >= 4) ? strtoul(argv[3], NULL, 10) : 16UL;
+            if (want == 0 || want > 16)
+                want = 16;
+            is_poll = 1;
+            cmd = SPLYRA_CMD_POLL_EVENTS;
+            arg3 = want;
+            arg4 = (unsigned long)events;
+        } else if (strcmp(op, "ring-stats") == 0) {
+            is_ring_stats = 1;
+            cmd = SPLYRA_CMD_RING_STATS;
+            arg4 = (unsigned long)&rstats;
         } else if (strcmp(op, "list") == 0) {
             cmd = SPLYRA_CMD_LIST;
             arg4 = (unsigned long)out_buf;
@@ -229,6 +336,30 @@ int main(int argc, char **argv)
     }
 
     printf("rc=%ld", rc);
+    if (is_poll) {
+        long i;
+        printf("\n");
+        for (i = 0; i < rc && i < 16; i++) {
+            printf("  #%llu rule=%u kind=%u nr=%u uid=%u tgid=%d tid=%d ret=%lld str=%s\n",
+                   (unsigned long long)events[i].seq,
+                   events[i].rule_id,
+                   events[i].kind,
+                   events[i].nr,
+                   events[i].uid,
+                   events[i].tgid,
+                   events[i].tid,
+                   (long long)events[i].ret,
+                   events[i].str);
+        }
+        return 0;
+    }
+    if (is_ring_stats) {
+        printf("\ndropped=%llu pending=%u capacity=%u\n",
+               (unsigned long long)rstats.dropped,
+               rstats.pending,
+               rstats.capacity);
+        return 0;
+    }
     if (out_buf[0] != '\0') {
         printf("\n%s", out_buf);
     }

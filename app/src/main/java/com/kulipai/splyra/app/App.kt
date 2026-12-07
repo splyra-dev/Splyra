@@ -2,6 +2,8 @@ package com.kulipai.splyra.app
 
 import android.app.Application
 import com.kulipai.splyra.BuildConfig
+import com.kulipai.splyra.runtime.RootAppController
+import com.kulipai.splyra.settings.SplyraSettings
 import com.topjohnwu.superuser.Shell
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
@@ -58,6 +60,8 @@ class App : Application(), XposedServiceHelper.OnServiceListener {
 
     override fun onCreate() {
         super.onCreate()
+        SplyraSettings.init(this)
+        RootAppController.syncPrivilegeController(this)
         XposedServiceHelper.registerListener(this)
     }
 

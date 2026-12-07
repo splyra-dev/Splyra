@@ -6,6 +6,8 @@ import android.content.Intent
 import android.util.Base64
 import android.util.Log
 import com.kulipai.splyra.app.App
+import com.kulipai.splyra.project.DeploymentRepository
+import com.topjohnwu.superuser.Shell
 import io.github.libxposed.service.HotReloadResult
 import io.github.libxposed.service.XposedService
 import org.json.JSONArray
@@ -182,7 +184,7 @@ class CliReceiver : BroadcastReceiver() {
             }
 
             ACTION_SCRIPT -> {
-                handleScriptAction(service, intent)
+                handleScriptAction(context, service, intent)
             }
 
             else -> {
@@ -192,7 +194,7 @@ class CliReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun handleScriptAction(service: XposedService, intent: Intent) {
+    private fun handleScriptAction(receiverContext: Context, service: XposedService, intent: Intent) {
         val hasRemote = (service.frameworkProperties and XposedService.PROP_CAP_REMOTE) != 0L
         if (!hasRemote) {
             setResultCode(3)
@@ -244,6 +246,32 @@ class CliReceiver : BroadcastReceiver() {
                     }
                     if (!stale.isNullOrEmpty() && stale != name && isValidRemoteName(stale)) {
                         runCatching { service.deleteRemoteFile(stale) }
+                    }
+                    val targetPkg = DeploymentRepository.extractTargetPackageFromRemoteName(name!!)
+                    if (targetPkg != null) {
+                        val appCtx = receiverContext.applicationContext ?: receiverContext
+                        val pending = goAsync()
+                        val byteCount = bytes.size
+                        Shell.EXECUTOR.execute {
+                            try {
+                                val granted = runCatching {
+                                    DeploymentRepository.grantAndStoreKernelToken(appCtx, service, targetPkg)
+                                }.getOrDefault(false)
+                                Log.i(
+                                    TAG,
+                                    "[CLI] RemoteFile pushed: $name (${byteCount}B, kpmTokenGranted=$granted)",
+                                )
+                                pending.resultCode = 0
+                                pending.resultData = "OK: wrote $name (${byteCount}B)"
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "[CLI] KPM token auto-grant failed for $targetPkg: ${t.message}")
+                                pending.resultCode = 0
+                                pending.resultData = "OK: wrote $name (${byteCount}B)"
+                            } finally {
+                                pending.finish()
+                            }
+                        }
+                        return
                     }
                     Log.i(TAG, "[CLI] RemoteFile pushed: $name (${bytes.size}B)")
                     setResultCode(0)
@@ -338,15 +366,28 @@ class CliReceiver : BroadcastReceiver() {
                     setResultData("ERROR: Invalid or missing package for resume")
                     return
                 }
-                try {
-                    val deleted = runCatching { service.deleteRemoteFile(marker!!) }.getOrDefault(false)
-                    Log.i(TAG, "[CLI] RemoteFile resumed: $pkg (markerDeleted=$deleted)")
-                    setResultCode(0)
-                    setResultData("OK: resumed $pkg")
-                } catch (t: Throwable) {
-                    Log.e(TAG, "[CLI] RemoteFile resume failed for $pkg", t)
-                    setResultCode(1)
-                    setResultData("ERROR: ${t.javaClass.simpleName}: ${t.message}")
+                val appCtx = receiverContext.applicationContext ?: receiverContext
+                val cleanPkg = pkg!!
+                val pending = goAsync()
+                Shell.EXECUTOR.execute {
+                    try {
+                        val deleted = runCatching { service.deleteRemoteFile(marker!!) }.getOrDefault(false)
+                        val granted = runCatching {
+                            DeploymentRepository.grantAndStoreKernelToken(appCtx, service, cleanPkg)
+                        }.getOrDefault(false)
+                        Log.i(
+                            TAG,
+                            "[CLI] RemoteFile resumed: $cleanPkg (markerDeleted=$deleted, kpmTokenGranted=$granted)",
+                        )
+                        pending.resultCode = 0
+                        pending.resultData = "OK: resumed $cleanPkg"
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "[CLI] RemoteFile resume failed for $cleanPkg", t)
+                        pending.resultCode = 1
+                        pending.resultData = "ERROR: ${t.javaClass.simpleName}: ${t.message}"
+                    } finally {
+                        pending.finish()
+                    }
                 }
             }
 

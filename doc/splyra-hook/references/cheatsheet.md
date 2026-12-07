@@ -478,3 +478,21 @@ local w = require("Native").ptr(ffi.cast("void*", buf)):watch({ size = 4, mode =
 buf[0] = 0x12345678   -- 触发 hits=1，回调给出 insn=str w6,[x0]
 w:unhook()
 ```
+
+## Kernel (KPM 内核桥接)
+
+```lua
+local Kernel = require("Kernel")
+Kernel.isAvailable() / Kernel.ping()
+Kernel.hidePath("frida")                         -- openat/openat2/stat/access/readlink/getdents64 隐藏
+Kernel.redirectPath("/data/x", "/data/y")        -- 内核态路径重定向
+Kernel.hideMaps({ "frida", "lsposed" })          -- /proc/*/maps 实时过滤（可与 openat 规则共存）
+Kernel.hideTracerPid(true)                       -- /proc/*/status TracerPid -> 0
+Kernel.blockPtrace(true)                         -- PTRACE_TRACEME->0, ATTACH/SEIZE->-EPERM
+Kernel.blockSelfKill(true, { blockExitGroup = false })
+Kernel.traceSyscall({ "openat", "execve" }, function(ev) print(ev.str, ev.ret) end, { matchArg = 0, matchVal = -100 })
+Kernel.hookSyscall("openat", { match = "su", skip = true, ret = -2 }) -- 多条规则同号互不覆盖
+Kernel.pollEvents(16)                            -- 必须省略/nil 或传入 1..16 整数
+Kernel.ringStats()                               -- -> { dropped, pending, capacity }
+Kernel.listRules() / Kernel.clear()
+```

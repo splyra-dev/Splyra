@@ -5,12 +5,14 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import com.kulipai.splyra.app.App
+import com.kulipai.splyra.project.DeploymentRepository
 import io.github.libxposed.service.XposedService
 import java.io.FileNotFoundException
 
@@ -91,6 +93,18 @@ class CliBridgeProvider : ContentProvider() {
             // 覆盖写前截断到 0，防止短脚本/.sly 覆盖旧大文件后尾部保留旧 ZIP EOCD 字节
             Os.ftruncate(pfd.fileDescriptor, 0L)
             Os.lseek(pfd.fileDescriptor, 0L, OsConstants.SEEK_SET)
+            val targetPkg = DeploymentRepository.extractTargetPackageFromRemoteName(name)
+            val appCtx = context?.applicationContext ?: context
+            if (targetPkg != null && appCtx != null && Looper.myLooper() != Looper.getMainLooper()) {
+                runCatching {
+                    val granted = DeploymentRepository.grantAndStoreKernelToken(appCtx, service, targetPkg)
+                    if (granted) {
+                        Log.i(TAG, "[CLI] KPM token granted on stream push for $targetPkg")
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "[CLI] KPM token auto-grant failed for $targetPkg: ${err.message}")
+                }
+            }
             Log.i(TAG, "[CLI] RemoteFile stream write opened: $name")
             return pfd
         }

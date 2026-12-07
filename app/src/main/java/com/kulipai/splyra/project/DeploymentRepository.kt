@@ -609,13 +609,51 @@ object DeploymentRepository {
         return cleared
     }
 
+    fun extractTargetPackageFromRemoteName(name: String): String? {
+        val clean = name.trim()
+        if (clean.isEmpty() || clean in REMOTE_DEFAULT_NAMES || clean == REMOTE_CONFIG_FILE) {
+            return null
+        }
+        if (clean.startsWith(REMOTE_KP_TOKEN_PREFIX) ||
+            clean.startsWith(REMOTE_DISABLED_PREFIX) ||
+            clean.startsWith(REMOTE_IDX_PREFIX) ||
+            clean.startsWith(REMOTE_PCODE_PREFIX) ||
+            clean.startsWith(REMOTE_PRES_PREFIX) ||
+            clean.startsWith("splyra_res_") ||
+            clean.startsWith("splyra_default")
+        ) {
+            return null
+        }
+        REMOTE_CODE_BUNDLE_REGEX.matchEntire(clean)?.let { m ->
+            val pkg = m.groupValues[1].trim()
+            return pkg.takeIf { it.isNotEmpty() && it != "default" }
+        }
+        REMOTE_SINGLE_SCRIPT_REGEX.matchEntire(clean)?.let { m ->
+            val pkg = m.groupValues[1].trim()
+            val excludedPrefix = pkg.startsWith("code_") ||
+                pkg.startsWith("res_") ||
+                pkg.startsWith("idx_") ||
+                pkg.startsWith("disabled_") ||
+                pkg.startsWith("kp_token_") ||
+                pkg.startsWith("pcode_") ||
+                pkg.startsWith("pres_")
+            return pkg.takeIf { it.isNotEmpty() && it != "default" && !excludedPrefix }
+        }
+        return null
+    }
+
     fun grantAndStoreKernelToken(
         context: Context,
         service: XposedService?,
         pkg: String,
     ): Boolean {
         val cleanPkg = pkg.trim()
-        if (cleanPkg.isEmpty() || !RootAppController.isAvailable()) return false
+        if (cleanPkg.isEmpty()) return false
+        SplyraSettings.init(context)
+        if (!RootAppController.isAvailable()) {
+            RootAppController.syncPrivilegeController(context)
+        }
+        if (!RootAppController.isAvailable()) return false
         val hasRemote = service != null && runCatching {
             (service.frameworkProperties and XposedService.PROP_CAP_REMOTE) != 0L
         }.getOrDefault(false)
