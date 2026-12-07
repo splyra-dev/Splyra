@@ -29,3 +29,8 @@ keystore.properties
 
 .winc/
 .lua/
+
+# KPM PoC 编译产物不入库
+/kpm/*.o
+/kpm/*.kpm
+/kpm/poc_client

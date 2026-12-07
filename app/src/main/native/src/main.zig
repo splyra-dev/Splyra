@@ -22,6 +22,7 @@ const crypto_lib = @import("lua_api/crypto_lib.zig");
 const protobuf_lib = @import("lua_api/protobuf_lib.zig");
 const fs_lib = @import("lua_api/fs_lib.zig");
 const bundle_lib = @import("lua_api/bundle_lib.zig");
+const kernel_lib = @import("lua_api/kernel_lib.zig");
 const repl_server = @import("repl/server.zig");
 const memory = @import("memory/mod.zig");
 
@@ -63,6 +64,7 @@ fn initEngineLocked(
     protobuf_lib.register(L);
     fs_lib.register(L);
     bundle_lib.register(L);
+    kernel_lib.register(L);
     if (enable_repl) {
         repl_server.start();
     }

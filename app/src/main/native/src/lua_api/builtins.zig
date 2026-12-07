@@ -146,7 +146,7 @@ const LUA_DUMP_SCRIPT =
     \\    debug = true, coroutine = true, package = true, bit = true, ffi = true,
     \\    jit = true, ["jit.opt"] = true, ["jit.util"] = true,
     \\    Log = true, Sys = true, Native = true, Il2Cpp = true, Java = true,
-    \\    Ui = true, Dex = true, Json = true, Crypto = true, Protobuf = true, Fs = true, Bundle = true,
+    \\    Ui = true, Dex = true, Json = true, Crypto = true, Protobuf = true, Fs = true, Bundle = true, Kernel = true,
     \\    Splyra = true,
     \\}
     \\
