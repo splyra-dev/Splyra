@@ -1,6 +1,6 @@
 # Splyra Lua API 参考手册
 
-本文档覆盖 Splyra 引擎的全部全局函数、内置模块（`Native`、`Log`、`Sys`、`Il2Cpp`、`Java`、`Ui`、`Dex`、`Json`、`Crypto`、`Protobuf`、`Fs`、`Bundle`）、核心对象方法及 `splyra` 命令行用法。
+本文档覆盖 Splyra 引擎的全部全局函数、内置模块（`Native`、`Log`、`Sys`、`Il2Cpp`、`Java`、`Ui`、`Dex`、`Json`、`Crypto`、`Protobuf`、`Fs`、`Bundle`、`Kernel`）、核心对象方法及 `splyra` 命令行用法。
 
 ---
 
@@ -56,6 +56,7 @@
   - [11.7 `Bundle` 模块 (`require("Bundle")`) 与多文件 `.sly` 项目](#117-bundle-模块-requirebundle-与多文件-sly-项目)
   - [11.8 独立模块 APK 打包 (`./splyra build`)](#118-独立模块-apk-打包-splyra-build)
   - [11.9 `Protobuf` 模块 (`require("Protobuf")`)](#119-protobuf-模块-requireprotobuf)
+  - [11.10 `Kernel` 模块 (`require("Kernel")`)](#1110-kernel-模块-requirekernel)
 
 ---
 
@@ -1184,4 +1185,45 @@ if Protobuf.isProtobuf(plain) then
     local fields = Protobuf.decodeRaw(plain, { asMap = true })
     print("field #2 utf8:", fields[2] and fields[2].utf8)
 end
+```
+
+---
+
+### 11.10 `Kernel` 模块 (`require("Kernel")`)
+
+基于 KernelPatch 常驻桥接模块 `splyra_bridge.kpm` 的内核级反检测与系统调用伪装接口（当前仅限 `arm64-v8a` 且需设备通过 APatch 加载配套 KPM）。
+
+- **零 SuperKey 自动授权**：在 Splyra 设置页开启 Root 模式后，Splyra 通过 `libsu` `RootService` 向内核申请针对目标 UID 的随机 Session Token，并在部署/运行时写入仅目标包可读的 `RemoteFile`；脚本启动前 `SplyraModule` 会自动完成注入，`Lua` 中可直接调用 `Kernel.isAvailable()`。
+- **进程生命周期隔离**：目标进程中注册的所有规则与策略均绑定当前 TGID，在 `Splyra.reset()` 或目标进程退出时（内核 `do_exit`）自动清理回收，不会污染系统或其它应用。
+
+| API | 说明 | 返回值 |
+| :--- | :--- | :--- |
+| `Kernel.isAvailable()` | 检测配套 `splyra_bridge.kpm` 是否已加载且当前进程已完成授权握手 | `boolean` |
+| `Kernel.ping()` | 探测内核桥接模块版本、`kpver` 及当前 `uid`/`tgid` | `string \| nil, err` |
+| `Kernel.setToken(hexStrOrNum)` / `Kernel.getToken()` | 手动覆盖或读取当前会话 64 位十六进制 Token（一般无需手动调用） | `boolean / string \| nil` |
+| `Kernel.hidePath(pattern)` | 在内核 Syscall 层（`openat`/`openat2`/`faccessat`/`faccessat2`/`newfstatat`/`readlinkat`/`getdents64`）隐藏路径与目录枚举项；返回句柄支持 `:unhook()` | `handle \| nil, err` |
+| `Kernel.unhidePath(pattern)` | 按子串移除路径隐藏规则 | `integer \| nil, err` |
+| `Kernel.redirectPath(fromPattern, toPath)` | 命中 `fromPattern` 时在内核态把路径参数替换为 `toPath`；返回句柄支持 `:unhook()` | `handle \| nil, err` |
+| `Kernel.unredirectPath(fromPattern)` | 按 `fromPattern` 移除路径重定向规则 | `integer \| nil, err` |
+| `Kernel.hideMaps(keywordOrList)` | 实时剔除目标读取 `/proc/self/maps`（含 `smaps` 及 `/proc/<tgid>/maps`）中匹配关键字的行；支持单字符串或数组 | `handle \| nil, err` |
+| `Kernel.unhideMaps(keyword)` | 移除指定 `maps` 过滤关键字 | `integer \| nil, err` |
+| `Kernel.hideTracerPid([enabled])` | 实时将读取 `/proc/*/status` 返回的 `TracerPid` 改写为 `0`（默认 `true`） | `boolean, [err]` |
+| `Kernel.blockPtrace([enabled])` | 拦截内联/直调 `ptrace` 探测（`PTRACE_TRACEME` 伪装成功，`ATTACH`/`SEIZE` 返回 `-EPERM`） | `boolean, [err]` |
+| `Kernel.blockSelfKill([enabled], [opts])` | 拦截自杀致命信号（`kill`/`tkill`/`tgkill`）及非零 `exit_group`；`opts = { blockExitGroup = true }` 可一并拦 `exit_group(0)` | `boolean, [err]` |
+| `Kernel.getPolicies()` | 返回 `{ hideTracerPid, blockPtrace, blockSelfKill, blockExitGroup }` 当前策略表 | `table \| nil, err` |
+| `Kernel.listRules()` / `Kernel.clear()` | 查看或清空当前进程/UID 的全部内核规则与策略 | `string / integer \| nil, err` |
+
+```lua
+local Kernel = require("Kernel")
+
+if Kernel.isAvailable() then
+    -- 一键启用反检测与反反调试三件套（全部随进程退出或 Splyra.reset() 自动回收）
+    Kernel.hidePath("frida")
+    Kernel.hidePath("lsposed")
+    Kernel.hideMaps({ "frida", "lsposed", "libsplyra", "magisk" })
+    Kernel.hideTracerPid(true)
+    Kernel.blockPtrace(true)
+    Kernel.blockSelfKill(true)
+end
+```
 ```
