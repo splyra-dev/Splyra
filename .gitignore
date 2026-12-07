@@ -34,3 +34,4 @@ keystore.properties
 /kpm/*.o
 /kpm/*.kpm
 /kpm/poc_client
+/kpm/release/

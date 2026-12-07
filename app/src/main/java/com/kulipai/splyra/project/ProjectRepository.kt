@@ -363,6 +363,9 @@ object ProjectRepository {
                 }
             }
             if (remoteOk.isSuccess) {
+                runCatching {
+                    DeploymentRepository.grantAndStoreKernelToken(context, service, pkg)
+                }
                 val resNote = if (resBytes != null) " + res.sly (${formatSize(resBytes.size)})" else ""
                 return PushResult(
                     success = true,

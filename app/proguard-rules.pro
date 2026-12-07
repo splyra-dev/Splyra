@@ -38,3 +38,9 @@
 # Keep Android apksig engine used for in-app standalone module APK signing & verification
 -keep class com.android.apksig.** { *; }
 -dontwarn com.android.apksig.**
+
+# Keep libsu RootService & KpmNative JNI entrypoints
+-keep class com.kulipai.splyra.runtime.KpmRootService { *; }
+-keep class com.kulipai.splyra.runtime.KpmNative {
+    native <methods>;
+}

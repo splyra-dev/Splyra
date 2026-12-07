@@ -4,6 +4,8 @@ import android.content.Context
 import android.system.Os
 import android.system.OsConstants
 import com.kulipai.splyra.R
+import com.kulipai.splyra.runtime.KpmBridgeController
+import com.kulipai.splyra.runtime.RootAppController
 import com.kulipai.splyra.settings.SplyraSettings
 import com.kulipai.splyra.storage.MediaSafStorage
 import io.github.libxposed.service.XposedService
@@ -42,6 +44,7 @@ data class DeployedScriptItem(
 
 object DeploymentRepository {
     const val REMOTE_CONFIG_FILE = "splyra_config.json"
+    const val REMOTE_KP_TOKEN_PREFIX = "splyra_kp_token_"
 
     private const val REMOTE_DISABLED_PREFIX = "splyra_disabled_"
     private const val REMOTE_IDX_PREFIX = "splyra_idx_"
@@ -175,6 +178,7 @@ object DeploymentRepository {
                 if (!name.startsWith("splyra_") ||
                     name.startsWith(REMOTE_DISABLED_PREFIX) ||
                     name == REMOTE_CONFIG_FILE ||
+                    name.startsWith(REMOTE_KP_TOKEN_PREFIX) ||
                     name.startsWith(REMOTE_IDX_PREFIX) ||
                     name.startsWith(REMOTE_PCODE_PREFIX) ||
                     name.startsWith(REMOTE_PRES_PREFIX)
@@ -390,6 +394,9 @@ object DeploymentRepository {
                 }
                 if (!ok) allOk = false
             }
+            if (!item.isGlobalDefault) {
+                syncKernelTokenForPackage(context, service, item.packageName, resumeRequested = !paused)
+            }
             return allOk
         }
 
@@ -413,6 +420,9 @@ object DeploymentRepository {
             if (!MediaSafStorage.setPackageDisabled(context, item.packageName, paused)) {
                 allOk = false
             }
+        }
+        if (!item.isGlobalDefault) {
+            syncKernelTokenForPackage(context, service, item.packageName, resumeRequested = !paused)
         }
         return allOk
     }
@@ -514,6 +524,9 @@ object DeploymentRepository {
                     removed = true
                 }
             }
+            if (!hasRemainingActiveDeployments(context, service, item.packageName)) {
+                revokeAndDeleteKernelToken(context, service, item.packageName)
+            }
             return removed
         }
 
@@ -537,6 +550,9 @@ object DeploymentRepository {
                     removed = true
                 }
             }
+        }
+        if (!item.isGlobalDefault && !hasRemainingActiveDeployments(context, service, item.packageName)) {
+            revokeAndDeleteKernelToken(context, service, item.packageName)
         }
         return removed
     }
@@ -578,7 +594,85 @@ object DeploymentRepository {
                 cleared++
             }
         }
+        val hasRemote = service != null && runCatching {
+            (service.frameworkProperties and XposedService.PROP_CAP_REMOTE) != 0L
+        }.getOrDefault(false)
+        if (hasRemote && service != null) {
+            val remoteNames = runCatching { service.listRemoteFiles().toList() }.getOrDefault(emptyList())
+            for (name in remoteNames) {
+                if (name.startsWith(REMOTE_KP_TOKEN_PREFIX)) {
+                    runCatching { service.deleteRemoteFile(name) }
+                }
+            }
+        }
+        runCatching { KpmBridgeController.clearAll(context) }
         return cleared
+    }
+
+    fun grantAndStoreKernelToken(
+        context: Context,
+        service: XposedService?,
+        pkg: String,
+    ): Boolean {
+        val cleanPkg = pkg.trim()
+        if (cleanPkg.isEmpty() || !RootAppController.isAvailable()) return false
+        val hasRemote = service != null && runCatching {
+            (service.frameworkProperties and XposedService.PROP_CAP_REMOTE) != 0L
+        }.getOrDefault(false)
+        if (!hasRemote || service == null) return false
+
+        val token = runCatching { KpmBridgeController.grantPackage(context, cleanPkg) }.getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return false
+
+        return runCatching {
+            writeRemoteMarker(service, "$REMOTE_KP_TOKEN_PREFIX$cleanPkg", token.toByteArray(Charsets.UTF_8))
+            true
+        }.getOrDefault(false)
+    }
+
+    fun revokeAndDeleteKernelToken(
+        context: Context,
+        service: XposedService?,
+        pkg: String,
+    ) {
+        val cleanPkg = pkg.trim()
+        if (cleanPkg.isEmpty()) return
+        val hasRemote = service != null && runCatching {
+            (service.frameworkProperties and XposedService.PROP_CAP_REMOTE) != 0L
+        }.getOrDefault(false)
+        if (hasRemote && service != null) {
+            runCatching { service.deleteRemoteFile("$REMOTE_KP_TOKEN_PREFIX$cleanPkg") }
+        }
+        if (RootAppController.isAvailable()) {
+            runCatching { KpmBridgeController.revokePackage(context, cleanPkg) }
+        }
+    }
+
+    private fun hasRemainingActiveDeployments(
+        context: Context,
+        service: XposedService?,
+        pkg: String,
+    ): Boolean {
+        val cleanPkg = pkg.trim()
+        if (cleanPkg.isEmpty()) return false
+        return listDeployments(context, service).any {
+            !it.isGlobalDefault && it.packageName == cleanPkg && !it.isPaused
+        }
+    }
+
+    private fun syncKernelTokenForPackage(
+        context: Context,
+        service: XposedService?,
+        pkg: String,
+        resumeRequested: Boolean,
+    ) {
+        if (resumeRequested) {
+            runCatching { grantAndStoreKernelToken(context, service, pkg) }
+        } else if (!hasRemainingActiveDeployments(context, service, pkg)) {
+            revokeAndDeleteKernelToken(context, service, pkg)
+        }
     }
 
     fun syncRuntimeConfig(context: Context, service: XposedService?) {

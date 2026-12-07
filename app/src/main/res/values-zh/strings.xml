@@ -66,6 +66,16 @@
     <string name="settings_root_hint">点击触发 su 权限授权探测，解锁强停目标应用与系统重启</string>
     <string name="settings_shizuku_title">Shizuku 支持</string>
     <string name="settings_shizuku_summary">即将接入，免 Root 强停目标应用</string>
+    <string name="settings_kpm_title">Kernel Bridge (KPM)</string>
+    <string name="settings_kpm_need_root">请先在上方启用 Root 模式，以检测 splyra_bridge.kpm 并自动下发会话令牌</string>
+    <string name="settings_kpm_probing">正在检测 splyra_bridge.kpm…</string>
+    <string name="settings_kpm_loaded">已加载 v%1$s · kpver=%2$s · 会话=%3$d · 规则=%4$d · 命中=%5$d</string>
+    <string name="settings_kpm_not_loaded">未检测到内核模块。请前往 GitHub Releases 下载 splyra_bridge.kpm，并在 APatch 管理器中加载</string>
+    <string name="settings_kpm_refresh">刷新状态</string>
+    <string name="settings_kpm_clear">清空会话</string>
+    <string name="settings_kpm_cleared">已清空全部 KPM 会话与规则</string>
+    <string name="settings_kpm_clear_failed">清空 KPM 会话失败</string>
+    <string name="settings_kpm_download">下载 KPM</string>
 
     <string name="settings_backup_title">备份数据</string>
     <string name="settings_backup_summary">将本地项目与偏好设置导出为压缩包</string>

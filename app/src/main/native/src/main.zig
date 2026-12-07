@@ -638,6 +638,69 @@ fn mainActivityStringFromZig(
     return env.*.*.NewStringUTF.?(env, "Hello from Pure Zig! (LuaJIT init failed)");
 }
 
+// ==================== 3.5 Kernel Bridge JNI 入口 ====================
+fn nativeSetKernelToken(
+    env: [*c]jni.JNIEnv,
+    thiz: jni.jobject,
+    token_jstr: jni.jstring,
+) callconv(.c) jni.jboolean {
+    _ = thiz;
+    if (token_jstr == null) {
+        _ = kernel_lib.setSessionTokenFromHex("");
+        return 1;
+    }
+    const c_tok = env.*.*.GetStringUTFChars.?(env, token_jstr, null) orelse return 0;
+    defer env.*.*.ReleaseStringUTFChars.?(env, token_jstr, c_tok);
+    const slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_tok)));
+    return if (kernel_lib.setSessionTokenFromHex(slice)) 1 else 0;
+}
+
+fn kpmNativeAdminStatus(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+) callconv(.c) jni.jstring {
+    _ = cls;
+    var buf: [512:0]u8 = @splat(0);
+    const s = kernel_lib.adminStatus(buf[0..511]) orelse return null;
+    if (s.len == 0) return null;
+    buf[s.len] = 0;
+    return env.*.*.NewStringUTF.?(env, @ptrCast(&buf));
+}
+
+fn kpmNativeAdminGrant(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    uid: jni.jint,
+) callconv(.c) jni.jstring {
+    _ = cls;
+    if (uid <= 0) return null;
+    var buf: [64:0]u8 = @splat(0);
+    const s = kernel_lib.adminGrant(@intCast(uid), buf[0..63]) orelse return null;
+    if (s.len == 0) return null;
+    buf[s.len] = 0;
+    return env.*.*.NewStringUTF.?(env, @ptrCast(&buf));
+}
+
+fn kpmNativeAdminRevoke(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    uid: jni.jint,
+) callconv(.c) jni.jboolean {
+    _ = env;
+    _ = cls;
+    if (uid <= 0) return 0;
+    return if (kernel_lib.adminRevoke(@intCast(uid))) 1 else 0;
+}
+
+fn kpmNativeAdminClearAll(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+) callconv(.c) jni.jboolean {
+    _ = env;
+    _ = cls;
+    return if (kernel_lib.adminClearAll()) 1 else 0;
+}
+
 // ==================== 4. JNI 动态注册入口 (JNI_OnLoad) ====================
 const splyra_module_methods = [_]jni.JNINativeMethod{
     .{
@@ -669,6 +732,11 @@ const splyra_module_methods = [_]jni.JNINativeMethod{
         .name = "nativeInvokeMainCallback",
         .signature = "(I)V",
         .fnPtr = @ptrCast(@constCast(&nativeInvokeMainCallback)),
+    },
+    .{
+        .name = "nativeSetKernelToken",
+        .signature = "(Ljava/lang/String;)Z",
+        .fnPtr = @ptrCast(@constCast(&nativeSetKernelToken)),
     },
 };
 
@@ -740,6 +808,29 @@ const main_activity_methods = [_]jni.JNINativeMethod{
         .name = "stringFromZig",
         .signature = "()Ljava/lang/String;",
         .fnPtr = @ptrCast(@constCast(&mainActivityStringFromZig)),
+    },
+};
+
+const kpm_native_methods = [_]jni.JNINativeMethod{
+    .{
+        .name = "nativeAdminStatus",
+        .signature = "()Ljava/lang/String;",
+        .fnPtr = @ptrCast(@constCast(&kpmNativeAdminStatus)),
+    },
+    .{
+        .name = "nativeAdminGrant",
+        .signature = "(I)Ljava/lang/String;",
+        .fnPtr = @ptrCast(@constCast(&kpmNativeAdminGrant)),
+    },
+    .{
+        .name = "nativeAdminRevoke",
+        .signature = "(I)Z",
+        .fnPtr = @ptrCast(@constCast(&kpmNativeAdminRevoke)),
+    },
+    .{
+        .name = "nativeAdminClearAll",
+        .signature = "()Z",
+        .fnPtr = @ptrCast(@constCast(&kpmNativeAdminClearAll)),
     },
 };
 
@@ -815,6 +906,9 @@ export fn JNI_OnLoad(vm: [*c]jni.JavaVM, reserved: ?*anyopaque) callconv(.c) jni
         }
         if (main_res == .failed) return jni.JNI_ERR;
     }
+
+    const kpm_res = registerClass(env, "com/kulipai/splyra/runtime/KpmNative", &kpm_native_methods);
+    if (kpm_res == .failed) return jni.JNI_ERR;
 
     return jni.JNI_VERSION_1_6;
 }

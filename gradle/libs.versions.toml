@@ -7,6 +7,7 @@ kotlin = "2.5.0"
 composeBom = "2026.12.00"
 libxposed = "102.0.0"
 dexkit = "2.3.1"
+libsu = "6.0.0"
 miuix = "0.9.5-rc02"
 backdrop = "2.0.2"
 kyantShapes = "1.2.1"
@@ -44,6 +45,8 @@ sora-language-textmate = { group = "io.github.rosemoe", name = "language-textmat
 libxposed-api = { group = "io.github.libxposed", name = "api", version.ref = "libxposed" }
 libxposed-service = { group = "io.github.libxposed", name = "service", version.ref = "libxposed" }
 dexkit = { group = "org.luckypray", name = "dexkit", version.ref = "dexkit" }
+libsu-core = { group = "com.github.topjohnwu.libsu", name = "core", version.ref = "libsu" }
+libsu-service = { group = "com.github.topjohnwu.libsu", name = "service", version.ref = "libsu" }
 aboutlibraries-core = { module = "com.mikepenz:aboutlibraries-core", version.ref = "aboutLibraries" }
 aboutlibraries-compose-m3 = { module = "com.mikepenz:aboutlibraries-compose-m3", version.ref = "aboutLibraries" }
 apksig = { module = "com.android.tools.build:apksig", version.ref = "agp" }

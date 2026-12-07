@@ -66,6 +66,16 @@
     <string name="settings_root_hint">Tap to probe su permission and unlock force-stop / system restart</string>
     <string name="settings_shizuku_title">Shizuku support</string>
     <string name="settings_shizuku_summary">Coming soon; rootless force-stop of the target app</string>
+    <string name="settings_kpm_title">Kernel Bridge (KPM)</string>
+    <string name="settings_kpm_need_root">Enable Root run mode above to detect and auto-inject splyra_bridge.kpm tokens</string>
+    <string name="settings_kpm_probing">Probing splyra_bridge.kpm…</string>
+    <string name="settings_kpm_loaded">Loaded v%1$s · kpver=%2$s · sessions=%3$d · rules=%4$d · hits=%5$d</string>
+    <string name="settings_kpm_not_loaded">Not loaded. Download splyra_bridge.kpm from GitHub Releases and load it in APatch Manager (auto-start supported).</string>
+    <string name="settings_kpm_refresh">Refresh</string>
+    <string name="settings_kpm_clear">Clear sessions</string>
+    <string name="settings_kpm_cleared">Cleared all KPM sessions and rules</string>
+    <string name="settings_kpm_clear_failed">Failed to clear KPM sessions</string>
+    <string name="settings_kpm_download">Download KPM</string>
 
     <string name="settings_backup_title">Back up data</string>
     <string name="settings_backup_summary">Export local projects and preferences as an archive</string>

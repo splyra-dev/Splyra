@@ -3,6 +3,7 @@ package com.kulipai.splyra.ui.screen.settings
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
@@ -58,6 +59,8 @@ import com.kulipai.splyra.BuildConfig
 import com.kulipai.splyra.R
 import com.kulipai.splyra.logs.LogRepository
 import com.kulipai.splyra.project.DeploymentRepository
+import com.kulipai.splyra.runtime.KpmBridgeController
+import com.kulipai.splyra.runtime.KpmStatus
 import com.kulipai.splyra.runtime.RootAppController
 import com.kulipai.splyra.settings.AppLanguage
 import com.kulipai.splyra.settings.AppThemeMode
@@ -122,8 +125,34 @@ fun SettingsScreen(
 
     val toast = LocalSplyraToast.current
     var isProbingRoot by remember { mutableStateOf(false) }
+    var isProbingKpm by remember { mutableStateOf(false) }
+    var kpmStatus by remember { mutableStateOf<KpmStatus?>(null) }
     var showMaxLogDialog by remember { mutableStateOf(false) }
     val menuState = rememberGlassMenuState()
+
+    fun refreshKpmStatus() {
+        if (isProbingKpm) return
+        if (!RootAppController.isAvailable()) {
+            kpmStatus = KpmStatus(loaded = false, error = "root_unavailable")
+            return
+        }
+        isProbingKpm = true
+        scope.launch {
+            val status = withContext(Dispatchers.IO) {
+                KpmBridgeController.queryStatus(context)
+            }
+            kpmStatus = status
+            isProbingKpm = false
+        }
+    }
+
+    LaunchedEffect(settings.privilegeMode, settings.rootGranted, isPageActive) {
+        if (isPageActive && settings.privilegeMode == PrivilegeMode.ROOT && settings.rootGranted) {
+            refreshKpmStatus()
+        } else if (settings.privilegeMode != PrivilegeMode.ROOT || !settings.rootGranted) {
+            kpmStatus = null
+        }
+    }
 
     fun applyMaxLogLimit(limit: Int) {
         val clamped = limit.coerceIn(0, 10000)
@@ -219,7 +248,9 @@ fun SettingsScreen(
             RootAppController.syncPrivilegeController(context)
             if (res.granted) {
                 toast.success(context.getString(R.string.settings_root_granted_banner, res.detail))
+                refreshKpmStatus()
             } else {
+                kpmStatus = null
                 toast.warning(res.detail)
             }
             isProbingRoot = false
@@ -633,6 +664,80 @@ fun SettingsScreen(
                             BasicComponent(
                                 title = stringResource(R.string.settings_shizuku_title),
                                 summary = stringResource(R.string.settings_shizuku_summary),
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+
+                            val rootReadyForKpm = settings.privilegeMode == PrivilegeMode.ROOT && settings.rootGranted
+                            val curKpm = kpmStatus
+                            val kpmSummary = when {
+                                !rootReadyForKpm -> stringResource(R.string.settings_kpm_need_root)
+                                isProbingKpm -> stringResource(R.string.settings_kpm_probing)
+                                curKpm?.loaded == true -> stringResource(
+                                    R.string.settings_kpm_loaded,
+                                    curKpm.version.ifBlank { "?" },
+                                    curKpm.kpver.ifBlank { "?" },
+                                    curKpm.sessions,
+                                    curKpm.rules,
+                                    curKpm.hits,
+                                )
+                                else -> stringResource(R.string.settings_kpm_not_loaded)
+                            }
+                            BasicComponent(
+                                title = stringResource(R.string.settings_kpm_title),
+                                summary = kpmSummary,
+                                onClick = if (rootReadyForKpm) {
+                                    { refreshKpmStatus() }
+                                } else {
+                                    null
+                                },
+                                bottomAction = {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        if (rootReadyForKpm) {
+                                            TextButton(
+                                                text = stringResource(R.string.settings_kpm_refresh),
+                                                onClick = { refreshKpmStatus() },
+                                                colors = ButtonDefaults.textButtonColorsPrimary(),
+                                                minHeight = 36.dp,
+                                                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                            )
+                                        }
+                                        if (rootReadyForKpm && curKpm?.loaded == true) {
+                                            TextButton(
+                                                text = stringResource(R.string.settings_kpm_clear),
+                                                onClick = {
+                                                    scope.launch {
+                                                        val cleared = withContext(Dispatchers.IO) {
+                                                            KpmBridgeController.clearAll(context)
+                                                        }
+                                                        if (cleared) {
+                                                            toast.success(context.getString(R.string.settings_kpm_cleared))
+                                                        } else {
+                                                            toast.warning(context.getString(R.string.settings_kpm_clear_failed))
+                                                        }
+                                                        refreshKpmStatus()
+                                                    }
+                                                },
+                                                minHeight = 36.dp,
+                                                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                            )
+                                        }
+                                        TextButton(
+                                            text = stringResource(R.string.settings_kpm_download),
+                                            onClick = {
+                                                runCatching {
+                                                    context.startActivity(
+                                                        Intent(
+                                                            Intent.ACTION_VIEW,
+                                                            Uri.parse("https://github.com/splyra-dev/Splyra/releases"),
+                                                        ),
+                                                    )
+                                                }
+                                            },
+                                            minHeight = 36.dp,
+                                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                        )
+                                    }
+                                },
                             )
                         }
                     }

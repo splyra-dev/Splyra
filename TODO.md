@@ -15,7 +15,8 @@
 - [ ] 适配不同架构下的内联 Hook 跳板、ARM32/Thumb 指令处理、离线反汇编与栈回溯支持
 - [ ] 完善独立模块 Stub APK 与 CLI 多 ABI 检测/打包分发逻辑
 
-## 4. （探索）KernelPatch / KPM 内核能力集成
-- [ ] 设计通用常驻桥接模块 `splyra_bridge.kpm`（内置 `fp_hook_syscalln` / `hook_wrapN` 规则引擎、`do_exit` 退出自动回收）
-- [ ] 建立安全控制面与数据面通道：Splyra 主 App 授权作用域 UID 与一次性 Session Token，目标进程内 `libsplyra.so` 通过私有 `prctl` 魔数零 SELinux 阻碍调用内核规则（绝不在目标进程内留存 APatch SuperKey）
-- [ ] 提供 Lua `require("Kernel")` 声明式 API（路径隐藏/重定向、`/proc/self/maps` & `status` 过滤、抗内联 `svc #0` 的 Syscall 追踪、隐身硬件断点等，无 KPM 时 `Kernel.isAvailable()` 返回 `false` 平滑降级）
+## 4. KernelPatch / KPM 内核能力集成
+- [x] Phase 1：建立零 SuperKey 控制面与数据面闭环：`splyra_bridge.kpm` v0.2.0（Root 独占 `prctl` 管理指令 + `do_exit` 退出自动回收）、`libsu` (`core` + `service`) `KpmRootService`、RemoteFile `splyra_kp_token_<pkg>` 免手输自动下发注入、设置页 KPM 状态卡片及 `kpm-v*` GitHub Actions 自动构建发布与 Telegram 推送
+- [ ] Phase 2：补齐高频反检测与环境伪装封装（`openat2`/`faccessat2`/`readlinkat`/`getdents64` 目录隐身、路径重定向、`/proc/self/maps` 与 `status` `TracerPid` 实时过滤、`blockPtrace` / `blockSelfKill`）
+- [ ] Phase 3：通用 Syscall 规则引擎与无锁 RingBuffer 异步事件流（`Kernel.traceSyscall` / `Kernel.hookSyscall`，支持追踪内联 `svc #0`）
+- [ ] Phase 4：无痕页表/MM 内存读写（`Kernel.readMem` / `Kernel.writeMem`）与 ARM64 硬件断点（`Kernel.watchHw`，零改 `.text` 字节规避 CRC 校验）

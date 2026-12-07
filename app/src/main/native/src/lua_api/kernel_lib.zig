@@ -11,10 +11,86 @@ const CMD_HIDE_DEL: usize = 3;
 const CMD_CLEAR: usize = 4;
 const CMD_LIST: usize = 5;
 
+const CMD_ADMIN_STATUS: usize = 0x100;
+const CMD_ADMIN_GRANT: usize = 0x101;
+const CMD_ADMIN_REVOKE: usize = 0x102;
+const CMD_ADMIN_CLEAR_ALL: usize = 0x103;
+
 const MAX_PATTERN_LEN: usize = 63;
 const MAX_OUT_LEN: usize = 512;
 
 var g_session_token: u64 = 0;
+
+pub fn setSessionTokenFromHex(slice: []const u8) bool {
+    const trimmed = std.mem.trim(u8, slice, " \t\r\n");
+    if (trimmed.len == 0) {
+        g_session_token = 0;
+        return true;
+    }
+    const tok = parseHexToken(trimmed) orelse return false;
+    g_session_token = tok;
+    return true;
+}
+
+pub fn adminStatus(out_buf: []u8) ?[]const u8 {
+    if (comptime builtin.cpu.arch != .aarch64) return null;
+    if (out_buf.len < 2) return null;
+    @memset(out_buf, 0);
+    const rc = std.os.linux.syscall5(
+        .prctl,
+        SPLYRA_PRCTL_MAGIC,
+        CMD_ADMIN_STATUS,
+        0,
+        0,
+        @intFromPtr(out_buf.ptr),
+    );
+    if (std.os.linux.errno(rc) != .SUCCESS) return null;
+    out_buf[out_buf.len - 1] = 0;
+    return std.mem.sliceTo(out_buf, 0);
+}
+
+pub fn adminGrant(target_uid: u32, out_buf: []u8) ?[]const u8 {
+    if (comptime builtin.cpu.arch != .aarch64) return null;
+    if (target_uid == 0 or out_buf.len < 2) return null;
+    @memset(out_buf, 0);
+    const rc = std.os.linux.syscall5(
+        .prctl,
+        SPLYRA_PRCTL_MAGIC,
+        CMD_ADMIN_GRANT,
+        @as(usize, target_uid),
+        0,
+        @intFromPtr(out_buf.ptr),
+    );
+    if (std.os.linux.errno(rc) != .SUCCESS) return null;
+    out_buf[out_buf.len - 1] = 0;
+    return std.mem.sliceTo(out_buf, 0);
+}
+
+pub fn adminRevoke(target_uid: u32) bool {
+    if (comptime builtin.cpu.arch != .aarch64) return false;
+    const rc = std.os.linux.syscall5(
+        .prctl,
+        SPLYRA_PRCTL_MAGIC,
+        CMD_ADMIN_REVOKE,
+        @as(usize, target_uid),
+        0,
+        0,
+    );
+    return std.os.linux.errno(rc) == .SUCCESS;
+}
+
+pub fn adminClearAll() bool {
+    if (comptime builtin.cpu.arch != .aarch64) return false;
+    const rc = std.os.linux.syscall5(
+        .prctl,
+        SPLYRA_PRCTL_MAGIC,
+        CMD_ADMIN_CLEAR_ALL,
+        0,
+        0,
+        0,
+    );
+    return std.os.linux.errno(rc) == .SUCCESS;
+}
 
 fn callBridgePrctl(cmd: usize, in_ptr: ?[*:0]const u8, out_buf: ?[]u8) union(enum) {
     ok: usize,

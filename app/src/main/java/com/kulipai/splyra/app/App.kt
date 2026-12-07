@@ -1,6 +1,8 @@
 package com.kulipai.splyra.app
 
 import android.app.Application
+import com.kulipai.splyra.BuildConfig
+import com.topjohnwu.superuser.Shell
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
 import java.util.concurrent.CopyOnWriteArraySet
@@ -8,8 +10,16 @@ import kotlin.concurrent.Volatile
 
 class App : Application(), XposedServiceHelper.OnServiceListener {
 
-
     companion object {
+        init {
+            Shell.enableVerboseLogging = BuildConfig.DEBUG
+            Shell.setDefaultBuilder(
+                Shell.Builder.create()
+                    .setFlags(Shell.FLAG_MOUNT_MASTER)
+                    .setTimeout(10),
+            )
+        }
+
         @Volatile
         var mService: XposedService? = null
             private set

@@ -80,6 +80,8 @@ class SplyraModule : XposedModule() {
 
     private external fun nativeStartEngine(scriptBytes: ByteArray, processName: String)
 
+    private external fun nativeSetKernelToken(tokenHex: String?): Boolean
+
     private external fun nativeStartEngineBundle(codeFd: Int, resFd: Int, processName: String)
 
     private external fun nativeStartEngineMultiBundle(
@@ -403,6 +405,14 @@ class SplyraModule : XposedModule() {
 
             val mainPkg = param.processName.substringBefore(":")
             val mediaDir = "/storage/emulated/0/Android/media/$mainPkg/.splyra"
+
+            val kpToken = readRemoteText("splyra_kp_token_$mainPkg")?.trim()
+            if (!kpToken.isNullOrEmpty()) {
+                val ok = runCatching { nativeSetKernelToken(kpToken) }.getOrDefault(false)
+                if (ok) {
+                    Log.i(TAG, "Kernel bridge session token injected for $mainPkg")
+                }
+            }
 
             // 0.25 读取全局与按包部署索引配置，支持同一目标多项目隔离运行与日志控制
             val hasGlobalConfig = applyGlobalMaxLogFiles()
