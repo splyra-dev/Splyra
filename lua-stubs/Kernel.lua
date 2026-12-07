@@ -107,17 +107,24 @@ function KernelHookHandle:isUnhooked() end
 ---@field seq number 全局递增事件序号
 ---@field tsNs number 单调时钟纳秒时间戳
 ---@field ruleId integer 命中的规则 ID
----@field kind '"trace"'|'"hook"' 事件类型
----@field nr integer ARM64 syscall 编号
+---@field kind '"trace"'|'"hook"'|'"hwbp"' 事件类型
+---@field nr integer ARM64 syscall 编号（`hwbp` 事件为类型枚举 `1=R/2=W/3=RW/4=X`）
 ---@field name? string syscall 名称
+---@field mode? '"r"'|'"w"'|'"rw"'|'"x"' `hwbp` 事件监听模式
+---@field size? integer `hwbp` 事件断点长度（1/2/4/8）
 ---@field uid integer 进程 UID
 ---@field tgid integer 进程 TGID (PID)
 ---@field tid integer 触发线程 TID
----@field args number[] 6 个原始寄存器参数 `args[1]..args[6]`
----@field ret integer 系统调用返回值（或 `skip`/`setRet` 覆写后的返回值）
----@field skipped boolean 是否被 `skip` 拦截跳过原系统调用
+---@field args number[] 6 个原始寄存器参数 `args[1]..args[6]`（`x0..x5`）
+---@field ret integer 系统调用返回值（`hwbp` 事件同时作为 `pc` 整数形式）
+---@field skipped boolean 是否被 `skip` 拦截跳过或 `once` 触发静默
 ---@field hasRet boolean 是否包含返回值
----@field str? string 若规则指定了字符串参数索引 (`strArg`)，读取到的前 95 字节字符串
+---@field str? string 若规则指定了字符串参数索引 (`strArg`)，读取到的前 95 字节字符串（`hwbp` 事件为寄存器摘要）
+---@field pc? SplyraPtr `hwbp` 命中时的指令地址（`regs->pc`）
+---@field addr? SplyraPtr `hwbp` 监视的目标地址
+---@field lr? SplyraPtr `hwbp` 命中时的返回地址（`x30`）
+---@field sp? SplyraPtr `hwbp` 命中时的栈指针（`sp`）
+---@field hits? integer `hwbp` 累计命中次数
 
 ---@class SplyraKernelTraceOpts
 ---@field match? string 字符串子串匹配过滤（需配字符串型 syscall 或显式 `strArg`）
@@ -136,6 +143,41 @@ function KernelHookHandle:isUnhooked() end
 ---@field dropped integer RingBuffer 因满载（容量 64）而覆写丢弃的累计事件数
 ---@field pending integer 当前尚未被 `pollEvents` / 后台线程消费的积压事件数
 ---@field capacity integer 当前进程/UID RingBuffer 槽位容量（固定 64）
+
+---@class SplyraKernelMemOpts
+---@field pid? integer 可选目标 PID（默认 0/当前进程；跨进程非 Root 仅限同 UID 进程）
+---@field force? boolean 写入时是否携带 `FOLL_FORCE`（写只读 `.text` 页需开启，默认 true）
+
+---@class SplyraKernelSetRegOpts
+---@field idx integer 通用寄存器索引（0..30 对应 `x0..x30`）
+---@field val integer|SplyraPtr|string 要写入的新寄存器值
+
+---@class SplyraKernelHwWatchOpts
+---@field mode? '"r"'|'"w"'|'"rw"'|'"x"' 断点模式：`"x"` 执行断点，`"w"` 写观察点，`"r"` 读观察点，`"rw"` 读写观察点（默认 `"x"`）
+---@field size? integer|1|2|4|8 监控字节长度（`"x"` 固定为 4；地址需对齐到 size，默认 4）
+---@field tid? integer 目标线程 TID（默认 0：自动覆盖当前调用线程及主线程）
+---@field once? boolean 命中一次后自动静默/回收，避免重复回调（默认 false）
+---@field setReg? SplyraKernelSetRegOpts 命中瞬间原地修改 CPU 寄存器（`x0..x30`）
+---@field onHit? fun(ev: SplyraKernelEvent) 命中回调（也可直接作为第 2 或第 3 参数传入）
+
+---@class SplyraKernelHwWatchHandle
+---@field ruleId integer 已注册的硬件断点规则 ID
+---@field addr SplyraPtr 监视地址
+---@field mode '"r"'|'"w"'|'"rw"'|'"x"' 断点模式
+---@field size integer 监控长度
+local KernelHwWatchHandle = {}
+
+--- 卸载此硬件断点/观察点并释放调试寄存器槽位
+---@return boolean removed
+function KernelHwWatchHandle:unhook() end
+
+--- KernelHwWatchHandle:unhook() 的别名
+---@return boolean removed
+function KernelHwWatchHandle:remove() end
+
+--- 返回该硬件断点是否已被卸载
+---@return boolean
+function KernelHwWatchHandle:isUnhooked() end
 
 --- 基于 KernelPatch (`splyra_bridge.kpm`) 的受控内核级反检测、系统调用追踪与伪装接口
 ---@class SplyraKernel
@@ -246,6 +288,31 @@ function Kernel.pollEvents(maxCount) end
 --- 查询当前进程及同 UID 持久事件 RingBuffer 的丢包与积压统计
 ---@return SplyraKernelRingStats|nil stats, string|nil err
 function Kernel.ringStats() end
+
+--- 通过内核页表 (`access_process_vm` / `access_remote_vm` + `FOLL_FORCE`) 无痕读取目标用户态内存，
+--- 不经过 `ptrace` 或 `/proc/pid/mem`，支持读取只读/隐藏映射与 `1..262144` 字节批量读取。
+--- MTE/TBI 高位地址请直接传 `Ptr`（`Native.ptr` / FFI cdata）或 `"0x..."` 字符串，避免 `tonumber` 丢失 53 位以上精度。
+---@param addr SplyraPtr|integer|string 目标虚拟地址
+---@param len integer 读取字节长度（1..262144）
+---@param opts? SplyraKernelMemOpts
+---@return string|nil bytes, string|nil err
+function Kernel.readMem(addr, len, opts) end
+
+--- 通过内核页表无痕写入目标用户态内存并刷新 I-Cache，支持 `FOLL_FORCE` COW 写入 `.text` 只读页而不触发 `mprotect` / `/proc/maps` 权限变化。
+--- MTE/TBI 高位地址请直接传 `Ptr`（`Native.ptr` / FFI cdata）或 `"0x..."` 字符串，避免 `tonumber` 丢失 53 位以上精度。
+---@param addr SplyraPtr|integer|string 目标虚拟地址
+---@param data string|userdata 原始字节串、Java `byte[]` 或 `ByteBuffer`（1..262144 字节）
+---@param opts? SplyraKernelMemOpts
+---@return integer|nil writtenBytes, string|nil err
+function Kernel.writeMem(addr, data, opts) end
+
+--- 注册 ARM64 硬件执行断点或数据读写观察点（基于 `perf_event` + `perf_event_output_forward` / `perf_bp_event`，零改 `.text` 字节规避 CRC 校验，并自动完成单步重装）。
+--- 部分定制/OEM 内核可能不向 perf 上报硬件断点异常，使用前建议先通过 `Kernel.pollEvents()` 自测目标设备是否支持触发。
+---@param addr SplyraPtr|integer|string 对齐后的目标指令或数据地址
+---@param opts? SplyraKernelHwWatchOpts|fun(ev: SplyraKernelEvent)
+---@param callback? fun(ev: SplyraKernelEvent)
+---@return SplyraKernelHwWatchHandle|nil handle, string|nil err
+function Kernel.watchHw(addr, opts, callback) end
 
 --- 列出当前进程在 `splyra_bridge.kpm` 中活跃的隐藏/重定向/maps/策略/syscall 规则与命中次数
 ---@return string|nil listText, string|nil err

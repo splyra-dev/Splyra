@@ -494,5 +494,8 @@ Kernel.traceSyscall({ "openat", "execve" }, function(ev) print(ev.str, ev.ret) e
 Kernel.hookSyscall("openat", { match = "su", skip = true, ret = -2 }) -- 多条规则同号互不覆盖
 Kernel.pollEvents(16)                            -- 必须省略/nil 或传入 1..16 整数
 Kernel.ringStats()                               -- -> { dropped, pending, capacity }
+Kernel.readMem(addr, len, [{ pid }])             -- 无痕内核内存读（支持 FOLL_FORCE）
+Kernel.writeMem(addr, data, [{ pid, force }])    -- 无痕内存写 + flush_icache（保持 r-xp）
+Kernel.watchHw(addr, { mode="x"|"w"|"r"|"rw", size=4, once=true, setReg={idx=0,val=1} }, cb)
 Kernel.listRules() / Kernel.clear()
 ```

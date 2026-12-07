@@ -11,7 +11,7 @@ KPM_CFLAGS := -nostdinc -ffreestanding -O2 \
               -fno-pic -fno-PIC -fno-pie -fno-stack-protector \
               -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions
 
-KPM_OBJS := kpm_core.o kpm_fs.o kpm_antidebug.o kpm_syscall.o kpm_ctrl.o
+KPM_OBJS := kpm_core.o kpm_fs.o kpm_antidebug.o kpm_syscall.o kpm_mem.o kpm_hwbp.o kpm_ctrl.o
 
 all: splyra_bridge.kpm poc_client
 

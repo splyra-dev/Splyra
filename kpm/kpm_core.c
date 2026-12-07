@@ -13,6 +13,7 @@ volatile int g_active_maps_rules = 0;
 volatile int g_active_policies = 0;
 volatile int g_active_tracked_fds = 0;
 volatile int g_active_sc_rules = 0;
+volatile int g_active_hw_watches = 0;
 volatile int g_dyn_hooked[MAX_DYN_SYSCALL_NR];
 
 struct splyra_session g_sessions[MAX_SESSIONS];
@@ -23,6 +24,7 @@ struct splyra_policy g_policies[MAX_POLICIES];
 struct splyra_tracked_fd g_tracked_fds[MAX_TRACKED_FDS];
 struct splyra_sc_rule g_sc_rules[MAX_SC_RULES];
 struct splyra_event_ring g_event_rings[MAX_EVENT_RINGS];
+struct splyra_hw_watch g_hw_watches[MAX_HW_WATCHES];
 uint64_t g_total_hits = 0;
 uint64_t g_fd_seq = 0;
 uint64_t g_ev_seq = 0;
@@ -34,9 +36,22 @@ arch_copy_to_user_fn g_arch_copy_to_user = NULL;
 vmalloc_fn g_vmalloc = NULL;
 vfree_fn g_vfree = NULL;
 ktime_get_ns_fn g_ktime_ns = NULL;
+access_process_vm_fn g_access_process_vm = NULL;
+access_remote_vm_fn g_access_remote_vm = NULL;
+get_task_mm_fn g_get_task_mm = NULL;
+mmput_fn g_mmput = NULL;
+find_get_pid_fn g_find_get_pid = NULL;
+pid_task_fn g_pid_task = NULL;
+put_pid_fn g_put_pid = NULL;
+rcu_lock_fn g_rcu_read_lock = NULL;
+rcu_lock_fn g_rcu_read_unlock = NULL;
+register_user_hw_breakpoint_fn g_register_user_hw_breakpoint = NULL;
+unregister_hw_breakpoint_fn g_unregister_hw_breakpoint = NULL;
 
 void *g_do_exit_addr = NULL;
+void *g_hwbp_hook_addr = NULL;
 int g_exit_hook_installed = 0;
+int g_hwbp_hook_mode = 0;
 int g_hooked_openat2 = 0;
 int g_hooked_faccessat2 = 0;
 
@@ -180,6 +195,7 @@ void splyra_refresh_counts_locked(void)
     int pols = 0;
     int fds = 0;
     int sc = 0;
+    int hw = 0;
     int i;
 
     for (i = 0; i < MAX_RULES; i++) {
@@ -206,6 +222,10 @@ void splyra_refresh_counts_locked(void)
         if (g_sc_rules[i].active)
             sc++;
     }
+    for (i = 0; i < MAX_HW_WATCHES; i++) {
+        if (g_hw_watches[i].active)
+            hw++;
+    }
 
     __atomic_store_n(&g_active_rules, rules, __ATOMIC_RELEASE);
     __atomic_store_n(&g_active_redirects, redirs, __ATOMIC_RELEASE);
@@ -213,6 +233,7 @@ void splyra_refresh_counts_locked(void)
     __atomic_store_n(&g_active_policies, pols, __ATOMIC_RELEASE);
     __atomic_store_n(&g_active_tracked_fds, fds, __ATOMIC_RELEASE);
     __atomic_store_n(&g_active_sc_rules, sc, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_active_hw_watches, hw, __ATOMIC_RELEASE);
 }
 
 uint64_t splyra_get_ktime_ns(void)
@@ -231,6 +252,65 @@ void splyra_free_detached_ring_bufs(struct splyra_event *bufs[], int count)
         if (bufs[i])
             g_vfree(bufs[i]);
     }
+}
+
+int splyra_ensure_event_ring(uid_t uid, pid_t owner_tgid, uint64_t token)
+{
+    struct splyra_event *new_ring_buf = NULL;
+    int has_ring = 0;
+    int free_ring_slot = -1;
+    int i;
+
+    if (!g_vmalloc || !g_vfree)
+        return -EOPNOTSUPP;
+
+    bridge_lock();
+    for (i = 0; i < MAX_EVENT_RINGS; i++) {
+        if (g_event_rings[i].active && g_event_rings[i].uid == uid &&
+            g_event_rings[i].owner_tgid == owner_tgid) {
+            has_ring = 1;
+            break;
+        }
+    }
+    bridge_unlock();
+    if (has_ring)
+        return 0;
+
+    new_ring_buf = (struct splyra_event *)g_vmalloc(SPLYRA_RING_CAP * sizeof(struct splyra_event));
+    if (!new_ring_buf)
+        return -ENOMEM;
+    memset(new_ring_buf, 0, SPLYRA_RING_CAP * sizeof(struct splyra_event));
+
+    bridge_lock();
+    if (!splyra_is_authorized_locked(uid, token)) {
+        bridge_unlock();
+        g_vfree(new_ring_buf);
+        return -EPERM;
+    }
+    for (i = 0; i < MAX_EVENT_RINGS; i++) {
+        if (g_event_rings[i].active && g_event_rings[i].uid == uid &&
+            g_event_rings[i].owner_tgid == owner_tgid) {
+            bridge_unlock();
+            g_vfree(new_ring_buf);
+            return 0;
+        }
+        if (!g_event_rings[i].active && free_ring_slot < 0)
+            free_ring_slot = i;
+    }
+    if (free_ring_slot < 0) {
+        bridge_unlock();
+        g_vfree(new_ring_buf);
+        return -ENOSPC;
+    }
+    g_event_rings[free_ring_slot].active = 1;
+    g_event_rings[free_ring_slot].uid = uid;
+    g_event_rings[free_ring_slot].owner_tgid = owner_tgid;
+    g_event_rings[free_ring_slot].head = 0;
+    g_event_rings[free_ring_slot].tail = 0;
+    g_event_rings[free_ring_slot].dropped = 0;
+    g_event_rings[free_ring_slot].buf = new_ring_buf;
+    bridge_unlock();
+    return 0;
 }
 
 void splyra_push_event_locked(uid_t uid, pid_t tgid, const struct splyra_event *ev)
@@ -305,10 +385,13 @@ void splyra_clear_uid_rules_locked(
     int all_tgids,
     int *removed_out,
     struct splyra_event *free_bufs[MAX_EVENT_RINGS],
-    int *free_cnt_out)
+    int *free_cnt_out,
+    void *free_bps[MAX_HW_WATCHES],
+    int *bp_cnt_out)
 {
     int removed = 0;
     int free_cnt = 0;
+    int hw_removed = 0;
     int i;
 
     for (i = 0; i < MAX_RULES; i++) {
@@ -376,6 +459,8 @@ void splyra_clear_uid_rules_locked(
             g_tracked_fds[i].active = 0;
         }
     }
+    splyra_hwbp_detach_uid_locked(uid, match_tgid, all_tgids, free_bps, bp_cnt_out, &hw_removed);
+    removed += hw_removed;
     splyra_refresh_counts_locked();
     if (removed_out)
         *removed_out = removed;
@@ -388,7 +473,9 @@ int splyra_revoke_uid_locked(
     int *revoked_sess_out,
     int *removed_rules_out,
     struct splyra_event *free_bufs[MAX_EVENT_RINGS],
-    int *free_cnt_out)
+    int *free_cnt_out,
+    void *free_bps[MAX_HW_WATCHES],
+    int *bp_cnt_out)
 {
     int revoked_sess = 0;
     int removed_rules = 0;
@@ -400,7 +487,7 @@ int splyra_revoke_uid_locked(
             revoked_sess++;
         }
     }
-    splyra_clear_uid_rules_locked(uid, 0, 1, &removed_rules, free_bufs, free_cnt_out);
+    splyra_clear_uid_rules_locked(uid, 0, 1, &removed_rules, free_bufs, free_cnt_out, free_bps, bp_cnt_out);
     if (revoked_sess_out)
         *revoked_sess_out = revoked_sess;
     if (removed_rules_out)
@@ -408,7 +495,11 @@ int splyra_revoke_uid_locked(
     return revoked_sess + removed_rules;
 }
 
-void splyra_clear_all_state_locked(struct splyra_event *free_bufs[MAX_EVENT_RINGS], int *free_cnt_out)
+void splyra_clear_all_state_locked(
+    struct splyra_event *free_bufs[MAX_EVENT_RINGS],
+    int *free_cnt_out,
+    void *free_bps[MAX_HW_WATCHES],
+    int *bp_cnt_out)
 {
     int free_cnt = 0;
     int i;
@@ -462,6 +553,7 @@ void splyra_clear_all_state_locked(struct splyra_event *free_bufs[MAX_EVENT_RING
     for (i = 0; i < MAX_TRACKED_FDS; i++) {
         g_tracked_fds[i].active = 0;
     }
+    splyra_hwbp_detach_all_locked(free_bps, bp_cnt_out);
     g_total_hits = 0;
     splyra_refresh_counts_locked();
     if (free_cnt_out)
@@ -535,6 +627,8 @@ static void unhook_all_syscalls(void)
     uint32_t nr;
     struct splyra_event *free_bufs[MAX_EVENT_RINGS];
     int free_cnt = 0;
+    void *free_bps[MAX_HW_WATCHES];
+    int bp_cnt = 0;
 
     if (g_exit_hook_installed && g_do_exit_addr) {
         hook_unwrap(g_do_exit_addr, splyra_before_do_exit, NULL);
@@ -547,9 +641,19 @@ static void unhook_all_syscalls(void)
         }
     }
     bridge_lock();
-    splyra_clear_all_state_locked(free_bufs, &free_cnt);
+    splyra_clear_all_state_locked(free_bufs, &free_cnt, free_bps, &bp_cnt);
     bridge_unlock();
+    splyra_hwbp_unreg_list(free_bps, bp_cnt);
     splyra_free_detached_ring_bufs(free_bufs, free_cnt);
+
+    if (g_hwbp_hook_mode != 0 && g_hwbp_hook_addr) {
+        if (g_hwbp_hook_mode == 3)
+            hook_unwrap(g_hwbp_hook_addr, splyra_before_perf_bp_event, NULL);
+        else
+            hook_unwrap(g_hwbp_hook_addr, splyra_before_perf_overflow, NULL);
+        g_hwbp_hook_mode = 0;
+        g_hwbp_hook_addr = NULL;
+    }
 
     fp_unhook_syscalln(__NR_exit_group, splyra_before_exit_group, NULL);
     fp_unhook_syscalln(__NR_tgkill, splyra_before_tgkill, NULL);
@@ -593,6 +697,18 @@ static long splyra_init(const char *args, const char *event, void *__user reserv
     g_ktime_ns = (ktime_get_ns_fn)kallsyms_lookup_name("ktime_get_mono_fast_ns");
     if (!g_ktime_ns)
         g_ktime_ns = (ktime_get_ns_fn)kallsyms_lookup_name("ktime_get_ns");
+
+    g_access_process_vm = (access_process_vm_fn)kallsyms_lookup_name("access_process_vm");
+    g_access_remote_vm = (access_remote_vm_fn)kallsyms_lookup_name("access_remote_vm");
+    g_get_task_mm = (get_task_mm_fn)kallsyms_lookup_name("get_task_mm");
+    g_mmput = (mmput_fn)kallsyms_lookup_name("mmput");
+    g_find_get_pid = (find_get_pid_fn)kallsyms_lookup_name("find_get_pid");
+    g_pid_task = (pid_task_fn)kallsyms_lookup_name("pid_task");
+    g_put_pid = (put_pid_fn)kallsyms_lookup_name("put_pid");
+    g_rcu_read_lock = (rcu_lock_fn)kallsyms_lookup_name("__rcu_read_lock");
+    g_rcu_read_unlock = (rcu_lock_fn)kallsyms_lookup_name("__rcu_read_unlock");
+    g_register_user_hw_breakpoint = (register_user_hw_breakpoint_fn)kallsyms_lookup_name("register_user_hw_breakpoint");
+    g_unregister_hw_breakpoint = (unregister_hw_breakpoint_fn)kallsyms_lookup_name("unregister_hw_breakpoint");
 
     err = fp_hook_syscalln(__NR_prctl, 5, splyra_before_prctl, NULL, NULL);
     if (err)
@@ -654,9 +770,33 @@ static long splyra_init(const char *args, const char *event, void *__user reserv
             pr_warn("[splyra_bridge] hook do_exit failed, process auto-cleanup disabled\n");
     }
 
-    pr_info("[splyra_bridge] v%s loaded! kpver=0x%x magic=0x%lx exit_hook=%d buf_ops=%d\n",
+    if (g_register_user_hw_breakpoint && g_unregister_hw_breakpoint) {
+        void *cand = (void *)kallsyms_lookup_name("perf_event_output_forward");
+        if (cand && hook_wrap3(cand, splyra_before_perf_overflow, NULL, NULL) == HOOK_NO_ERR) {
+            g_hwbp_hook_addr = cand;
+            g_hwbp_hook_mode = 1;
+        } else {
+            cand = (void *)kallsyms_lookup_name("perf_event_output");
+            if (cand && hook_wrap3(cand, splyra_before_perf_overflow, NULL, NULL) == HOOK_NO_ERR) {
+                g_hwbp_hook_addr = cand;
+                g_hwbp_hook_mode = 2;
+            } else {
+                cand = (void *)kallsyms_lookup_name("perf_bp_event");
+                if (cand && hook_wrap2(cand, splyra_before_perf_bp_event, NULL, NULL) == HOOK_NO_ERR) {
+                    g_hwbp_hook_addr = cand;
+                    g_hwbp_hook_mode = 3;
+                } else {
+                    pr_warn("[splyra_bridge] hook perf overflow/bp failed, hwbp disabled\n");
+                }
+            }
+        }
+    }
+
+    pr_info("[splyra_bridge] v%s loaded! kpver=0x%x magic=0x%lx exit_hook=%d buf_ops=%d mem_ops=%d hwbp_ops=%d hwbp_mode=%d\n",
             SPLYRA_KPM_VER, kpver, SPLYRA_PRCTL_MAGIC, g_exit_hook_installed,
-            (g_arch_copy_from_user && g_vmalloc && g_vfree) ? 1 : 0);
+            (g_arch_copy_from_user && g_vmalloc && g_vfree) ? 1 : 0,
+            (g_access_process_vm && g_vmalloc && g_vfree) ? 1 : 0,
+            (g_hwbp_hook_mode != 0) ? 1 : 0, g_hwbp_hook_mode);
     return 0;
 
 fail_unhook_tgkill:

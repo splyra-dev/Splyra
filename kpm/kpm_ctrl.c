@@ -22,14 +22,17 @@ static long handle_admin_prctl(unsigned long cmd, uint64_t arg2, const char __us
                 __atomic_load_n(&g_active_redirects, __ATOMIC_RELAXED) +
                 __atomic_load_n(&g_active_maps_rules, __ATOMIC_RELAXED) +
                 __atomic_load_n(&g_active_policies, __ATOMIC_RELAXED) +
-                __atomic_load_n(&g_active_sc_rules, __ATOMIC_RELAXED);
+                __atomic_load_n(&g_active_sc_rules, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_active_hw_watches, __ATOMIC_RELAXED);
         hits = g_total_hits;
         bridge_unlock();
 
         len = snprintf(resp, sizeof(resp),
-                       "splyra-bridge %s kpver=0x%x sessions=%d rules=%d hits=%llu exit_hook=%d",
+                       "splyra-bridge %s kpver=0x%x sessions=%d rules=%d hits=%llu exit_hook=%d mem_ops=%d hwbp_ops=%d hwbp_mode=%d",
                        SPLYRA_KPM_VER, kpver, sessions, rules,
-                       (unsigned long long)hits, g_exit_hook_installed);
+                       (unsigned long long)hits, g_exit_hook_installed,
+                       (g_access_process_vm && g_vmalloc && g_vfree) ? 1 : 0,
+                       (g_hwbp_hook_mode != 0) ? 1 : 0, g_hwbp_hook_mode);
         if (len < 0)
             len = 0;
         if (len >= (int)sizeof(resp))
@@ -83,11 +86,14 @@ static long handle_admin_prctl(unsigned long cmd, uint64_t arg2, const char __us
         int removed_rules = 0;
         struct splyra_event *free_bufs[MAX_EVENT_RINGS];
         int free_cnt = 0;
+        void *free_bps[MAX_HW_WATCHES];
+        int bp_cnt = 0;
         int len;
 
         bridge_lock();
-        (void)splyra_revoke_uid_locked(target_uid, &revoked_sess, &removed_rules, free_bufs, &free_cnt);
+        (void)splyra_revoke_uid_locked(target_uid, &revoked_sess, &removed_rules, free_bufs, &free_cnt, free_bps, &bp_cnt);
         bridge_unlock();
+        splyra_hwbp_unreg_list(free_bps, bp_cnt);
         splyra_free_detached_ring_bufs(free_bufs, free_cnt);
 
         len = snprintf(resp, sizeof(resp), "revoked uid=%u sessions=%d rules=%d",
@@ -106,10 +112,13 @@ static long handle_admin_prctl(unsigned long cmd, uint64_t arg2, const char __us
     case SPLYRA_CMD_ADMIN_CLEAR_ALL: {
         struct splyra_event *free_bufs[MAX_EVENT_RINGS];
         int free_cnt = 0;
+        void *free_bps[MAX_HW_WATCHES];
+        int bp_cnt = 0;
         int len;
         bridge_lock();
-        splyra_clear_all_state_locked(free_bufs, &free_cnt);
+        splyra_clear_all_state_locked(free_bufs, &free_cnt, free_bps, &bp_cnt);
         bridge_unlock();
+        splyra_hwbp_unreg_list(free_bps, bp_cnt);
         splyra_free_detached_ring_bufs(free_bufs, free_cnt);
 
         len = snprintf(resp, sizeof(resp), "cleared");
@@ -509,9 +518,6 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
     case SPLYRA_CMD_SC_RULE_ADD: {
         struct splyra_sc_rule_req req;
         pid_t rule_tgid;
-        struct splyra_event *new_ring_buf = NULL;
-        int has_ring = 0;
-        int free_ring_slot = -1;
         int rule_slot = -1;
         uint32_t new_id = 0;
         int hook_rc;
@@ -547,33 +553,15 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
 
         rule_tgid = (req.flags & SPLYRA_SC_FLAG_PERSIST_UID) ? 0 : tgid;
         if ((req.flags & SPLYRA_SC_FLAG_TRACE) != 0) {
-            if (!g_vmalloc || !g_vfree) {
-                rc = -EOPNOTSUPP;
+            int ring_rc = splyra_ensure_event_ring(uid, rule_tgid, token);
+            if (ring_rc != 0) {
+                rc = (long)ring_rc;
                 break;
-            }
-            bridge_lock();
-            for (i = 0; i < MAX_EVENT_RINGS; i++) {
-                if (g_event_rings[i].active && g_event_rings[i].uid == uid &&
-                    g_event_rings[i].owner_tgid == rule_tgid) {
-                    has_ring = 1;
-                    break;
-                }
-            }
-            bridge_unlock();
-            if (!has_ring) {
-                new_ring_buf = (struct splyra_event *)g_vmalloc(SPLYRA_RING_CAP * sizeof(struct splyra_event));
-                if (!new_ring_buf) {
-                    rc = -ENOMEM;
-                    break;
-                }
-                memset(new_ring_buf, 0, SPLYRA_RING_CAP * sizeof(struct splyra_event));
             }
         }
 
         hook_rc = splyra_ensure_dyn_syscall_hooked(req.nr);
         if (hook_rc != 0) {
-            if (new_ring_buf && g_vfree)
-                g_vfree(new_ring_buf);
             rc = hook_rc;
             break;
         }
@@ -581,38 +569,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         bridge_lock();
         if (!splyra_is_authorized_locked(uid, token)) {
             bridge_unlock();
-            if (new_ring_buf && g_vfree)
-                g_vfree(new_ring_buf);
             return;
-        }
-        if ((req.flags & SPLYRA_SC_FLAG_TRACE) != 0) {
-            int already = 0;
-            for (i = 0; i < MAX_EVENT_RINGS; i++) {
-                if (g_event_rings[i].active && g_event_rings[i].uid == uid &&
-                    g_event_rings[i].owner_tgid == rule_tgid) {
-                    already = 1;
-                    break;
-                } else if (!g_event_rings[i].active && free_ring_slot < 0) {
-                    free_ring_slot = i;
-                }
-            }
-            if (!already) {
-                if (free_ring_slot < 0 || !new_ring_buf) {
-                    bridge_unlock();
-                    if (new_ring_buf && g_vfree)
-                        g_vfree(new_ring_buf);
-                    rc = -ENOSPC;
-                    break;
-                }
-                g_event_rings[free_ring_slot].active = 1;
-                g_event_rings[free_ring_slot].uid = uid;
-                g_event_rings[free_ring_slot].owner_tgid = rule_tgid;
-                g_event_rings[free_ring_slot].head = 0;
-                g_event_rings[free_ring_slot].tail = 0;
-                g_event_rings[free_ring_slot].dropped = 0;
-                g_event_rings[free_ring_slot].buf = new_ring_buf;
-                new_ring_buf = NULL;
-            }
         }
         for (i = 0; i < MAX_SC_RULES; i++) {
             if (!g_sc_rules[i].active) {
@@ -640,8 +597,6 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         }
         bridge_unlock();
 
-        if (new_ring_buf && g_vfree)
-            g_vfree(new_ring_buf);
         rc = (rule_slot >= 0) ? (long)new_id : -ENOSPC;
         break;
     }
@@ -725,6 +680,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
             rc = 0;
         }
         g_vfree(batch);
+        splyra_hwbp_sweep_muted(uid, tgid);
         break;
     }
     case SPLYRA_CMD_RING_STATS: {
@@ -750,13 +706,28 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
             rc = 0;
         break;
     }
+    case SPLYRA_CMD_MEM_READ:
+        rc = splyra_cmd_mem_read(uid, tgid, in_user);
+        break;
+    case SPLYRA_CMD_MEM_WRITE:
+        rc = splyra_cmd_mem_write(uid, tgid, in_user);
+        break;
+    case SPLYRA_CMD_HWBP_ADD:
+        rc = splyra_cmd_hwbp_add(uid, tgid, token, in_user);
+        break;
+    case SPLYRA_CMD_HWBP_DEL:
+        rc = splyra_cmd_hwbp_del(uid, tgid, (uint32_t)(unsigned long)in_user);
+        break;
     case SPLYRA_CMD_CLEAR: {
         int removed = 0;
         struct splyra_event *free_bufs[MAX_EVENT_RINGS];
         int free_cnt = 0;
+        void *free_bps[MAX_HW_WATCHES];
+        int bp_cnt = 0;
         bridge_lock();
-        splyra_clear_uid_rules_locked(uid, tgid, 0, &removed, free_bufs, &free_cnt);
+        splyra_clear_uid_rules_locked(uid, tgid, 0, &removed, free_bufs, &free_cnt, free_bps, &bp_cnt);
         bridge_unlock();
+        splyra_hwbp_unreg_list(free_bps, bp_cnt);
         splyra_free_detached_ring_bufs(free_bufs, free_cnt);
         rc = removed;
         break;
@@ -848,6 +819,24 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
                 }
             }
         }
+        for (i = 0; i < MAX_HW_WATCHES; i++) {
+            if (g_hw_watches[i].active && g_hw_watches[i].uid == uid &&
+                g_hw_watches[i].owner_tgid == tgid) {
+                int w = snprintf(resp + pos, sizeof(resp) - (size_t)pos,
+                                 "hwbp[%u]:tid=%d type=%u len=%u addr=0x%llx (hits=%llu)\n",
+                                 g_hw_watches[i].rule_id, g_hw_watches[i].target_tid,
+                                 g_hw_watches[i].bp_type, g_hw_watches[i].bp_len,
+                                 (unsigned long long)g_hw_watches[i].addr,
+                                 (unsigned long long)g_hw_watches[i].hits);
+                if (w > 0) {
+                    if (pos + w >= (int)sizeof(resp)) {
+                        pos = (int)sizeof(resp) - 1;
+                        goto list_done;
+                    }
+                    pos += w;
+                }
+            }
+        }
 list_done:
         bridge_unlock();
         resp[pos] = '\0';
@@ -883,13 +872,16 @@ long splyra_ctl0(const char *args, char *__user out_msg, int outlen)
                 __atomic_load_n(&g_active_redirects, __ATOMIC_RELAXED) +
                 __atomic_load_n(&g_active_maps_rules, __ATOMIC_RELAXED) +
                 __atomic_load_n(&g_active_policies, __ATOMIC_RELAXED) +
-                __atomic_load_n(&g_active_sc_rules, __ATOMIC_RELAXED);
+                __atomic_load_n(&g_active_sc_rules, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_active_hw_watches, __ATOMIC_RELAXED);
         hits = g_total_hits;
         bridge_unlock();
         snprintf(resp, sizeof(resp),
-                 "splyra-bridge %s kpver=0x%x sessions=%d rules=%d hits=%llu exit_hook=%d",
+                 "splyra-bridge %s kpver=0x%x sessions=%d rules=%d hits=%llu exit_hook=%d mem_ops=%d hwbp_ops=%d hwbp_mode=%d",
                  SPLYRA_KPM_VER, kpver, sessions, rules,
-                 (unsigned long long)hits, g_exit_hook_installed);
+                 (unsigned long long)hits, g_exit_hook_installed,
+                 (g_access_process_vm && g_vmalloc && g_vfree) ? 1 : 0,
+                 (g_hwbp_hook_mode != 0) ? 1 : 0, g_hwbp_hook_mode);
     } else if (strncmp(args, "grant ", 6) == 0) {
         uid_t uid = 0;
         const char *rest = NULL;
@@ -926,12 +918,15 @@ long splyra_ctl0(const char *args, char *__user out_msg, int outlen)
         int removed_rules = 0;
         struct splyra_event *free_bufs[MAX_EVENT_RINGS];
         int free_cnt = 0;
+        void *free_bps[MAX_HW_WATCHES];
+        int bp_cnt = 0;
         if (splyra_parse_u32_dec_str(args + 7, &uid, NULL) != 0) {
             snprintf(resp, sizeof(resp), "usage: revoke <uid>");
         } else {
             bridge_lock();
-            (void)splyra_revoke_uid_locked(uid, &revoked_sess, &removed_rules, free_bufs, &free_cnt);
+            (void)splyra_revoke_uid_locked(uid, &revoked_sess, &removed_rules, free_bufs, &free_cnt, free_bps, &bp_cnt);
             bridge_unlock();
+            splyra_hwbp_unreg_list(free_bps, bp_cnt);
             splyra_free_detached_ring_bufs(free_bufs, free_cnt);
             snprintf(resp, sizeof(resp), "ok revoked uid=%u sessions=%d rules=%d",
                      uid, revoked_sess, removed_rules);
@@ -939,9 +934,12 @@ long splyra_ctl0(const char *args, char *__user out_msg, int outlen)
     } else if (strcmp(args, "clear") == 0) {
         struct splyra_event *free_bufs[MAX_EVENT_RINGS];
         int free_cnt = 0;
+        void *free_bps[MAX_HW_WATCHES];
+        int bp_cnt = 0;
         bridge_lock();
-        splyra_clear_all_state_locked(free_bufs, &free_cnt);
+        splyra_clear_all_state_locked(free_bufs, &free_cnt, free_bps, &bp_cnt);
         bridge_unlock();
+        splyra_hwbp_unreg_list(free_bps, bp_cnt);
         splyra_free_detached_ring_bufs(free_bufs, free_cnt);
         snprintf(resp, sizeof(resp), "ok cleared");
     } else if (strcmp(args, "rules") == 0) {
@@ -985,6 +983,16 @@ long splyra_ctl0(const char *args, char *__user out_msg, int outlen)
                 int w = snprintf(resp + pos, sizeof(resp) - (size_t)pos, "S%u:%u/%d:nr=%u ",
                                  g_sc_rules[i].rule_id, g_sc_rules[i].uid,
                                  g_sc_rules[i].owner_tgid, g_sc_rules[i].nr);
+                if (w > 0 && pos + w < (int)sizeof(resp))
+                    pos += w;
+            }
+        }
+        for (i = 0; i < MAX_HW_WATCHES; i++) {
+            if (g_hw_watches[i].active) {
+                int w = snprintf(resp + pos, sizeof(resp) - (size_t)pos, "HW%u:%u/%d:tid=%d:0x%llx ",
+                                 g_hw_watches[i].rule_id, g_hw_watches[i].uid,
+                                 g_hw_watches[i].owner_tgid, g_hw_watches[i].target_tid,
+                                 (unsigned long long)g_hw_watches[i].addr);
                 if (w > 0 && pos + w < (int)sizeof(resp))
                     pos += w;
             }

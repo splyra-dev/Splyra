@@ -60,6 +60,7 @@
   - [12.1 授权握手、生命周期隔离与适用前置](#121-授权握手生命周期隔离与适用前置)
   - [12.2 文件路径伪装、Maps 过滤与反反调试策略](#122-文件路径伪装maps-过滤与反反调试策略)
   - [12.3 通用 Syscall 追踪/拦截引擎与 RingBuffer 监控](#123-通用-syscall-追踪拦截引擎与-ringbuffer-监控)
+  - [12.4 无痕内存读写与 ARM64 硬件断点](#124-无痕内存读写与-arm64-硬件断点)
 
 ---
 
@@ -1259,6 +1260,50 @@ if Kernel.isAvailable() then
     local st = Kernel.ringStats()
     if st and st.dropped > 0 then
         print("ring dropped:", st.dropped, "pending:", st.pending)
+    end
+end
+```
+
+### 12.4 无痕内存读写与 ARM64 硬件断点
+
+基于内核 `access_process_vm` / `access_remote_vm` 与 `register_user_hw_breakpoint` + `perf_bp_event` Hook（`splyra_bridge.kpm` v0.5.0+），不经过 `ptrace`、不打开 `/proc/pid/mem`、也不调用 `mprotect` 或改写 `.text` 字节即可完成内存读写、代码段静默热补丁与硬件级断点/观察点监控。
+
+| API | 说明 | 返回值 |
+| :--- | :--- | :--- |
+| `Kernel.readMem(addr, len, [opts])` | 无痕读取用户态内存（`len` 范围 `1..262144`，携带 `FOLL_FORCE` 可读隐藏/保护页）；`opts = { pid }`（默认当前进程，非 Root 限同 UID 进程） | `string \| nil, err` |
+| `Kernel.writeMem(addr, data, [opts])` | 无痕写入用户态内存（支持 Lua 字符串、Java `byte[]`、`ByteBuffer`，写后自动 `flush_icache_all`）；`opts = { pid, force = true }`，开启 `force` 可走 COW 写 `.text` 只读页且 `/proc/maps` 仍保持 `r-xp` | `integer \| nil, err` |
+| `Kernel.watchHw(addr, [opts], [cb])` | 安装 ARM64 硬件断点/观察点并自动完成单步重装；`opts = { mode = "x"\|"w"\|"r"\|"rw", size = 1\|2\|4\|8, tid = 0, once = false, setReg = { idx, val }, onHit }` | `handle \| nil, err` |
+
+- **约束与自动多槽位**：
+  - 地址 `addr` 必须按 `size` 对齐（`addr % size == 0`），且 `mode = "x"`（执行断点）固定要求 `size = 4`。受硬件调试寄存器限制，每个线程可用执行断点与观察点各约 4 个。
+  - **TBI / MTE 高位地址**：Android ARM64 Scudo 堆分配的带 tag 指针（如 `0xb4000072...`）已由 KPM 自动去标签；Lua 侧传参请务必直接传入 `Ptr`（`Native.ptr` / FFI cdata）或 `"0x..."` 十六进制字符串，切勿使用 `tonumber(ffi.cast("uintptr_t", p))`（LuaJIT `number` 为 double，超过 $2^{53}$ 会丢失低位精度）。
+  - **设备内核兼容性**：部分 OEM 或定制内核（如启动参数含 `nodebugmon` 或内核 perf 硬件断点事件层未上报调试异常）虽可正常写入 `DBGBVR`/`DBGWVR` 寄存器，但可能不会产生命中事件；使用 `Kernel.watchHw` 前建议先用 `Kernel.pollEvents()` 自测是否触发，并可通过 `dmesg | grep splyra_bridge` 查看 `mdscr`/`b0`/`w0` 与命中诊断日志。
+  - 省略 `tid` 或传 `0` 且从 REPL/异步线程调用时，会自动同时挂载当前线程与进程主线程（共享同一个 `ruleId`），`unhook()` / `Splyra.reset()` / 线程与进程退出时由内核自动反注册回收。
+  - `poc_client` 调试命令说明：`mem-read`/`mem-write` 传 `pid=0` 时读写 `poc_client` 自身内存，跨进程调试需传入目标 `pid`；运行 `mem-read`/`mem-write`/`hwbp-add`/`ring-stats`/`sc-*` 等数据面命令时需切到目标 UID 执行（如 `su <uid> -c "/data/local/tmp/poc_client <token> ring-stats"`），否则会因 UID 与 Token 不匹配返回 `EINVAL`。
+- **`hwbp` 事件字段**：`kind = "hwbp"`、`mode`、`size`、`pc`（`Ptr`）、`addr`（`Ptr`）、`lr`（`Ptr`）、`sp`（`Ptr`）、`hits`、`args`（`x0..x5`）、`tid`、`ruleId`。
+
+```lua
+local Kernel = require("Kernel")
+local Native = require("Native")
+
+local mod = Native.findModule("libtarget.so")
+if mod and Kernel.isAvailable() then
+    local fn = mod:findExport("check_sig")
+    if fn then
+        -- 1) 无痕读取指令字节；或用 writeMem(fn, "\x20\x00\x80\x52\xc0\x03\x5f\xd6") 保持 r-xp
+        local raw = assert(Kernel.readMem(fn, 16))
+        print("bytes hex len:", #raw)
+
+        -- 2) 零字节改写硬件执行断点：命中时打印调用者并把 x0 强制改为 1（跳过或触发一次后静默）
+        local hw = assert(Kernel.watchHw(fn, {
+            mode = "x",
+            once = true,
+            setReg = { idx = 0, val = 1 },
+        }, function(ev)
+            print(string.format("[HWBP] pc=%s lr=%s x0=%d hits=%d",
+                tostring(ev.pc), tostring(ev.lr), ev.args[1], ev.hits))
+        end))
+        -- 随时卸载：hw:unhook()
     end
 end
 ```

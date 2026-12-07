@@ -196,8 +196,11 @@ void splyra_before_do_exit(hook_fargs1_t *args, void *udata)
     pid_t pid;
     pid_t tgid;
     int removed = 0;
+    int hw_removed = 0;
     struct splyra_event *free_bufs[MAX_EVENT_RINGS];
     int free_cnt = 0;
+    void *free_bps[MAX_HW_WATCHES];
+    int bp_cnt = 0;
     int i;
 
     (void)args;
@@ -207,14 +210,27 @@ void splyra_before_do_exit(hook_fargs1_t *args, void *udata)
         __atomic_load_n(&g_active_maps_rules, __ATOMIC_RELAXED) <= 0 &&
         __atomic_load_n(&g_active_policies, __ATOMIC_RELAXED) <= 0 &&
         __atomic_load_n(&g_active_tracked_fds, __ATOMIC_RELAXED) <= 0 &&
-        __atomic_load_n(&g_active_sc_rules, __ATOMIC_RELAXED) <= 0) {
+        __atomic_load_n(&g_active_sc_rules, __ATOMIC_RELAXED) <= 0 &&
+        __atomic_load_n(&g_active_hw_watches, __ATOMIC_RELAXED) <= 0) {
         return;
     }
 
     pid = splyra_get_current_pid();
     tgid = splyra_get_current_tgid();
-    if (tgid <= 0 || pid != tgid)
+    if (tgid <= 0)
         return;
+
+    if (pid != tgid) {
+        if (__atomic_load_n(&g_active_hw_watches, __ATOMIC_RELAXED) <= 0)
+            return;
+        bridge_lock();
+        splyra_hwbp_detach_exit_locked(pid, tgid, 0, free_bps, &bp_cnt, &hw_removed);
+        if (hw_removed > 0)
+            splyra_refresh_counts_locked();
+        bridge_unlock();
+        splyra_hwbp_unreg_list(free_bps, bp_cnt);
+        return;
+    }
 
     bridge_lock();
     for (i = 0; i < MAX_RULES; i++) {
@@ -275,9 +291,12 @@ void splyra_before_do_exit(hook_fargs1_t *args, void *udata)
             g_tracked_fds[i].active = 0;
         }
     }
+    splyra_hwbp_detach_exit_locked(pid, tgid, 1, free_bps, &bp_cnt, &hw_removed);
+    removed += hw_removed;
     splyra_refresh_counts_locked();
     bridge_unlock();
 
+    splyra_hwbp_unreg_list(free_bps, bp_cnt);
     splyra_free_detached_ring_bufs(free_bufs, free_cnt);
 
     if (removed > 0)

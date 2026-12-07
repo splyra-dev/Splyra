@@ -8,12 +8,36 @@
 #include <kallsyms.h>
 #include <kpmodule.h>
 #include <kputils.h>
+#include <linux/cred.h>
 #include <linux/kernel.h>
 #include <linux/pid.h>
 #include <linux/printk.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <syscall.h>
+
+#ifndef _LINUX_SCHED_H
+struct task_struct_offset {
+    int16_t pid_offset;
+    int16_t tgid_offset;
+    int16_t thread_pid_offset;
+    int16_t ptracer_cred_offset;
+    int16_t real_cred_offset;
+    int16_t cred_offset;
+    int16_t comm_offset;
+    int16_t fs_offset;
+    int16_t files_offset;
+    int16_t loginuid_offset;
+    int16_t sessionid_offset;
+    int16_t seccomp_offset;
+    int16_t security_offset;
+    int16_t stack_offset;
+    int16_t tasks_offset;
+    int16_t mm_offset;
+    int16_t active_mm_offset;
+};
+extern struct task_struct_offset task_struct_offset;
+#endif
 
 #ifndef __NR_close
 #define __NR_close 57
@@ -65,7 +89,7 @@
 #define __NR_faccessat2 439
 #endif
 
-#define SPLYRA_KPM_VER "0.4.1"
+#define SPLYRA_KPM_VER "0.5.1"
 
 #define SPLYRA_PRCTL_MAGIC         0x53504C59UL
 #define SPLYRA_CMD_PING            1UL
@@ -83,6 +107,10 @@
 #define SPLYRA_CMD_SC_RULE_DEL     13UL
 #define SPLYRA_CMD_POLL_EVENTS     14UL
 #define SPLYRA_CMD_RING_STATS      15UL
+#define SPLYRA_CMD_MEM_READ        16UL
+#define SPLYRA_CMD_MEM_WRITE       17UL
+#define SPLYRA_CMD_HWBP_ADD        18UL
+#define SPLYRA_CMD_HWBP_DEL        19UL
 
 #define SPLYRA_CMD_ADMIN_STATUS    0x100UL
 #define SPLYRA_CMD_ADMIN_GRANT     0x101UL
@@ -127,6 +155,17 @@
 #define MAX_EVENT_RINGS            8
 #define MAX_DYN_SYSCALL_NR         450
 #define MAX_POLL_BATCH             16
+
+#define SPLYRA_MEM_MAX_LEN         (256UL * 1024UL)
+#define SPLYRA_MEM_FLAG_FORCE      (1U << 0)
+
+#define SPLYRA_HW_TYPE_R           1U
+#define SPLYRA_HW_TYPE_W           2U
+#define SPLYRA_HW_TYPE_RW          3U
+#define SPLYRA_HW_TYPE_X           4U
+#define SPLYRA_HW_FLAG_ONCE        (1U << 0)
+#define SPLYRA_HW_FLAG_SET_REG     (1U << 1)
+#define MAX_HW_WATCHES             16
 
 #define FD_KIND_NONE      0
 #define FD_KIND_MAPS      1
@@ -256,12 +295,61 @@ struct splyra_event_ring {
     struct splyra_event *buf;
 };
 
+struct splyra_mem_req {
+    int32_t pid;
+    uint32_t flags;
+    uint64_t addr;
+    uint64_t buf;
+    uint64_t len;
+};
+
+struct splyra_hwbp_req {
+    uint64_t addr;
+    uint32_t bp_type;
+    uint32_t bp_len;
+    int32_t tid;
+    uint32_t flags;
+    int32_t set_reg_idx;
+    uint32_t _pad;
+    uint64_t set_reg_val;
+};
+
+struct splyra_hw_watch {
+    int active;
+    int muted;
+    uint32_t rule_id;
+    uid_t uid;
+    pid_t owner_tgid;
+    pid_t target_tid;
+    uint64_t addr;
+    uint32_t bp_type;
+    uint32_t bp_len;
+    uint32_t flags;
+    int32_t set_reg_idx;
+    uint64_t set_reg_val;
+    void *bp;
+    uint64_t hits;
+};
+
+struct mm_struct;
+struct perf_event;
+
 typedef pid_t (*task_pid_nr_ns_fn)(struct task_struct *task, enum pid_type type, struct pid_namespace *ns);
 typedef unsigned long (*arch_copy_from_user_fn)(void *to, const void __user *from, unsigned long n);
 typedef unsigned long (*arch_copy_to_user_fn)(void __user *to, const void *from, unsigned long n);
 typedef void *(*vmalloc_fn)(unsigned long size);
 typedef void (*vfree_fn)(const void *addr);
 typedef uint64_t (*ktime_get_ns_fn)(void);
+typedef int (*access_process_vm_fn)(struct task_struct *tsk, unsigned long addr, void *buf, int len, unsigned int gup_flags);
+typedef int (*access_remote_vm_fn)(struct mm_struct *mm, unsigned long addr, void *buf, int len, unsigned int gup_flags);
+typedef struct mm_struct *(*get_task_mm_fn)(struct task_struct *task);
+typedef void (*mmput_fn)(struct mm_struct *mm);
+typedef struct pid *(*find_get_pid_fn)(int nr);
+typedef struct task_struct *(*pid_task_fn)(struct pid *pid, enum pid_type type);
+typedef void (*put_pid_fn)(struct pid *pid);
+typedef void (*rcu_lock_fn)(void);
+typedef struct perf_event *(*register_user_hw_breakpoint_fn)(void *attr, void *triggered, void *context, struct task_struct *tsk);
+typedef void (*unregister_hw_breakpoint_fn)(struct perf_event *bp);
 
 /* Shared state defined in kpm_core.c */
 extern volatile int g_lock;
@@ -271,6 +359,7 @@ extern volatile int g_active_maps_rules;
 extern volatile int g_active_policies;
 extern volatile int g_active_tracked_fds;
 extern volatile int g_active_sc_rules;
+extern volatile int g_active_hw_watches;
 extern volatile int g_dyn_hooked[MAX_DYN_SYSCALL_NR];
 
 extern struct splyra_session g_sessions[MAX_SESSIONS];
@@ -281,6 +370,7 @@ extern struct splyra_policy g_policies[MAX_POLICIES];
 extern struct splyra_tracked_fd g_tracked_fds[MAX_TRACKED_FDS];
 extern struct splyra_sc_rule g_sc_rules[MAX_SC_RULES];
 extern struct splyra_event_ring g_event_rings[MAX_EVENT_RINGS];
+extern struct splyra_hw_watch g_hw_watches[MAX_HW_WATCHES];
 extern uint64_t g_total_hits;
 extern uint64_t g_fd_seq;
 extern uint64_t g_ev_seq;
@@ -292,9 +382,30 @@ extern arch_copy_to_user_fn g_arch_copy_to_user;
 extern vmalloc_fn g_vmalloc;
 extern vfree_fn g_vfree;
 extern ktime_get_ns_fn g_ktime_ns;
+extern access_process_vm_fn g_access_process_vm;
+extern access_remote_vm_fn g_access_remote_vm;
+extern get_task_mm_fn g_get_task_mm;
+extern mmput_fn g_mmput;
+extern find_get_pid_fn g_find_get_pid;
+extern pid_task_fn g_pid_task;
+extern put_pid_fn g_put_pid;
+extern rcu_lock_fn g_rcu_read_lock;
+extern rcu_lock_fn g_rcu_read_unlock;
+extern register_user_hw_breakpoint_fn g_register_user_hw_breakpoint;
+extern unregister_hw_breakpoint_fn g_unregister_hw_breakpoint;
+
+static inline uint64_t splyra_untag_user_addr(uint64_t addr)
+{
+    /* Reject kernel VAs (bit 55 set on ARM64 TTBR1); strip TBI/MTE top byte */
+    if ((addr & (1ULL << 55)) != 0)
+        return 0;
+    return addr & 0x00FFFFFFFFFFFFFFULL;
+}
 
 extern void *g_do_exit_addr;
+extern void *g_hwbp_hook_addr;
 extern int g_exit_hook_installed;
+extern int g_hwbp_hook_mode; /* 0=none, 1=perf_event_output_forward, 2=perf_event_output, 3=perf_bp_event */
 extern int g_hooked_openat2;
 extern int g_hooked_faccessat2;
 
@@ -323,6 +434,7 @@ uint64_t splyra_generate_nonzero_token(void);
 void splyra_refresh_counts_locked(void);
 uint64_t splyra_get_ktime_ns(void);
 void splyra_free_detached_ring_bufs(struct splyra_event *bufs[], int count);
+int splyra_ensure_event_ring(uid_t uid, pid_t owner_tgid, uint64_t token);
 void splyra_push_event_locked(uid_t uid, pid_t tgid, const struct splyra_event *ev);
 int splyra_is_authorized_locked(uid_t uid, uint64_t token);
 int splyra_upsert_session_locked(uid_t uid, uint64_t token);
@@ -332,14 +444,22 @@ void splyra_clear_uid_rules_locked(
     int all_tgids,
     int *removed_out,
     struct splyra_event *free_bufs[MAX_EVENT_RINGS],
-    int *free_cnt_out);
+    int *free_cnt_out,
+    void *free_bps[MAX_HW_WATCHES],
+    int *bp_cnt_out);
 int splyra_revoke_uid_locked(
     uid_t uid,
     int *revoked_sess_out,
     int *removed_rules_out,
     struct splyra_event *free_bufs[MAX_EVENT_RINGS],
-    int *free_cnt_out);
-void splyra_clear_all_state_locked(struct splyra_event *free_bufs[MAX_EVENT_RINGS], int *free_cnt_out);
+    int *free_cnt_out,
+    void *free_bps[MAX_HW_WATCHES],
+    int *bp_cnt_out);
+void splyra_clear_all_state_locked(
+    struct splyra_event *free_bufs[MAX_EVENT_RINGS],
+    int *free_cnt_out,
+    void *free_bps[MAX_HW_WATCHES],
+    int *bp_cnt_out);
 int splyra_uid_has_hide_rules_locked(uid_t uid, pid_t tgid);
 int splyra_uid_has_redirects_locked(uid_t uid, pid_t tgid);
 int splyra_uid_has_maps_rules_locked(uid_t uid, pid_t tgid);
@@ -375,6 +495,33 @@ void splyra_before_do_exit(hook_fargs1_t *args, void *udata);
 int splyra_ensure_dyn_syscall_hooked(uint32_t nr);
 void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata);
 void splyra_after_generic_syscall(hook_fargs6_t *args, void *udata);
+
+/* kpm_mem.c */
+long splyra_cmd_mem_read(uid_t uid, pid_t cur_tgid, const void __user *in_user);
+long splyra_cmd_mem_write(uid_t uid, pid_t cur_tgid, const void __user *in_user);
+
+/* kpm_hwbp.c */
+long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void __user *in_user);
+long splyra_cmd_hwbp_del(uid_t uid, pid_t cur_tgid, uint32_t target_id);
+void splyra_before_perf_overflow(hook_fargs3_t *args, void *udata);
+void splyra_before_perf_bp_event(hook_fargs2_t *args, void *udata);
+void splyra_hwbp_unreg_list(void *bps[], int count);
+void splyra_hwbp_detach_uid_locked(
+    uid_t uid,
+    pid_t match_tgid,
+    int all_tgids,
+    void *bps[MAX_HW_WATCHES],
+    int *cnt_out,
+    int *removed_out);
+void splyra_hwbp_detach_all_locked(void *bps[MAX_HW_WATCHES], int *cnt_out);
+void splyra_hwbp_detach_exit_locked(
+    pid_t pid,
+    pid_t tgid,
+    int is_leader,
+    void *bps[MAX_HW_WATCHES],
+    int *cnt_out,
+    int *removed_out);
+void splyra_hwbp_sweep_muted(uid_t uid, pid_t tgid);
 
 /* kpm_ctrl.c */
 void splyra_before_prctl(hook_fargs5_t *args, void *udata);

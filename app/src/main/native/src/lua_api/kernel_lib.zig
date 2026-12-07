@@ -26,6 +26,10 @@ const CMD_SC_RULE_ADD: usize = 12;
 const CMD_SC_RULE_DEL: usize = 13;
 const CMD_POLL_EVENTS: usize = 14;
 const CMD_RING_STATS: usize = 15;
+const CMD_MEM_READ: usize = 16;
+const CMD_MEM_WRITE: usize = 17;
+const CMD_HWBP_ADD: usize = 18;
+const CMD_HWBP_DEL: usize = 19;
 
 const CMD_ADMIN_STATUS: usize = 0x100;
 const CMD_ADMIN_GRANT: usize = 0x101;
@@ -52,6 +56,15 @@ const MAX_REDIRECT_TO_LEN: usize = 191;
 const MAX_OUT_LEN: usize = 512;
 const MAX_CALLBACKS: usize = 64;
 const MAX_POLL_BATCH: usize = 16;
+const MEM_MAX_LEN: usize = 256 * 1024;
+const MEM_FLAG_FORCE: u32 = 1 << 0;
+
+const HW_TYPE_R: u32 = 1;
+const HW_TYPE_W: u32 = 2;
+const HW_TYPE_RW: u32 = 3;
+const HW_TYPE_X: u32 = 4;
+const HW_FLAG_ONCE: u32 = 1 << 0;
+const HW_FLAG_SET_REG: u32 = 1 << 1;
 
 pub const ScRuleReq = extern struct {
     nr: u32 = 0,
@@ -85,10 +98,31 @@ pub const RingStats = extern struct {
     capacity: u32 = 0,
 };
 
+pub const MemReq = extern struct {
+    pid: i32 = 0,
+    flags: u32 = 0,
+    addr: u64 = 0,
+    buf: u64 = 0,
+    len: u64 = 0,
+};
+
+pub const HwbpReq = extern struct {
+    addr: u64 = 0,
+    bp_type: u32 = 0,
+    bp_len: u32 = 0,
+    tid: i32 = 0,
+    flags: u32 = 0,
+    set_reg_idx: i32 = -1,
+    _pad: u32 = 0,
+    set_reg_val: u64 = 0,
+};
+
 comptime {
     if (@sizeOf(ScRuleReq) != 96) @compileError("ScRuleReq ABI size mismatch");
     if (@sizeOf(KernelEvent) != 200) @compileError("KernelEvent ABI size mismatch");
     if (@sizeOf(RingStats) != 16) @compileError("RingStats ABI size mismatch");
+    if (@sizeOf(MemReq) != 32) @compileError("MemReq ABI size mismatch");
+    if (@sizeOf(HwbpReq) != 40) @compileError("HwbpReq ABI size mismatch");
     if (@offsetOf(KernelEvent, "args") != 40) @compileError("KernelEvent args offset mismatch");
     if (@offsetOf(KernelEvent, "str") != 104) @compileError("KernelEvent str offset mismatch");
 }
@@ -310,8 +344,38 @@ fn lookupCallbackRef(rule_id: u32) c_int {
     return lua.LUA_NOREF;
 }
 
+fn hwModeName(bp_type: u32) ?[]const u8 {
+    return switch (bp_type) {
+        HW_TYPE_R => "r",
+        HW_TYPE_W => "w",
+        HW_TYPE_RW => "rw",
+        HW_TYPE_X => "x",
+        else => null,
+    };
+}
+
+fn parseKvHexU64(text: []const u8, key: []const u8) ?u64 {
+    var it = std.mem.tokenizeScalar(u8, text, ' ');
+    while (it.next()) |tok| {
+        if (std.mem.startsWith(u8, tok, key)) {
+            return std.fmt.parseInt(u64, tok[key.len..], 16) catch null;
+        }
+    }
+    return null;
+}
+
+fn parseKvDecU64(text: []const u8, key: []const u8) ?u64 {
+    var it = std.mem.tokenizeScalar(u8, text, ' ');
+    while (it.next()) |tok| {
+        if (std.mem.startsWith(u8, tok, key)) {
+            return std.fmt.parseInt(u64, tok[key.len..], 10) catch null;
+        }
+    }
+    return null;
+}
+
 fn pushEventTable(L: ?*lua.lua_State, ev: *const KernelEvent) void {
-    lua.lua_createtable(L, 0, 14);
+    lua.lua_createtable(L, 0, 20);
     const t = lua.lua_gettop(L);
 
     lua.lua_pushnumber(L, @floatFromInt(ev.seq));
@@ -320,11 +384,24 @@ fn pushEventTable(L: ?*lua.lua_State, ev: *const KernelEvent) void {
     lua.lua_setfield(L, t, "tsNs");
     lua.lua_pushinteger(L, @intCast(ev.rule_id));
     lua.lua_setfield(L, t, "ruleId");
-    lua.lua_pushstring(L, if (ev.kind == 2) "hook" else "trace");
+    const kind_str: [*:0]const u8 = switch (ev.kind) {
+        2 => "hook",
+        3 => "hwbp",
+        else => "trace",
+    };
+    lua.lua_pushstring(L, kind_str);
     lua.lua_setfield(L, t, "kind");
     lua.lua_pushinteger(L, @intCast(ev.nr));
     lua.lua_setfield(L, t, "nr");
-    if (findSyscallByNr(ev.nr)) |def| {
+    if (ev.kind == 3) {
+        if (hwModeName(ev.nr)) |mname| {
+            lua.lua_pushlstring(L, mname.ptr, mname.len);
+        } else {
+            lua.lua_pushnil(L);
+        }
+        lua.lua_setfield(L, t, "mode");
+        lua.lua_pushnil(L);
+    } else if (findSyscallByNr(ev.nr)) |def| {
         lua.lua_pushlstring(L, def.name.ptr, def.name.len);
     } else {
         lua.lua_pushnil(L);
@@ -358,6 +435,30 @@ fn pushEventTable(L: ?*lua.lua_State, ev: *const KernelEvent) void {
         lua.lua_pushnil(L);
     }
     lua.lua_setfield(L, t, "str");
+
+    if (ev.kind == 3) {
+        const pc_val: usize = @truncate(@as(u64, @bitCast(ev.ret)));
+        _ = helpers.pushPtr(L, pc_val);
+        lua.lua_setfield(L, t, "pc");
+        lua.lua_pushinteger(L, @intCast(ev.str_arg_idx));
+        lua.lua_setfield(L, t, "size");
+        if (parseKvHexU64(str_slice, "addr=")) |a| {
+            _ = helpers.pushPtr(L, @truncate(a));
+            lua.lua_setfield(L, t, "addr");
+        }
+        if (parseKvHexU64(str_slice, "lr=")) |lr_v| {
+            _ = helpers.pushPtr(L, @truncate(lr_v));
+            lua.lua_setfield(L, t, "lr");
+        }
+        if (parseKvHexU64(str_slice, "sp=")) |sp_v| {
+            _ = helpers.pushPtr(L, @truncate(sp_v));
+            lua.lua_setfield(L, t, "sp");
+        }
+        if (parseKvDecU64(str_slice, "hits=")) |hits_v| {
+            lua.lua_pushinteger(L, @intCast(hits_v));
+            lua.lua_setfield(L, t, "hits");
+        }
+    }
 }
 
 fn kernelPollerThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
@@ -391,8 +492,11 @@ fn kernelPollerThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
                     var elen: usize = 0;
                     const eptr = lua.lua_tolstring(L, -1, &elen);
                     const emsg = if (eptr != null and elen > 0) eptr[0..elen] else "unknown error";
-                    log.e(TAG, "traceSyscall callback error: {s}", .{emsg});
+                    log.e(TAG, "Kernel event callback error: {s}", .{emsg});
                     lua.lua_pop(L, 1);
+                }
+                if (ev.kind == 3 and (ev.flags & EV_FLAG_SKIPPED) != 0) {
+                    unregisterCallbackRef(L, ev.rule_id);
                 }
             }
         }
@@ -1647,6 +1751,395 @@ fn l_ring_stats(L: ?*lua.lua_State) callconv(.c) c_int {
     }
 }
 
+fn l_hw_watch_unhook(L: ?*lua.lua_State) callconv(.c) c_int {
+    if (!lua.lua_istable(L, 1)) {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    }
+    lua.lua_getfield(L, 1, "_unhooked");
+    const already = lua.lua_toboolean(L, -1) != 0;
+    lua.lua_pop(L, 1);
+    if (already) {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    }
+
+    lua.lua_getfield(L, 1, "ruleId");
+    const rid: usize = if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) @intCast(lua.lua_tointeger(L, -1)) else 0;
+    lua.lua_pop(L, 1);
+    if (rid == 0) {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    }
+
+    unregisterCallbackRef(L, @intCast(rid));
+    switch (callBridgePrctlRaw(CMD_HWBP_DEL, rid, 0)) {
+        .ok => {
+            lua.lua_pushboolean(L, 1);
+            lua.lua_setfield(L, 1, "_unhooked");
+            lua.lua_pushboolean(L, 1);
+            return 1;
+        },
+        .err => {
+            lua.lua_pushboolean(L, 0);
+            return 1;
+        },
+    }
+}
+
+/// Kernel.readMem(addr, len, [opts]) -> bytes | (nil, err)
+fn l_read_mem(L: ?*lua.lua_State) callconv(.c) c_int {
+    const addr = helpers.checkAddr(L, 1) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid memory address");
+        return 2;
+    };
+    if (addr < 0x1000) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid memory address");
+        return 2;
+    }
+    if (lua.lua_type(L, 2) != lua.LUA_TNUMBER) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "len must be an integer between 1 and 262144");
+        return 2;
+    }
+    const len_num = lua.lua_tonumber(L, 2);
+    if (!std.math.isFinite(len_num) or @trunc(len_num) != len_num or
+        len_num < 1.0 or len_num > @as(f64, @floatFromInt(MEM_MAX_LEN)))
+    {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "len must be an integer between 1 and 262144");
+        return 2;
+    }
+    const len: usize = @intFromFloat(len_num);
+
+    var target_pid: i32 = 0;
+    if (lua.lua_istable(L, 3)) {
+        lua.lua_getfield(L, 3, "pid");
+        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
+            const p = lua.lua_tointeger(L, -1);
+            if (p < 0 or p > std.math.maxInt(i32)) {
+                lua.lua_pop(L, 1);
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, "invalid pid");
+                return 2;
+            }
+            target_pid = @intCast(p);
+        }
+        lua.lua_pop(L, 1);
+    }
+
+    const buf = std.heap.c_allocator.alloc(u8, len) catch {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "out of memory");
+        return 2;
+    };
+    defer std.heap.c_allocator.free(buf);
+
+    const req = MemReq{
+        .pid = target_pid,
+        .flags = MEM_FLAG_FORCE,
+        .addr = @intCast(addr),
+        .buf = @intFromPtr(buf.ptr),
+        .len = @intCast(len),
+    };
+    switch (callBridgePrctlRaw(CMD_MEM_READ, @intFromPtr(&req), 0)) {
+        .ok => |got| {
+            const n = @min(got, len);
+            lua.lua_pushlstring(L, buf.ptr, n);
+            return 1;
+        },
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    }
+}
+
+/// Kernel.writeMem(addr, data, [opts]) -> writtenBytes | (nil, err)
+fn l_write_mem(L: ?*lua.lua_State) callconv(.c) c_int {
+    const addr = helpers.checkAddr(L, 1) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid memory address");
+        return 2;
+    };
+    if (addr < 0x1000) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid memory address");
+        return 2;
+    }
+
+    const bv = helpers.tryBytes(L, 2, std.heap.c_allocator) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "data must be a bytes string, Java byte[], or ByteBuffer");
+        return 2;
+    };
+    defer bv.deinit(std.heap.c_allocator);
+
+    if (bv.data.len == 0 or bv.data.len > MEM_MAX_LEN) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "data length must be between 1 and 262144");
+        return 2;
+    }
+
+    var target_pid: i32 = 0;
+    var force_cow: bool = true;
+    if (lua.lua_istable(L, 3)) {
+        lua.lua_getfield(L, 3, "pid");
+        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
+            const p = lua.lua_tointeger(L, -1);
+            if (p < 0 or p > std.math.maxInt(i32)) {
+                lua.lua_pop(L, 1);
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, "invalid pid");
+                return 2;
+            }
+            target_pid = @intCast(p);
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, 3, "force");
+        if (!lua.lua_isnil(L, -1)) {
+            force_cow = lua.lua_toboolean(L, -1) != 0;
+        }
+        lua.lua_pop(L, 1);
+    }
+
+    const req = MemReq{
+        .pid = target_pid,
+        .flags = if (force_cow) MEM_FLAG_FORCE else 0,
+        .addr = @intCast(addr),
+        .buf = @intFromPtr(bv.data.ptr),
+        .len = @intCast(bv.data.len),
+    };
+    switch (callBridgePrctlRaw(CMD_MEM_WRITE, @intFromPtr(&req), 0)) {
+        .ok => |written| {
+            lua.lua_pushinteger(L, @intCast(written));
+            return 1;
+        },
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    }
+}
+
+fn parseHwModeStr(s: []const u8) ?u32 {
+    if (std.mem.eql(u8, s, "r") or std.mem.eql(u8, s, "R")) return HW_TYPE_R;
+    if (std.mem.eql(u8, s, "w") or std.mem.eql(u8, s, "W")) return HW_TYPE_W;
+    if (std.mem.eql(u8, s, "rw") or std.mem.eql(u8, s, "RW")) return HW_TYPE_RW;
+    if (std.mem.eql(u8, s, "x") or std.mem.eql(u8, s, "X")) return HW_TYPE_X;
+    return null;
+}
+
+/// Kernel.watchHw(addr, [opts], [cb]) -> handle | (nil, err)
+fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
+    const addr = helpers.checkAddr(L, 1) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid watch address");
+        return 2;
+    };
+    if (addr < 0x1000) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid watch address");
+        return 2;
+    }
+
+    var req: HwbpReq = .{
+        .addr = @intCast(addr),
+        .bp_type = HW_TYPE_X,
+        .bp_len = 4,
+    };
+
+    var has_cb = false;
+    lua.lua_pushnil(L); // placeholder slot for callback
+    const cb_slot = lua.lua_gettop(L);
+
+    if (lua.lua_isfunction(L, 2)) {
+        has_cb = true;
+        lua.lua_pushvalue(L, 2);
+        lua.lua_replace(L, cb_slot);
+    } else if (lua.lua_istable(L, 2)) {
+        lua.lua_getfield(L, 2, "mode");
+        if (lua.lua_type(L, -1) == lua.LUA_TSTRING) {
+            var mlen: usize = 0;
+            const mptr = lua.lua_tolstring(L, -1, &mlen);
+            const mslice = if (mptr != null and mlen > 0) mptr[0..mlen] else "";
+            req.bp_type = parseHwModeStr(mslice) orelse {
+                lua.lua_pop(L, 2);
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, "mode must be 'r', 'w', 'rw', or 'x'");
+                return 2;
+            };
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, 2, "size");
+        if (lua.lua_isnil(L, -1)) {
+            lua.lua_pop(L, 1);
+            lua.lua_getfield(L, 2, "len");
+        }
+        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
+            const sz = lua.lua_tointeger(L, -1);
+            if (sz != 1 and sz != 2 and sz != 4 and sz != 8) {
+                lua.lua_pop(L, 2);
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, "size must be 1, 2, 4, or 8");
+                return 2;
+            }
+            req.bp_len = @intCast(sz);
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, 2, "tid");
+        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
+            const tid_v = lua.lua_tointeger(L, -1);
+            if (tid_v < 0 or tid_v > std.math.maxInt(i32)) {
+                lua.lua_pop(L, 2);
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, "invalid tid");
+                return 2;
+            }
+            req.tid = @intCast(tid_v);
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, 2, "once");
+        if (lua.lua_toboolean(L, -1) != 0) {
+            req.flags |= HW_FLAG_ONCE;
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, 2, "setReg");
+        if (lua.lua_istable(L, -1)) {
+            lua.lua_getfield(L, -1, "idx");
+            if (lua.lua_isnil(L, -1)) {
+                lua.lua_pop(L, 1);
+                lua.lua_getfield(L, -1, "reg");
+            }
+            if (lua.lua_type(L, -1) != lua.LUA_TNUMBER) {
+                lua.lua_pop(L, 3);
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, "setReg.idx must be register index 0..30");
+                return 2;
+            }
+            const ridx = lua.lua_tointeger(L, -1);
+            lua.lua_pop(L, 1);
+            if (ridx < 0 or ridx > 30) {
+                lua.lua_pop(L, 2);
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, "setReg.idx must be register index 0..30");
+                return 2;
+            }
+            lua.lua_getfield(L, -1, "val");
+            const rval: u64 = blk: {
+                if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
+                    const n = lua.lua_tonumber(L, -1);
+                    if (n < 0) {
+                        const i: i64 = @intFromFloat(n);
+                        break :blk @bitCast(i);
+                    }
+                    break :blk @intFromFloat(n);
+                }
+                if (helpers.checkAddr(L, -1)) |a| break :blk @intCast(a);
+                lua.lua_pop(L, 3);
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, "setReg.val must be an integer or address");
+                return 2;
+            };
+            lua.lua_pop(L, 1);
+            req.flags |= HW_FLAG_SET_REG;
+            req.set_reg_idx = @intCast(ridx);
+            req.set_reg_val = rval;
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, 2, "onHit");
+        if (lua.lua_isnil(L, -1)) {
+            lua.lua_pop(L, 1);
+            lua.lua_getfield(L, 2, "onMatch");
+        }
+        if (lua.lua_isfunction(L, -1)) {
+            has_cb = true;
+            lua.lua_replace(L, cb_slot);
+        } else {
+            lua.lua_pop(L, 1);
+        }
+    } else if (!lua.lua_isnoneornil(L, 2)) {
+        lua.lua_pop(L, 1);
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "opts must be a table or callback function");
+        return 2;
+    }
+
+    if (!has_cb and lua.lua_isfunction(L, 3)) {
+        has_cb = true;
+        lua.lua_pushvalue(L, 3);
+        lua.lua_replace(L, cb_slot);
+    }
+
+    if (req.bp_type == HW_TYPE_X and req.bp_len != 4) {
+        lua.lua_pop(L, 1);
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "execute breakpoint requires size = 4");
+        return 2;
+    }
+    if ((req.addr & @as(u64, req.bp_len - 1)) != 0) {
+        lua.lua_pop(L, 1);
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "watch address must be aligned to size");
+        return 2;
+    }
+
+    switch (callBridgePrctlRaw(CMD_HWBP_ADD, @intFromPtr(&req), 0)) {
+        .ok => |rid_raw| {
+            const rid: u32 = @intCast(rid_raw);
+            if (has_cb) {
+                if (!registerCallbackRef(L, rid, cb_slot)) {
+                    _ = callBridgePrctlRaw(CMD_HWBP_DEL, rid, 0);
+                    lua.lua_pop(L, 1);
+                    lua.lua_pushnil(L);
+                    lua.lua_pushstring(L, "callback table full (max 64)");
+                    return 2;
+                }
+            }
+            lua.lua_pop(L, 1);
+
+            lua.lua_createtable(L, 0, 8);
+            const h = lua.lua_gettop(L);
+            lua.lua_pushinteger(L, @intCast(rid));
+            lua.lua_setfield(L, h, "ruleId");
+            _ = helpers.pushPtr(L, addr);
+            lua.lua_setfield(L, h, "addr");
+            if (hwModeName(req.bp_type)) |mname| {
+                lua.lua_pushlstring(L, mname.ptr, mname.len);
+                lua.lua_setfield(L, h, "mode");
+            }
+            lua.lua_pushinteger(L, @intCast(req.bp_len));
+            lua.lua_setfield(L, h, "size");
+            lua.lua_pushboolean(L, 0);
+            lua.lua_setfield(L, h, "_unhooked");
+            lua.lua_pushcfunction(L, l_hw_watch_unhook);
+            lua.lua_setfield(L, h, "unhook");
+            lua.lua_pushcfunction(L, l_hw_watch_unhook);
+            lua.lua_setfield(L, h, "remove");
+            lua.lua_pushcfunction(L, l_rule_is_unhooked);
+            lua.lua_setfield(L, h, "isUnhooked");
+            helpers.registerSessionResource(L, "kernel_hwbp", h, "watchHw");
+            return 1;
+        },
+        .err => |msg| {
+            lua.lua_pop(L, 1);
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    }
+}
+
 /// Kernel.listRules() -> string | (nil, err)
 fn l_list_rules(L: ?*lua.lua_State) callconv(.c) c_int {
     var out_buf: [MAX_OUT_LEN]u8 = @splat(0);
@@ -1683,7 +2176,7 @@ fn l_clear(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 pub fn luaopen_kernel(L: ?*lua.lua_State) callconv(.c) c_int {
-    lua.lua_createtable(L, 0, 23);
+    lua.lua_createtable(L, 0, 26);
     const t = lua.lua_gettop(L);
 
     const Reg = struct { name: [*:0]const u8, func: lua.lua_CFunction };
@@ -1708,6 +2201,9 @@ pub fn luaopen_kernel(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "hookSyscall", .func = l_hook_syscall },
         .{ .name = "pollEvents", .func = l_poll_events },
         .{ .name = "ringStats", .func = l_ring_stats },
+        .{ .name = "readMem", .func = l_read_mem },
+        .{ .name = "writeMem", .func = l_write_mem },
+        .{ .name = "watchHw", .func = l_watch_hw },
         .{ .name = "listRules", .func = l_list_rules },
         .{ .name = "clear", .func = l_clear },
     };

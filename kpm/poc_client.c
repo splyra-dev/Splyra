@@ -22,6 +22,10 @@
 #define SPLYRA_CMD_SC_RULE_DEL     13UL
 #define SPLYRA_CMD_POLL_EVENTS     14UL
 #define SPLYRA_CMD_RING_STATS      15UL
+#define SPLYRA_CMD_MEM_READ        16UL
+#define SPLYRA_CMD_MEM_WRITE       17UL
+#define SPLYRA_CMD_HWBP_ADD        18UL
+#define SPLYRA_CMD_HWBP_DEL        19UL
 
 #define SPLYRA_CMD_ADMIN_STATUS    0x100UL
 #define SPLYRA_CMD_ADMIN_GRANT     0x101UL
@@ -75,6 +79,59 @@ struct splyra_ring_stats {
     uint32_t capacity;
 };
 
+struct splyra_mem_req {
+    int32_t pid;
+    uint32_t flags;
+    uint64_t addr;
+    uint64_t buf;
+    uint64_t len;
+};
+
+struct splyra_hwbp_req {
+    uint64_t addr;
+    uint32_t bp_type;
+    uint32_t bp_len;
+    int32_t tid;
+    uint32_t flags;
+    int32_t set_reg_idx;
+    uint32_t _pad;
+    uint64_t set_reg_val;
+};
+
+static uint32_t parse_hw_mode(const char *s)
+{
+    if (strcmp(s, "r") == 0)
+        return 1U;
+    if (strcmp(s, "w") == 0)
+        return 2U;
+    if (strcmp(s, "rw") == 0)
+        return 3U;
+    if (strcmp(s, "x") == 0)
+        return 4U;
+    return 0U;
+}
+
+static int parse_hex_bytes(const char *hex, uint8_t *out, size_t cap)
+{
+    size_t n = 0;
+    while (*hex) {
+        char a = hex[0];
+        char b = hex[1];
+        unsigned int hi, lo;
+        if (a == ' ' || a == '\t') {
+            hex++;
+            continue;
+        }
+        if (!b || sscanf(hex, "%1x%1x", &hi, &lo) != 2)
+            return -1;
+        if (n >= cap)
+            return -1;
+        out[n++] = (uint8_t)((hi << 4) | lo);
+        hex += 2;
+    }
+    return (n > 0) ? (int)n : -1;
+}
+
 static void usage(const char *prog)
 {
     fprintf(stderr,
@@ -94,15 +151,20 @@ static void usage(const char *prog)
             "  %s <hex_token> sc-del <rule_id>\n"
             "  %s <hex_token> poll [max_count]\n"
             "  %s <hex_token> ring-stats\n"
+            "  %s <hex_token> mem-read <pid> <hex_addr> <len>     (pid=0 reads poc_client itself; target needs pid)\n"
+            "  %s <hex_token> mem-write <pid> <hex_addr> <hex_bytes> (pid=0 writes poc_client itself; target needs pid)\n"
+            "  %s <hex_token> hwbp-add <tid> <r|w|rw|x> <len> <hex_addr> [once]\n"
+            "  %s <hex_token> hwbp-del <rule_id>\n"
             "  %s <hex_token> list\n"
             "  %s <hex_token> clear\n"
             "  %s admin-status\n"
             "  %s admin-grant <uid> [hex_token]\n"
             "  %s admin-revoke <uid>\n"
-            "  %s admin-clear\n",
+            "  %s admin-clear\n"
+            "Note: data-plane commands must run as target UID (e.g. `su <uid> -c ...`).\n",
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
-            prog);
+            prog, prog, prog, prog, prog);
 }
 
 static unsigned long parse_policy_bit(const char *name)
@@ -130,8 +192,12 @@ int main(int argc, char **argv)
     struct splyra_sc_rule_req sc_req;
     struct splyra_event events[16];
     struct splyra_ring_stats rstats;
+    struct splyra_mem_req mem_req;
+    struct splyra_hwbp_req hwbp_req;
+    uint8_t mem_buf[4096];
     int is_poll = 0;
     int is_ring_stats = 0;
+    int is_mem_read = 0;
     long rc;
 
     if (argc < 2) {
@@ -144,6 +210,9 @@ int main(int argc, char **argv)
     memset(&sc_req, 0, sizeof(sc_req));
     memset(events, 0, sizeof(events));
     memset(&rstats, 0, sizeof(rstats));
+    memset(&mem_req, 0, sizeof(mem_req));
+    memset(&hwbp_req, 0, sizeof(hwbp_req));
+    memset(mem_buf, 0, sizeof(mem_buf));
 
     if (strcmp(argv[1], "admin-status") == 0) {
         op = argv[1];
@@ -312,6 +381,67 @@ int main(int argc, char **argv)
             is_ring_stats = 1;
             cmd = SPLYRA_CMD_RING_STATS;
             arg4 = (unsigned long)&rstats;
+        } else if (strcmp(op, "mem-read") == 0) {
+            uint64_t mlen;
+            if (argc < 6) {
+                usage(argv[0]);
+                return 2;
+            }
+            mlen = strtoull(argv[5], NULL, 0);
+            if (mlen == 0 || mlen > sizeof(mem_buf)) {
+                fprintf(stderr, "len must be 1..%zu\n", sizeof(mem_buf));
+                return 2;
+            }
+            mem_req.pid = (int32_t)strtol(argv[3], NULL, 10);
+            mem_req.flags = 1U;
+            mem_req.addr = strtoull(argv[4], NULL, 16);
+            mem_req.buf = (uint64_t)(uintptr_t)mem_buf;
+            mem_req.len = mlen;
+            is_mem_read = 1;
+            cmd = SPLYRA_CMD_MEM_READ;
+            arg3 = (unsigned long)&mem_req;
+        } else if (strcmp(op, "mem-write") == 0) {
+            int nbytes;
+            if (argc < 6) {
+                usage(argv[0]);
+                return 2;
+            }
+            nbytes = parse_hex_bytes(argv[5], mem_buf, sizeof(mem_buf));
+            if (nbytes <= 0) {
+                fprintf(stderr, "invalid hex_bytes\n");
+                return 2;
+            }
+            mem_req.pid = (int32_t)strtol(argv[3], NULL, 10);
+            mem_req.flags = 1U;
+            mem_req.addr = strtoull(argv[4], NULL, 16);
+            mem_req.buf = (uint64_t)(uintptr_t)mem_buf;
+            mem_req.len = (uint64_t)nbytes;
+            cmd = SPLYRA_CMD_MEM_WRITE;
+            arg3 = (unsigned long)&mem_req;
+        } else if (strcmp(op, "hwbp-add") == 0) {
+            if (argc < 7) {
+                usage(argv[0]);
+                return 2;
+            }
+            hwbp_req.tid = (int32_t)strtol(argv[3], NULL, 10);
+            hwbp_req.bp_type = parse_hw_mode(argv[4]);
+            hwbp_req.bp_len = (uint32_t)strtoul(argv[5], NULL, 10);
+            hwbp_req.addr = strtoull(argv[6], NULL, 16);
+            hwbp_req.flags = (argc >= 8 && strcmp(argv[7], "once") == 0) ? 1U : 0U;
+            hwbp_req.set_reg_idx = -1;
+            if (hwbp_req.bp_type == 0) {
+                usage(argv[0]);
+                return 2;
+            }
+            cmd = SPLYRA_CMD_HWBP_ADD;
+            arg3 = (unsigned long)&hwbp_req;
+        } else if (strcmp(op, "hwbp-del") == 0) {
+            if (argc < 4) {
+                usage(argv[0]);
+                return 2;
+            }
+            cmd = SPLYRA_CMD_HWBP_DEL;
+            arg3 = strtoul(argv[3], NULL, 10);
         } else if (strcmp(op, "list") == 0) {
             cmd = SPLYRA_CMD_LIST;
             arg4 = (unsigned long)out_buf;
@@ -358,6 +488,15 @@ int main(int argc, char **argv)
                (unsigned long long)rstats.dropped,
                rstats.pending,
                rstats.capacity);
+        return 0;
+    }
+    if (is_mem_read) {
+        long i;
+        printf("\n");
+        for (i = 0; i < rc && i < (long)sizeof(mem_buf); i++) {
+            printf("%02x", mem_buf[i]);
+        }
+        printf("\n");
         return 0;
     }
     if (out_buf[0] != '\0') {

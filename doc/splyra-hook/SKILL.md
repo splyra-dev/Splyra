@@ -311,6 +311,13 @@ if Kernel.isAvailable() then
 
     -- 3) 轮询与 RingBuffer 状态监控
     local st = Kernel.ringStats()   -- { dropped, pending, capacity = 64 }
+
+    -- 4) 无痕页表内存读写（COW 写 .text 保持 r-xp）与 ARM64 硬件断点（零字节改写）
+    local raw = Kernel.readMem(fnPtr, 16)
+    Kernel.writeMem(fnPtr, "\x20\x00\x80\x52\xc0\x03\x5f\xd6")
+    local hw = Kernel.watchHw(fnPtr, { mode = "x", once = true, setReg = { idx = 0, val = 1 } }, function(ev)
+        Log.i("[HWBP]", tostring(ev.pc), "lr=", tostring(ev.lr), "x0=", ev.args[1])
+    end)
 end
 ```
 
