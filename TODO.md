@@ -24,6 +24,7 @@
 - [x] Phase 5A（v0.7.0）：实战反检测与无痕修改能力补齐（`Kernel.diag()` 硬件槽位与 32 条诊断环形日志、`Kernel.hideFd` 与 `redirectPath` 联动 `readlinkat("/proc/*/fd/*")` 原始路径还原、`Kernel.spoofUname`、基于 `FOLL_FORCE` COW 的 `Kernel.patchBytes`/`patchHex`/`nop`/`retBool`/`retInt`、`Kernel.scanMem` 支持 `---p` 保护段扫描）
 - [ ] Phase 5B（Batch 3 规划）：Kernel 与 Dart/Blutter 进阶能力
   - [x] Lua `Kernel.*` 规则全 UID 作用域（`{ scope = "uid" }` / `{ allUid = true }`）
+  - [x] `Native.attach` ARM64 全寄存器现场保存 + `ctx:reg`/`setReg`/`regs`（兼容 Dart AOT / Blutter `x15`/`x22`/`x26`/`x27`/`x28`）
   - [ ] 内核态系统属性伪装（`Kernel.spoofProps` / `ro.*` `__system_property_*` 或属性映射拦截）
   - [ ] 内核态网络/Socket 监控与重定向（`Kernel.traceNet` / `Kernel.redirectConnect`：`socket`/`connect`/`sendto`/`recvfrom`）
   - [ ] `Kernel.watchHw` 动态线程发现与新线程自动同步挂载（扩展至线程克隆路径）

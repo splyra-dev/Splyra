@@ -940,7 +940,7 @@ fn checkAttachRetval(L: ?*lua.lua_State) ?*AttachRetvalUd {
 }
 
 fn retvalCurrent(ud: *const AttachRetvalUd) usize {
-    return if (ud.frame) |f| f.ret[0] else ud.snapshot;
+    return if (ud.frame) |f| attach_trampoline.readLeaveRet0(f) else ud.snapshot;
 }
 
 fn l_attach_args_index(L: ?*lua.lua_State) callconv(.c) c_int {
@@ -1115,7 +1115,7 @@ fn l_retval_replace(L: ?*lua.lua_State) callconv(.c) c_int {
     const ud = checkAttachRetval(L) orelse return 0;
     const frame = ud.frame orelse return lua.luaL_error(L, "AttachRetval expired outside onLeave");
     const new_val = valueToUsize(L, 2);
-    frame.ret[0] = new_val;
+    attach_trampoline.writeLeaveRet0(frame, new_val);
     ud.snapshot = new_val;
     return 0;
 }
@@ -1252,11 +1252,147 @@ const AttachControl = struct {
     skip_ret: *usize,
 };
 
+const AttachLeaveControl = struct {
+    active: bool = true,
+    frame: *attach_trampoline.LeaveFrame,
+};
+
 fn getAttachControl(L: ?*lua.lua_State) ?*AttachControl {
     const raw = lua.lua_touserdata(L, lua.lua_upvalueindex(1)) orelse return null;
     const ctrl: *AttachControl = @ptrCast(@alignCast(raw));
     if (!ctrl.active) return null;
     return ctrl;
+}
+
+fn getAttachLeaveControl(L: ?*lua.lua_State) ?*AttachLeaveControl {
+    const raw = lua.lua_touserdata(L, lua.lua_upvalueindex(1)) orelse return null;
+    const ctrl: *AttachLeaveControl = @ptrCast(@alignCast(raw));
+    if (!ctrl.active) return null;
+    return ctrl;
+}
+
+fn parseAttachRegArg(L: ?*lua.lua_State, idx: c_int) ?usize {
+    const t = lua.lua_type(L, idx);
+    if (t == lua.LUA_TNUMBER) {
+        const v = lua.lua_tointeger(L, idx);
+        if (v >= 0 and v <= 31) return @intCast(v);
+        return null;
+    }
+    if (t == lua.LUA_TSTRING) {
+        var len: usize = 0;
+        const ptr = lua.lua_tolstring(L, idx, &len);
+        if (ptr != null and len > 0) {
+            return attach_trampoline.parseRegName(ptr[0..len]);
+        }
+    }
+    return null;
+}
+
+fn pushAttachRegsTable(L: ?*lua.lua_State, frame: anytype, comptime is_leave: bool) c_int {
+    lua.lua_createtable(L, 0, 34);
+    const tbl = lua.lua_gettop(L);
+    const reg_names = [_][*:0]const u8{
+        "x0",  "x1",  "x2",  "x3",  "x4",  "x5",  "x6",  "x7",
+        "x8",  "x9",  "x10", "x11", "x12", "x13", "x14", "x15",
+        "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23",
+        "x24", "x25", "x26", "x27", "x28", "x29", "x30",
+    };
+    for (reg_names, 0..) |rname, i| {
+        const val_opt = if (is_leave) attach_trampoline.readLeaveReg(frame, i) else attach_trampoline.readReg(frame, i);
+        if (val_opt) |val| {
+            _ = helpers.pushPtrRaw(L, val);
+            lua.lua_setfield(L, tbl, rname);
+        }
+    }
+    if (if (is_leave) attach_trampoline.readLeaveReg(frame, 31) else attach_trampoline.readReg(frame, 31)) |sp_val| {
+        _ = helpers.pushPtrRaw(L, sp_val);
+        lua.lua_setfield(L, tbl, "sp");
+    }
+    if (if (is_leave) attach_trampoline.readLeaveReg(frame, 29) else attach_trampoline.readReg(frame, 29)) |fp_val| {
+        _ = helpers.pushPtrRaw(L, fp_val);
+        lua.lua_setfield(L, tbl, "fp");
+    }
+    if (if (is_leave) attach_trampoline.readLeaveReg(frame, 30) else attach_trampoline.readReg(frame, 30)) |lr_val| {
+        _ = helpers.pushPtrRaw(L, lr_val);
+        lua.lua_setfield(L, tbl, "lr");
+    }
+    return 1;
+}
+
+fn l_attach_ctx_reg_enter(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ctrl = getAttachControl(L) orelse {
+        return lua.luaL_error(L, "ctx:reg() is only valid inside onEnter/onLeave");
+    };
+    const arg_idx: c_int = if (lua.lua_istable(L, 1)) 2 else 1;
+    const ridx = parseAttachRegArg(L, arg_idx) orelse {
+        lua.lua_pushnil(L);
+        return 1;
+    };
+    const val = attach_trampoline.readReg(ctrl.frame, ridx) orelse {
+        lua.lua_pushnil(L);
+        return 1;
+    };
+    return helpers.pushPtrRaw(L, val);
+}
+
+fn l_attach_ctx_set_reg_enter(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ctrl = getAttachControl(L) orelse {
+        return lua.luaL_error(L, "ctx:setReg() is only valid inside onEnter/onLeave");
+    };
+    const arg_idx: c_int = if (lua.lua_istable(L, 1)) 2 else 1;
+    const ridx = parseAttachRegArg(L, arg_idx) orelse {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    const val = valueToUsize(L, arg_idx + 1);
+    const ok = attach_trampoline.writeReg(ctrl.frame, ridx, val);
+    lua.lua_pushboolean(L, if (ok) 1 else 0);
+    return 1;
+}
+
+fn l_attach_ctx_regs_enter(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ctrl = getAttachControl(L) orelse {
+        return lua.luaL_error(L, "ctx:regs() is only valid inside onEnter/onLeave");
+    };
+    return pushAttachRegsTable(L, ctrl.frame, false);
+}
+
+fn l_attach_ctx_reg_leave(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ctrl = getAttachLeaveControl(L) orelse {
+        return lua.luaL_error(L, "ctx:reg() is only valid inside onEnter/onLeave");
+    };
+    const arg_idx: c_int = if (lua.lua_istable(L, 1)) 2 else 1;
+    const ridx = parseAttachRegArg(L, arg_idx) orelse {
+        lua.lua_pushnil(L);
+        return 1;
+    };
+    const val = attach_trampoline.readLeaveReg(ctrl.frame, ridx) orelse {
+        lua.lua_pushnil(L);
+        return 1;
+    };
+    return helpers.pushPtrRaw(L, val);
+}
+
+fn l_attach_ctx_set_reg_leave(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ctrl = getAttachLeaveControl(L) orelse {
+        return lua.luaL_error(L, "ctx:setReg() is only valid inside onEnter/onLeave");
+    };
+    const arg_idx: c_int = if (lua.lua_istable(L, 1)) 2 else 1;
+    const ridx = parseAttachRegArg(L, arg_idx) orelse {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    const val = valueToUsize(L, arg_idx + 1);
+    const ok = attach_trampoline.writeLeaveReg(ctrl.frame, ridx, val);
+    lua.lua_pushboolean(L, if (ok) 1 else 0);
+    return 1;
+}
+
+fn l_attach_ctx_regs_leave(L: ?*lua.lua_State) callconv(.c) c_int {
+    const ctrl = getAttachLeaveControl(L) orelse {
+        return lua.luaL_error(L, "ctx:regs() is only valid inside onEnter/onLeave");
+    };
+    return pushAttachRegsTable(L, ctrl.frame, true);
 }
 
 fn l_attach_ctx_skip(L: ?*lua.lua_State) callconv(.c) c_int {
@@ -1282,7 +1418,11 @@ fn l_attach_ctx_backtrace(L: ?*lua.lua_State) callconv(.c) c_int {
     else
         16;
     var pcs: [64]usize = undefined;
-    const count = helpers.walkFramePointerBacktrace(ctrl.frame.orig_lr, ctrl.frame.orig_fp, pcs[0..req]);
+    const count = helpers.walkFramePointerBacktrace(
+        attach_trampoline.getOrigLr(ctrl.frame),
+        attach_trampoline.getOrigFp(ctrl.frame),
+        pcs[0..req],
+    );
     return helpers.pushBacktraceTable(L, pcs[0..count]);
 }
 
@@ -1303,17 +1443,17 @@ fn onAttachEnterLua(
 
     // 无论是否有 onEnter，若后续需要 onLeave 先准备好单次调用上下文 ctx
     if (has_leave) {
-        lua.lua_createtable(L, 0, 6);
+        lua.lua_createtable(L, 0, 8);
         lua.lua_pushvalue(L, -1);
         out_inv_ctx_ref.* = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
     } else {
-        lua.lua_createtable(L, 0, 4);
+        lua.lua_createtable(L, 0, 6);
     }
     const inv_ctx_idx = lua.lua_gettop(L);
 
     if (!has_enter) return;
 
-    _ = helpers.pushPtrRaw(L, frame.orig_lr);
+    _ = helpers.pushPtrRaw(L, attach_trampoline.getOrigLr(frame));
     lua.lua_setfield(L, inv_ctx_idx, "returnAddress");
 
     var ctrl = AttachControl{
@@ -1331,6 +1471,18 @@ fn onAttachEnterLua(
     lua.lua_pushlightuserdata(L, &ctrl);
     lua.lua_pushcclosure(L, l_attach_ctx_backtrace, 1);
     lua.lua_setfield(L, inv_ctx_idx, "backtrace");
+
+    lua.lua_pushlightuserdata(L, &ctrl);
+    lua.lua_pushcclosure(L, l_attach_ctx_reg_enter, 1);
+    lua.lua_setfield(L, inv_ctx_idx, "reg");
+
+    lua.lua_pushlightuserdata(L, &ctrl);
+    lua.lua_pushcclosure(L, l_attach_ctx_set_reg_enter, 1);
+    lua.lua_setfield(L, inv_ctx_idx, "setReg");
+
+    lua.lua_pushlightuserdata(L, &ctrl);
+    lua.lua_pushcclosure(L, l_attach_ctx_regs_enter, 1);
+    lua.lua_setfield(L, inv_ctx_idx, "regs");
 
     lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, slot_ctx_ref);
     lua.lua_rawgeti(L, -1, 1); // slot_ctx[1] = onEnter
@@ -1375,7 +1527,7 @@ fn onAttachLeaveLua(
     const ret_ud: *AttachRetvalUd = @ptrCast(@alignCast(raw_ud));
     ret_ud.* = .{
         .frame = frame,
-        .snapshot = frame.ret[0],
+        .snapshot = attach_trampoline.readLeaveRet0(frame),
         .f32_snap = attach_trampoline.readFloatReturn(frame),
         .f64_snap = attach_trampoline.readDoubleReturn(frame),
     };
@@ -1387,8 +1539,27 @@ fn onAttachLeaveLua(
     if (inv_ctx_ref != lua.LUA_NOREF) {
         lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, inv_ctx_ref);
     } else {
-        lua.lua_createtable(L, 0, 0);
+        lua.lua_createtable(L, 0, 4);
     }
+    const inv_ctx_idx = lua.lua_gettop(L);
+
+    var leave_ctrl = AttachLeaveControl{
+        .active = true,
+        .frame = frame,
+    };
+    defer leave_ctrl.active = false;
+
+    lua.lua_pushlightuserdata(L, &leave_ctrl);
+    lua.lua_pushcclosure(L, l_attach_ctx_reg_leave, 1);
+    lua.lua_setfield(L, inv_ctx_idx, "reg");
+
+    lua.lua_pushlightuserdata(L, &leave_ctrl);
+    lua.lua_pushcclosure(L, l_attach_ctx_set_reg_leave, 1);
+    lua.lua_setfield(L, inv_ctx_idx, "setReg");
+
+    lua.lua_pushlightuserdata(L, &leave_ctrl);
+    lua.lua_pushcclosure(L, l_attach_ctx_regs_leave, 1);
+    lua.lua_setfield(L, inv_ctx_idx, "regs");
 
     if (lua.lua_pcall(L, 2, 0, 0) != lua.LUA_OK) {
         var err_len: usize = 0;

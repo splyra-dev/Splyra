@@ -223,11 +223,12 @@ Native.symbol("libc.so", "strcmp"):hook("int (*)(const char*, const char*)", fun
     return orig(a, b)
 end)
 
--- 无签名 hook（Frida 风格）
+-- 无签名 hook（Frida 风格；ARM64 全寄存器保全，可用于 Flutter/Dart AOT & Blutter）
 Native.attach("libc.so", "strcmp", {
-    onEnter = function(args, ctx) ctx.s1 = args:cstr(0) end,
+    onEnter = function(args, ctx) ctx.s1 = args:cstr(0); ctx.sp = ctx:reg("x15") end,
     onLeave = function(retval, ctx) retval:replace(0) end,
 })
+-- Blutter 常用别名：ctx:reg("dart_sp"|"null"|"thr"|"pp"|"heap") / ctx:setReg(reg, v) / ctx:regs()
 
 Native.gotHook("libtarget.so", "strlen", sig, fake)   -- 只改 .got
 Native.hooks()                                        -- 枚举活跃 hook

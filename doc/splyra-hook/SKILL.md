@@ -3,7 +3,7 @@ name: splyra-hook
 description: Use this skill when writing or debugging Lua scripts for Splyra, an LSPosed-based Android dynamic hook framework driven by `./splyra` CLI over adb. Covers script lifecycle, Java/Native/Il2Cpp/Dex hook APIs, real-device test workflow, and log reading. Trigger when the user asks to hook an Android app method, dump dex members, patch native code, or run/test a `.lua` script on a connected device.
 metadata:
   author: splyra
-  version: 1.4.0
+  version: 1.5.0
   keywords:
   - Android
   - LSPosed
@@ -118,7 +118,7 @@ find /tmp/t_out/sources/com/example -name "*.java"
 |---|---|---|
 | Java 方法拦截/改返回值 | `Java.use(cls).method:hook(fn)` / `:replaceReturn(v)` | §8 |
 | 要精准锁定重载/混淆名 | `Java.use(cls):findMethod({...})` 系列 | §8.6 |
-| so 里的 native 函数 | `Native.symbol(mod, name):hook(...)` / `Native.attach` | §4 |
+| so 里的 native / Dart AOT 函数 | `Native.symbol(mod, name):hook(...)` / `Native.attach`（Flutter 请走 `attach`） | §4 |
 | Unity 游戏 | `Il2Cpp.perform(fn)` + `Il2Cpp.class(...)` / `Il2Cpp.image(...):class(...)` | §7 |
 | Dex 会话 / 版本感知缓存 | `Dex.with(fn)` / `Dex.cached(...)` | §10 |
 | 逆向自省与 Smali 反汇编 | `:info()`/`:summary()`/`:xrefs()`/`:smali()`/`:snippet()` | §10 |
@@ -270,6 +270,29 @@ h:count(); h:unhook()
 
 > Protobuf 的 bytes 字段会尝试识别 UTF-8 文本或严格递归的嵌套消息；`decodeRaw` 的 `asMap=true` 可返回去重键表。
 > `dumpModule` 写文件一定要写到**应用私有目录**（`/data/data/<pkg>/files/`），`/data/local/tmp` 属于沙箱外会报 `failed to open file`。
+
+### Flutter / Dart AOT（Blutter）Hook
+
+Hook Flutter `libapp.so` 的 Dart AOT 函数时**务必使用 `Native.attach`**，不要用 `Native.hook`：
+- **为什么不能用 `Native.hook`**：Dart AOT 在 ARM64 下复用非常规寄存器（`x15` = Dart SP、`x22` = NULL、`x26` = THR、`x27` = PP 对象池、`x28` = `HEAP_BASE`），在 `Native.hook` 回调里调 `orig()` 时 LuaJIT VM 正占用 `x19..x28`，会破坏 Dart 现场并崩溃。
+- **全寄存器保全 + 栈展开清理**：ARM64 `Native.attach` 会完整保存并恢复 `x0..x15`、`x18..x29`、`q0..q7`，且当 Dart/C++ 抛异常发生栈展开时自动清理过期的 `onLeave` 返回帧。
+- **寄存器读取与 `onLoad` 去重**：`onEnter` / `onLeave` 均可调用 `ctx:reg("dart_sp"|"null"|"thr"|"pp"|"heap")`、`ctx:setReg(...)`、`ctx:regs()`；`Native.onLoad("libapp.so", ...)` 可能触发多次，挂钩前务必加布尔标志去重避免重复 attach 报错。
+
+```lua
+local Native = require("Native")
+local hooked = false
+
+Native.onLoad("libapp.so", function(mod)
+    if hooked then return end
+    hooked = true
+    local target = mod.base + 0x123456 -- Blutter 产出的函数偏移
+    Native.attach(target, {
+        onEnter = function(args, ctx)
+            Log.i("[Dart]", "sp=", tostring(ctx:reg("dart_sp")), "pp=", tostring(ctx:reg("pp")), "heap=", tostring(ctx:reg("heap")))
+        end,
+    })
+end)
+```
 
 ### 屏幕上直接拾取控件：Ui Inspector
 
@@ -596,6 +619,7 @@ end
 | `Kernel.isAvailable()` 返回 `false` | 设备未加载 `splyra_bridge.kpm`、Splyra 未开启 Root 模式，或 Token 未完成自动下发 | 在 APatch 加载对应 KPM、Splyra 设置页开启 Root，并重推或 `scripts resume` 重新签发 Token；或用 `Kernel.setToken(...)` 手动注入 |
 | `Kernel.pollEvents()` 报错或返回 `nil, err` | 传入非整数或超出 `1..64` 范围的 `maxCount` | 省略 / 传 `nil`（默认 64），或传入 `1..64` 的正整数；用 `Kernel.ringStats()` 看积压与丢包 |
 | `Kernel.*` 规则在 Termux 子进程 / 多进程 App 中不生效 | 规则默认 `scope = "process"` 仅匹配注册时的 TGID | 传 `{ scope = "uid" }` 或 `{ allUid = true }` 对同 UID 全进程生效；清理用 `h:unhook()` 或 `Kernel.clear({ allUid = true })` |
+| Flutter `libapp.so` 用 `Native.hook` 崩溃（`x15`/`x28` 异常）或 `onLoad` 重复 hook 报错 | Dart AOT 使用非标准寄存器（`x15`=SP、`x28`=HEAP），`Native.hook` 调 `orig()` 会与 LuaJIT VM 寄存器冲突；`onLoad` 可能多次回调 | 改用 `Native.attach`（ARM64 全寄存器保全）配合 `ctx:reg("dart_sp"\|"pp"\|"heap")`，并在 `onLoad` 内加布尔标志去重 |
 | Logcat 里日志被截断 | logcat 单条约 940 B 上限 | 用 `./splyra logs show -p <pkg>` 看完整原文 |
 
 ## 参考

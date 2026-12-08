@@ -341,6 +341,25 @@ Splyra 全端（`Native` 的 `hook`/`attach`/`gotHook`、`Il2Cpp` 的 `mock`/`ho
   - `ctx.returnAddress`：调用者返回地址 `Ptr`
   - `ctx:backtrace([max=16])`（仅 `onEnter` 内有效）：基于调用者 `LR + FP` 回溯完整调用链
   - `ctx:skip([retval=0])`（仅 `onEnter` 内有效）：跳过原函数执行并直接以指定值返回（若同时定义了 `onLeave`，会先走 `onLeave`）
+  - `ctx:reg(idxOrName) -> Ptr | nil`（`ARM64` 在 `onEnter` 与 `onLeave` 均可用）：读取任意通用寄存器（`0..31`、`"x0"`..`"x30"`、`"sp"`/`"fp"`/`"lr"`，以及 Dart AOT / Blutter 别名 `"dart_sp"`=`x15`、`"null"`=`x22`、`"thr"`=`x26`、`"pp"`=`x27`、`"heap"`=`x28`）
+  - `ctx:setReg(idxOrName, val) -> boolean`：改写通用寄存器（禁止写入 `x16`/`x17`/`sp`，`onLeave` 另保留 `x30`）
+  - `ctx:regs() -> table<string, Ptr>`：返回全部 ARM64 寄存器快照 `{ x0..x30, sp, fp, lr }`
+  - **Dart AOT / Blutter 支持说明**：ARM64 `Native.attach` 已完整保全/恢复 `x0..x15`、`x18..x29`、`q0..q7`（避免 `x15` Dart SP 与 `x22`/`x26`/`x27`/`x28` 被破坏），并在栈展开（如抛异常）时自动清理过期 `onLeave` 返回帧。Hook Flutter `libapp.so` 函数请统一使用 `Native.attach` 而非 `Native.hook`（`Native.hook` 在调用 `orig()` 时会受 LuaJIT VM 占用 `x19..x28` 影响）。
+
+```lua
+-- Flutter / Dart AOT (Blutter) 示例：读取 Dart 栈 (x15)、Object Pool (x27) 与 Heap Base (x28)
+Native.attach(dartFnAddr, {
+    onEnter = function(args, ctx)
+        local dsp  = ctx:reg("dart_sp") -- x15
+        local pp   = ctx:reg("pp")      -- x27 (Object Pool)
+        local heap = ctx:reg("heap")    -- x28 (Compressed Pointer Base)
+        Log.i("[Dart]", "x15=", tostring(dsp), "pp=", tostring(pp), "heap=", tostring(heap))
+    end,
+    onLeave = function(retval, ctx)
+        Log.i("[DartRet]", tostring(retval), "x28=", tostring(ctx:reg("x28")))
+    end
+})
+```
 - **`retval`（仅在 `onLeave` 期间有效可修改）**：
   - `retval:replace(val)`：篡改整数/指针返回值寄存器
   - `retval:replaceFloat(val)` / `retval:replaceDouble(val)`：篡改单/双精度浮点返回值寄存器（`s0`/`d0` 或 `xmm0`）

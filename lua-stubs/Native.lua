@@ -206,8 +206,28 @@ function Native.watch(addr, sizeOrOpts, cb) end
 ---@field onLeave? fun(retval: NativeAttachRetval, ctx: NativeAttachCtx)
 
 ---@class NativeAttachCtx
+---@field returnAddress NativePtr 调用者返回地址
 ---@field [string] any 供 onEnter / onLeave 之间传递状态的自由表
 NativeAttachCtx = {}
+--- 跳过原函数执行并直接以指定值返回（仅 onEnter 内有效；ARM64 下可保全 x15/x22/x26/x27/x28 等全部寄存器）
+---@param retval? any
+function NativeAttachCtx:skip(retval) end
+--- 基于调用者 LR + FP 回溯调用链（仅 onEnter 内有效）
+---@param max? integer 默认 16，上限 64
+---@return ResolvedAddr[]
+function NativeAttachCtx:backtrace(max) end
+--- 读取 ARM64 通用寄存器（支持索引 `0..31`、`"x0"`..`"x30"`、`"sp"`/`"fp"`/`"lr"` 及 Dart AOT 别名 `"dart_sp"`/`"null"`/`"thr"`/`"pp"`/`"heap"`）；onEnter 与 onLeave 均可用
+---@param idxOrName integer|string
+---@return NativePtr|nil
+function NativeAttachCtx:reg(idxOrName) end
+--- 修改 ARM64 通用寄存器（不允许写 x16/x17/sp，onLeave 另保留 x30）；onEnter 与 onLeave 均可用
+---@param idxOrName integer|string
+---@param val any
+---@return boolean ok
+function NativeAttachCtx:setReg(idxOrName, val) end
+--- 获取当前全部 ARM64 通用寄存器快照表 `{ x0..x30, sp, fp, lr }`
+---@return table<string, NativePtr>
+function NativeAttachCtx:regs() end
 
 ---@class NativeAttachArgs
 NativeAttachArgs = {}
