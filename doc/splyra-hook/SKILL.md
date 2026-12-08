@@ -85,7 +85,7 @@ end
 
 | 回调 | 时机 | 干什么 |
 |---|---|---|
-| `onNativeInit()` | 进程最早 | `Native.onLoad` / `Native.hook` / `Il2Cpp.perform` |
+| `onNativeInit()` | 进程最早 | `Kernel` 反检测/Syscall 规则注册、`Native.onLoad` / `Native.hook` / `Il2Cpp.perform` |
 | `onPackageLoaded(param)` | 默认 ClassLoader 就绪，AppComponentFactory 之前 | 脱壳、拦截壳的 ClassLoader |
 | `onPackageReady(param)` | 最终 ClassLoader 就绪（**最常用**） | Java 反射 / Hook，无需 `Java.perform` |
 | `onApplicationCreate(app)` | Application.onCreate 之后 | 拿 Context、初始化 Ui 悬浮窗 |
@@ -292,31 +292,42 @@ Ui.InspectorButton("拾取控件")
 
 设备通过 APatch 加载 `splyra_bridge.kpm` 且 Splyra 开启 Root 模式时，可通过 `require("Kernel")` 在 Linux 内核系统调用层拦截或伪装加固应用的内联 `svc #0` 调用：
 
+- **时机与搭配**：反检测与 Syscall 规则建议放脚本顶层或 `onNativeInit()` 越早生效；`readMem` / `writeMem` / `watchHw` 需放在 `Native.onLoad("libxxx.so", ...)` 拿到符号地址后调用；可与 `Native` / `Java` / `Ui.HookSwitch` 无缝配合。
+- **并发与上限**：支持多应用同时运行（最多 **16** 个 UID 会话、**8** 个并发事件环 × 512 条、`64` hide、`32` redirect、`32` maps、`64` syscall 规则、`16` hwbp 槽位）。
+- **独立打包降级**：Standalone APK 默认不注入 Token，`Kernel.isAvailable()` 返回 `false`、其余接口返回 `nil, err`（不抛异常）；务必先判断 `if Kernel.isAvailable() then`，切勿直接 `assert`。
+
 ```lua
 local Kernel = require("Kernel")
+local Native = require("Native")
 
-if Kernel.isAvailable() then
-    -- 1) 反检测与反反调试组合（默认随进程退出 / Splyra.reset() 自动回收）
+function onNativeInit()
+    if not Kernel.isAvailable() then return end
+
+    -- 1) 反检测与反反调试组合（越早注册越好，默认随进程退出 / Splyra.reset() 自动回收，均返回 HookHandle）
     Kernel.hidePath("frida")
     Kernel.hideMaps({ "frida", "lsposed", "libsplyra" })
     Kernel.hideTracerPid(true)
     Kernel.blockPtrace(true)
     Kernel.blockSelfKill(true)
 
-    -- 2) 同一 syscall 支持多条规则叠加，matchVal 支持 AT_FDCWD (-100) 等 32 位负参数
+    -- 2) 同一 syscall 支持多条规则叠加，matchVal 支持 AT_FDCWD (-100)，ev.pc 可直接传入 Native.resolve
     Kernel.traceSyscall("openat", function(ev)
-        Log.i("[SC]", ev.name or ev.nr, ev.str, "ret=", ev.ret)
+        Log.i("[SC]", ev.name or ev.nr, ev.str, "pc=", tostring(ev.pc), "ret=", ev.ret)
     end, { matchArg = 0, matchVal = -100 })
     Kernel.hookSyscall("openat", { match = "su", skip = true, ret = -2 })
 
     -- 3) 轮询与 RingBuffer 状态监控
-    local st = Kernel.ringStats()   -- { dropped, pending, capacity = 64 }
+    local st = Kernel.ringStats()   -- { dropped, pending, capacity = 512 }
 
-    -- 4) 无痕页表内存读写（COW 写 .text 保持 r-xp）与 ARM64 硬件断点（零字节改写）
-    local raw = Kernel.readMem(fnPtr, 16)
-    Kernel.writeMem(fnPtr, "\x20\x00\x80\x52\xc0\x03\x5f\xd6")
-    local hw = Kernel.watchHw(fnPtr, { mode = "x", once = true, setReg = { idx = 0, val = 1 } }, function(ev)
-        Log.i("[HWBP]", tostring(ev.pc), "lr=", tostring(ev.lr), "x0=", ev.args[1])
+    -- 4) 无痕页表内存读写（COW 写 .text 保持 r-xp）与 ARM64 硬件断点（需等 .so 加载完成）
+    Native.onLoad("libtarget.so", function(mod)
+        local fn = mod:symbol("check_sig")
+        if not fn then return end
+        local raw = Kernel.readMem(fn, 16)
+        Kernel.writeMem(fn, "\x20\x00\x80\x52\xc0\x03\x5f\xd6")
+        local hw = Kernel.watchHw(fn, { mode = "x", once = true, setRegs = { x0 = 1, pc = "lr" } }, function(ev)
+            Log.i("[HWBP]", tostring(ev.pc), "lr=", tostring(ev.lr), "x0=", ev.regs.x0)
+        end)
     end)
 end
 ```
@@ -578,7 +589,7 @@ end
 | `字节码位宽冲突 / 不兼容` | `.luac` 的 32/64 位与目标 ABI 不符 | 去掉 `--arch` 让它自动匹配，或指定 `--arch <目标位宽>` 重编 |
 | `mountMode("window")` 导致崩溃 | 早期版本重复挂载缺陷 | 升级到最新版；现在会自动剥离并回退 `"decor"` |
 | `Kernel.isAvailable()` 返回 `false` | 设备未加载 `splyra_bridge.kpm`、Splyra 未开启 Root 模式，或 Token 未完成自动下发 | 在 APatch 加载对应 KPM、Splyra 设置页开启 Root，并重推或 `scripts resume` 重新签发 Token；或用 `Kernel.setToken(...)` 手动注入 |
-| `Kernel.pollEvents()` 报错或返回 `nil, err` | 传入非整数或超出 `1..16` 范围的 `maxCount` | 省略 / 传 `nil`（默认 16），或传入 `1..16` 的正整数；用 `Kernel.ringStats()` 看积压与丢包 |
+| `Kernel.pollEvents()` 报错或返回 `nil, err` | 传入非整数或超出 `1..64` 范围的 `maxCount` | 省略 / 传 `nil`（默认 64），或传入 `1..64` 的正整数；用 `Kernel.ringStats()` 看积压与丢包 |
 | Logcat 里日志被截断 | logcat 单条约 940 B 上限 | 用 `./splyra logs show -p <pkg>` 看完整原文 |
 
 ## 参考

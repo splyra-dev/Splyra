@@ -39,6 +39,9 @@ struct task_struct_offset {
 extern struct task_struct_offset task_struct_offset;
 #endif
 
+#ifndef __NR_inotify_add_watch
+#define __NR_inotify_add_watch 27
+#endif
 #ifndef __NR_close
 #define __NR_close 57
 #endif
@@ -82,6 +85,9 @@ extern struct task_struct_offset task_struct_offset;
 #ifndef __NR_execve
 #define __NR_execve 221
 #endif
+#ifndef __NR_statx
+#define __NR_statx 291
+#endif
 #ifndef __NR_openat2
 #define __NR_openat2 437
 #endif
@@ -89,7 +95,7 @@ extern struct task_struct_offset task_struct_offset;
 #define __NR_faccessat2 439
 #endif
 
-#define SPLYRA_KPM_VER "0.5.1"
+#define SPLYRA_KPM_VER "0.6.1"
 
 #define SPLYRA_PRCTL_MAGIC         0x53504C59UL
 #define SPLYRA_CMD_PING            1UL
@@ -111,6 +117,7 @@ extern struct task_struct_offset task_struct_offset;
 #define SPLYRA_CMD_MEM_WRITE       17UL
 #define SPLYRA_CMD_HWBP_ADD        18UL
 #define SPLYRA_CMD_HWBP_DEL        19UL
+#define SPLYRA_CMD_RULE_SET_ENABLED 20UL
 
 #define SPLYRA_CMD_ADMIN_STATUS    0x100UL
 #define SPLYRA_CMD_ADMIN_GRANT     0x101UL
@@ -149,15 +156,17 @@ extern struct task_struct_offset task_struct_offset;
 
 #define SPLYRA_EV_FLAG_SKIPPED     (1U << 0)
 #define SPLYRA_EV_FLAG_HAS_RET     (1U << 1)
-#define SPLYRA_EV_STR_LEN          96
-#define SPLYRA_RING_CAP            64
+#define SPLYRA_EV_STR_LEN          256
+#define SPLYRA_RING_CAP            512
 #define MAX_SC_RULES               64
 #define MAX_EVENT_RINGS            8
 #define MAX_DYN_SYSCALL_NR         450
-#define MAX_POLL_BATCH             16
+#define MAX_POLL_BATCH             64
 
 #define SPLYRA_MEM_MAX_LEN         (256UL * 1024UL)
 #define SPLYRA_MEM_FLAG_FORCE      (1U << 0)
+#define SPLYRA_FOLL_WRITE          0x01U
+#define SPLYRA_FOLL_FORCE          0x10U
 
 #define SPLYRA_HW_TYPE_R           1U
 #define SPLYRA_HW_TYPE_W           2U
@@ -165,6 +174,10 @@ extern struct task_struct_offset task_struct_offset;
 #define SPLYRA_HW_TYPE_X           4U
 #define SPLYRA_HW_FLAG_ONCE        (1U << 0)
 #define SPLYRA_HW_FLAG_SET_REG     (1U << 1)
+#define SPLYRA_HW_MAX_REG_OPS      4
+#define SPLYRA_HW_REG_SP           31
+#define SPLYRA_HW_REG_PC           32
+#define SPLYRA_HW_REG_PC_TO_LR     33 /* regs->pc = regs->regs[30] */
 #define MAX_HW_WATCHES             16
 
 #define FD_KIND_NONE      0
@@ -250,6 +263,7 @@ struct splyra_sc_rule_req {
 
 struct splyra_sc_rule {
     int active;
+    int muted;
     uint32_t rule_id;
     uid_t uid;
     pid_t owner_tgid;
@@ -263,17 +277,27 @@ struct splyra_sc_rule {
     uint64_t hits;
 };
 
+struct splyra_user_pt_regs {
+    uint64_t regs[31];
+    uint64_t sp;
+    uint64_t pc;
+    uint64_t pstate;
+};
+
 struct splyra_event {
     uint64_t seq;
     uint64_t ts_ns;
     uint32_t rule_id;
-    uint32_t kind; /* 1 = trace, 2 = hook */
+    uint32_t kind; /* 1 = trace, 2 = hook, 3 = hwbp */
     uint32_t nr;
     uint32_t uid;
     int32_t tgid;
     int32_t tid;
     uint64_t args[6];
     int64_t ret;
+    uint64_t pc;
+    uint64_t lr;
+    uint64_t sp;
     int32_t str_arg_idx;
     uint32_t flags;
     char str[SPLYRA_EV_STR_LEN];
@@ -303,20 +327,27 @@ struct splyra_mem_req {
     uint64_t len;
 };
 
+struct splyra_hw_reg_op {
+    int32_t reg_idx;
+    uint32_t _pad;
+    uint64_t val;
+};
+
 struct splyra_hwbp_req {
     uint64_t addr;
     uint32_t bp_type;
     uint32_t bp_len;
     int32_t tid;
     uint32_t flags;
-    int32_t set_reg_idx;
+    uint32_t reg_op_cnt;
     uint32_t _pad;
-    uint64_t set_reg_val;
+    struct splyra_hw_reg_op reg_ops[SPLYRA_HW_MAX_REG_OPS];
 };
 
 struct splyra_hw_watch {
     int active;
     int muted;
+    int user_disabled;
     uint32_t rule_id;
     uid_t uid;
     pid_t owner_tgid;
@@ -325,8 +356,8 @@ struct splyra_hw_watch {
     uint32_t bp_type;
     uint32_t bp_len;
     uint32_t flags;
-    int32_t set_reg_idx;
-    uint64_t set_reg_val;
+    uint32_t reg_op_cnt;
+    struct splyra_hw_reg_op reg_ops[SPLYRA_HW_MAX_REG_OPS];
     void *bp;
     uint64_t hits;
 };
@@ -408,6 +439,8 @@ extern int g_exit_hook_installed;
 extern int g_hwbp_hook_mode; /* 0=none, 1=perf_event_output_forward, 2=perf_event_output, 3=perf_bp_event */
 extern int g_hooked_openat2;
 extern int g_hooked_faccessat2;
+extern int g_hooked_statx;
+extern int g_hooked_inotify_add_watch;
 
 static inline void bridge_lock(void)
 {
@@ -474,6 +507,8 @@ void splyra_after_openat2(hook_fargs4_t *args, void *udata);
 void splyra_before_faccessat(hook_fargs4_t *args, void *udata);
 void splyra_before_faccessat2(hook_fargs4_t *args, void *udata);
 void splyra_before_newfstatat(hook_fargs4_t *args, void *udata);
+void splyra_before_statx(hook_fargs5_t *args, void *udata);
+void splyra_before_inotify_add_watch(hook_fargs3_t *args, void *udata);
 void splyra_before_readlinkat(hook_fargs4_t *args, void *udata);
 void splyra_before_getdents64(hook_fargs3_t *args, void *udata);
 void splyra_after_getdents64(hook_fargs3_t *args, void *udata);

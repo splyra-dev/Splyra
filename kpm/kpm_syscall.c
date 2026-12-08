@@ -32,16 +32,49 @@ static int arg_value_matches(uint64_t actual, uint64_t expected)
     return 0;
 }
 
-static void read_user_str_arg(uint64_t ptr_val, char dst[SPLYRA_EV_STR_LEN])
+static __attribute__((noinline)) void read_user_str_arg(uint64_t ptr_val, char dst[SPLYRA_EV_STR_LEN])
 {
     const char __user *ustr = (const char __user *)ptr_val;
+    char tmp[512];
     dst[0] = '\0';
     if (ustr) {
-        long n = compat_strncpy_from_user(dst, ustr, SPLYRA_EV_STR_LEN - 1);
-        if (n < 0)
+        long n = compat_strncpy_from_user(tmp, ustr, sizeof(tmp) - 1);
+        if (n < 0) {
             dst[0] = '\0';
-        else
-            dst[SPLYRA_EV_STR_LEN - 1] = '\0';
+        } else {
+            size_t len;
+            tmp[sizeof(tmp) - 1] = '\0';
+            len = strlen(tmp);
+            if (len < SPLYRA_EV_STR_LEN) {
+                splyra_copy_str_safe(dst, tmp, SPLYRA_EV_STR_LEN);
+            } else {
+                size_t tail_keep = SPLYRA_EV_STR_LEN - 4U;
+                dst[0] = '.';
+                dst[1] = '.';
+                dst[2] = '.';
+                splyra_copy_str_safe(dst + 3, tmp + (len - tail_keep), SPLYRA_EV_STR_LEN - 3U);
+            }
+        }
+    }
+}
+
+static void read_syscall_pt_regs(
+    hook_fargs6_t *args,
+    uint64_t *pc_out,
+    uint64_t *lr_out,
+    uint64_t *sp_out)
+{
+    *pc_out = 0;
+    *lr_out = 0;
+    *sp_out = 0;
+    if (has_syscall_wrapper) {
+        const struct splyra_user_pt_regs *uregs =
+            (const struct splyra_user_pt_regs *)(uintptr_t)((hook_fargs0_t *)args)->args[0];
+        if (uregs) {
+            *pc_out = uregs->pc;
+            *lr_out = uregs->regs[30];
+            *sp_out = uregs->sp;
+        }
     }
 }
 
@@ -112,7 +145,7 @@ void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata)
 
     bridge_lock();
     for (i = 0; i < MAX_SC_RULES; i++) {
-        if (g_sc_rules[i].active && g_sc_rules[i].uid == uid &&
+        if (g_sc_rules[i].active && !g_sc_rules[i].muted && g_sc_rules[i].uid == uid &&
             g_sc_rules[i].nr == nr &&
             (g_sc_rules[i].owner_tgid == 0 || g_sc_rules[i].owner_tgid == tgid)) {
             has_any = 1;
@@ -137,7 +170,7 @@ void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata)
     for (i = 0; i < MAX_SC_RULES; i++) {
         struct splyra_sc_rule *r = &g_sc_rules[i];
         const char *sarg = "";
-        if (!r->active || r->uid != uid || r->nr != nr ||
+        if (!r->active || r->muted || r->uid != uid || r->nr != nr ||
             (r->owner_tgid != 0 && r->owner_tgid != tgid)) {
             continue;
         }
@@ -176,6 +209,8 @@ void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata)
     }
 
     if (skip_triggered) {
+        uint64_t ev_pc = 0, ev_lr = 0, ev_sp = 0;
+        read_syscall_pt_regs(args, &ev_pc, &ev_lr, &ev_sp);
         args->skip_origin = 1;
         args->ret = (uint64_t)skip_ret;
         for (i = 0; i < MAX_SC_RULES; i++) {
@@ -196,6 +231,9 @@ void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata)
             for (k = 0; k < 6; k++)
                 ev.args[k] = raw_args[k];
             ev.ret = skip_ret;
+            ev.pc = ev_pc;
+            ev.lr = ev_lr;
+            ev.sp = ev_sp;
             ev.str_arg_idx = r->str_arg_idx;
             ev.flags = SPLYRA_EV_FLAG_SKIPPED | SPLYRA_EV_FLAG_HAS_RET;
             if (r->str_arg_idx >= 0 && r->str_arg_idx < 6)
@@ -207,6 +245,8 @@ void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata)
     }
 
     if (nr == __NR_execve && has_trace) {
+        uint64_t ev_pc = 0, ev_lr = 0, ev_sp = 0;
+        read_syscall_pt_regs(args, &ev_pc, &ev_lr, &ev_sp);
         for (i = 0; i < MAX_SC_RULES; i++) {
             struct splyra_sc_rule *r = &g_sc_rules[i];
             struct splyra_event ev;
@@ -225,6 +265,9 @@ void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata)
             for (k = 0; k < 6; k++)
                 ev.args[k] = raw_args[k];
             ev.ret = 0;
+            ev.pc = ev_pc;
+            ev.lr = ev_lr;
+            ev.sp = ev_sp;
             ev.str_arg_idx = r->str_arg_idx;
             ev.flags = 0;
             if (r->str_arg_idx >= 0 && r->str_arg_idx < 6)
@@ -261,6 +304,9 @@ void splyra_after_generic_syscall(hook_fargs6_t *args, void *udata)
     uint32_t need_str_mask = 0;
     char str_cache[6][SPLYRA_EV_STR_LEN];
     uint64_t cur_args[6];
+    uint64_t ev_pc = 0;
+    uint64_t ev_lr = 0;
+    uint64_t ev_sp = 0;
     int i;
     int k;
 
@@ -278,7 +324,7 @@ void splyra_after_generic_syscall(hook_fargs6_t *args, void *udata)
         struct splyra_sc_rule *r = &g_sc_rules[i];
         if ((matched_mask & (1ULL << i)) == 0)
             continue;
-        if (!r->active || r->uid != uid || r->nr != nr ||
+        if (!r->active || r->muted || r->uid != uid || r->nr != nr ||
             (r->owner_tgid != 0 && r->owner_tgid != tgid)) {
             continue;
         }
@@ -305,6 +351,7 @@ void splyra_after_generic_syscall(hook_fargs6_t *args, void *udata)
     if (item_cnt == 0)
         return;
 
+    read_syscall_pt_regs(args, &ev_pc, &ev_lr, &ev_sp);
     cur_args[0] = orig_arg0;
     for (k = 1; k < 6; k++)
         cur_args[k] = syscall_argn(args, k);
@@ -331,6 +378,9 @@ void splyra_after_generic_syscall(hook_fargs6_t *args, void *udata)
         for (k = 0; k < 6; k++)
             ev.args[k] = cur_args[k];
         ev.ret = (int64_t)args->ret;
+        ev.pc = ev_pc;
+        ev.lr = ev_lr;
+        ev.sp = ev_sp;
         ev.str_arg_idx = sidx;
         ev.flags = SPLYRA_EV_FLAG_HAS_RET;
         if (sidx >= 0 && sidx < 6)

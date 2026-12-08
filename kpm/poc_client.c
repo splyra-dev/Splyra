@@ -26,6 +26,8 @@
 #define SPLYRA_CMD_MEM_WRITE       17UL
 #define SPLYRA_CMD_HWBP_ADD        18UL
 #define SPLYRA_CMD_HWBP_DEL        19UL
+#define SPLYRA_CMD_RULE_SET_ENABLED 20UL
+#define MAX_POLL_BATCH             64
 
 #define SPLYRA_CMD_ADMIN_STATUS    0x100UL
 #define SPLYRA_CMD_ADMIN_GRANT     0x101UL
@@ -68,9 +70,12 @@ struct splyra_event {
     int32_t tid;
     uint64_t args[6];
     int64_t ret;
+    uint64_t pc;
+    uint64_t lr;
+    uint64_t sp;
     int32_t str_arg_idx;
     uint32_t flags;
-    char str[96];
+    char str[256];
 };
 
 struct splyra_ring_stats {
@@ -87,15 +92,21 @@ struct splyra_mem_req {
     uint64_t len;
 };
 
+struct splyra_hw_reg_op {
+    int32_t reg_idx;
+    uint32_t _pad;
+    uint64_t val;
+};
+
 struct splyra_hwbp_req {
     uint64_t addr;
     uint32_t bp_type;
     uint32_t bp_len;
     int32_t tid;
     uint32_t flags;
-    int32_t set_reg_idx;
+    uint32_t reg_op_cnt;
     uint32_t _pad;
-    uint64_t set_reg_val;
+    struct splyra_hw_reg_op reg_ops[4];
 };
 
 static uint32_t parse_hw_mode(const char *s)
@@ -155,8 +166,9 @@ static void usage(const char *prog)
             "  %s <hex_token> mem-write <pid> <hex_addr> <hex_bytes> (pid=0 writes poc_client itself; target needs pid)\n"
             "  %s <hex_token> hwbp-add <tid> <r|w|rw|x> <len> <hex_addr> [once]\n"
             "  %s <hex_token> hwbp-del <rule_id>\n"
+            "  %s <hex_token> rule-enable <rule_id> <0|1>\n"
             "  %s <hex_token> list\n"
-            "  %s <hex_token> clear\n"
+            "  %s <hex_token> clear [self]\n"
             "  %s admin-status\n"
             "  %s admin-grant <uid> [hex_token]\n"
             "  %s admin-revoke <uid>\n"
@@ -164,7 +176,7 @@ static void usage(const char *prog)
             "Note: data-plane commands must run as target UID (e.g. `su <uid> -c ...`).\n",
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
-            prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog);
 }
 
 static unsigned long parse_policy_bit(const char *name)
@@ -190,7 +202,7 @@ int main(int argc, char **argv)
     char in_buf[320];
     char out_buf[512];
     struct splyra_sc_rule_req sc_req;
-    struct splyra_event events[16];
+    struct splyra_event events[MAX_POLL_BATCH];
     struct splyra_ring_stats rstats;
     struct splyra_mem_req mem_req;
     struct splyra_hwbp_req hwbp_req;
@@ -370,9 +382,9 @@ int main(int argc, char **argv)
             cmd = SPLYRA_CMD_SC_RULE_DEL;
             arg3 = strtoul(argv[3], NULL, 10);
         } else if (strcmp(op, "poll") == 0) {
-            unsigned long want = (argc >= 4) ? strtoul(argv[3], NULL, 10) : 16UL;
-            if (want == 0 || want > 16)
-                want = 16;
+            unsigned long want = (argc >= 4) ? strtoul(argv[3], NULL, 10) : MAX_POLL_BATCH;
+            if (want == 0 || want > MAX_POLL_BATCH)
+                want = MAX_POLL_BATCH;
             is_poll = 1;
             cmd = SPLYRA_CMD_POLL_EVENTS;
             arg3 = want;
@@ -428,7 +440,7 @@ int main(int argc, char **argv)
             hwbp_req.bp_len = (uint32_t)strtoul(argv[5], NULL, 10);
             hwbp_req.addr = strtoull(argv[6], NULL, 16);
             hwbp_req.flags = (argc >= 8 && strcmp(argv[7], "once") == 0) ? 1U : 0U;
-            hwbp_req.set_reg_idx = -1;
+            hwbp_req.reg_op_cnt = 0U;
             if (hwbp_req.bp_type == 0) {
                 usage(argv[0]);
                 return 2;
@@ -442,11 +454,20 @@ int main(int argc, char **argv)
             }
             cmd = SPLYRA_CMD_HWBP_DEL;
             arg3 = strtoul(argv[3], NULL, 10);
+        } else if (strcmp(op, "rule-enable") == 0) {
+            if (argc < 5) {
+                usage(argv[0]);
+                return 2;
+            }
+            cmd = SPLYRA_CMD_RULE_SET_ENABLED;
+            arg3 = strtoul(argv[3], NULL, 10);
+            arg4 = (strtoul(argv[4], NULL, 10) != 0) ? 1UL : 0UL;
         } else if (strcmp(op, "list") == 0) {
             cmd = SPLYRA_CMD_LIST;
             arg4 = (unsigned long)out_buf;
         } else if (strcmp(op, "clear") == 0) {
             cmd = SPLYRA_CMD_CLEAR;
+            arg3 = (argc >= 4 && strcmp(argv[3], "self") == 0) ? 0UL : 1UL;
         } else {
             usage(argv[0]);
             return 2;
@@ -469,8 +490,8 @@ int main(int argc, char **argv)
     if (is_poll) {
         long i;
         printf("\n");
-        for (i = 0; i < rc && i < 16; i++) {
-            printf("  #%llu rule=%u kind=%u nr=%u uid=%u tgid=%d tid=%d ret=%lld str=%s\n",
+        for (i = 0; i < rc && i < MAX_POLL_BATCH; i++) {
+            printf("  #%llu rule=%u kind=%u nr=%u uid=%u tgid=%d tid=%d ret=%lld pc=0x%llx lr=0x%llx str=%s\n",
                    (unsigned long long)events[i].seq,
                    events[i].rule_id,
                    events[i].kind,
@@ -479,6 +500,8 @@ int main(int argc, char **argv)
                    events[i].tgid,
                    events[i].tid,
                    (long long)events[i].ret,
+                   (unsigned long long)events[i].pc,
+                   (unsigned long long)events[i].lr,
                    events[i].str);
         }
         return 0;

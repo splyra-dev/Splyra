@@ -43,13 +43,6 @@ struct splyra_perf_event_attr {
     uint8_t _pad[144];
 };
 
-struct splyra_user_pt_regs {
-    uint64_t regs[31];
-    uint64_t sp;
-    uint64_t pc;
-    uint64_t pstate;
-};
-
 static int is_err_ptr(const void *ptr)
 {
     uintptr_t u = (uintptr_t)ptr;
@@ -106,6 +99,7 @@ void splyra_hwbp_detach_uid_locked(
                 bps[cnt++] = g_hw_watches[i].bp;
             g_hw_watches[i].active = 0;
             g_hw_watches[i].muted = 0;
+            g_hw_watches[i].user_disabled = 0;
             g_hw_watches[i].rule_id = 0;
             g_hw_watches[i].bp = NULL;
             g_hw_watches[i].hits = 0;
@@ -129,6 +123,7 @@ void splyra_hwbp_detach_all_locked(void *bps[MAX_HW_WATCHES], int *cnt_out)
                 bps[cnt++] = g_hw_watches[i].bp;
             g_hw_watches[i].active = 0;
             g_hw_watches[i].muted = 0;
+            g_hw_watches[i].user_disabled = 0;
             g_hw_watches[i].rule_id = 0;
             g_hw_watches[i].bp = NULL;
             g_hw_watches[i].hits = 0;
@@ -158,6 +153,7 @@ void splyra_hwbp_detach_exit_locked(
                 bps[cnt++] = g_hw_watches[i].bp;
             g_hw_watches[i].active = 0;
             g_hw_watches[i].muted = 0;
+            g_hw_watches[i].user_disabled = 0;
             g_hw_watches[i].rule_id = 0;
             g_hw_watches[i].bp = NULL;
             g_hw_watches[i].hits = 0;
@@ -187,6 +183,7 @@ void splyra_hwbp_sweep_muted(uid_t uid, pid_t tgid)
                 bps[cnt++] = g_hw_watches[i].bp;
             g_hw_watches[i].active = 0;
             g_hw_watches[i].muted = 0;
+            g_hw_watches[i].user_disabled = 0;
             g_hw_watches[i].rule_id = 0;
             g_hw_watches[i].bp = NULL;
         }
@@ -304,12 +301,25 @@ long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void _
         return -EINVAL;
     if ((req.addr & (uint64_t)(req.bp_len - 1U)) != 0)
         return -EINVAL;
-    if ((req.flags & SPLYRA_HW_FLAG_SET_REG) != 0 &&
-        (req.set_reg_idx < 0 || req.set_reg_idx > 30)) {
-        return -EINVAL;
+    if ((req.flags & SPLYRA_HW_FLAG_SET_REG) != 0) {
+        uint32_t j;
+        if (req.reg_op_cnt == 0 || req.reg_op_cnt > SPLYRA_HW_MAX_REG_OPS)
+            return -EINVAL;
+        for (j = 0; j < req.reg_op_cnt; j++) {
+            int32_t idx = req.reg_ops[j].reg_idx;
+            if (idx < 0 || idx > SPLYRA_HW_REG_PC_TO_LR)
+                return -EINVAL;
+        }
     }
     if (req.tid < 0)
         return -EINVAL;
+
+    if (g_access_process_vm) {
+        uint8_t probe[8];
+        int got = g_access_process_vm(current, (unsigned long)req.addr, probe, (int)req.bp_len, SPLYRA_FOLL_FORCE);
+        if (got != (int)req.bp_len)
+            return -EFAULT;
+    }
 
     ring_rc = splyra_ensure_event_ring(uid, cur_tgid, token);
     if (ring_rc != 0)
@@ -374,8 +384,10 @@ long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void _
 
     for (i = 0; i < need_cnt; i++) {
         struct splyra_hw_watch *w = &g_hw_watches[slots[i]];
+        uint32_t j;
         w->active = 1;
         w->muted = 0;
+        w->user_disabled = 0;
         w->rule_id = new_id;
         w->uid = uid;
         w->owner_tgid = cur_tgid;
@@ -384,8 +396,13 @@ long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void _
         w->bp_type = req.bp_type;
         w->bp_len = req.bp_len;
         w->flags = req.flags;
-        w->set_reg_idx = req.set_reg_idx;
-        w->set_reg_val = req.set_reg_val;
+        w->reg_op_cnt = ((req.flags & SPLYRA_HW_FLAG_SET_REG) != 0) ? req.reg_op_cnt : 0U;
+        for (j = 0; j < SPLYRA_HW_MAX_REG_OPS; j++) {
+            if (j < w->reg_op_cnt)
+                w->reg_ops[j] = req.reg_ops[j];
+            else
+                memset(&w->reg_ops[j], 0, sizeof(w->reg_ops[j]));
+        }
         w->bp = bps[i];
         w->hits = 0;
     }
@@ -432,6 +449,7 @@ long splyra_cmd_hwbp_del(uid_t uid, pid_t cur_tgid, uint32_t target_id)
                 bps[bp_cnt++] = g_hw_watches[i].bp;
             g_hw_watches[i].active = 0;
             g_hw_watches[i].muted = 0;
+            g_hw_watches[i].user_disabled = 0;
             g_hw_watches[i].rule_id = 0;
             g_hw_watches[i].bp = NULL;
             g_hw_watches[i].hits = 0;
@@ -450,6 +468,9 @@ static int handle_hwbp_hit(void *bp, struct splyra_user_pt_regs *regs)
 {
     struct splyra_hw_watch *hit = NULL;
     struct splyra_event ev;
+    uint64_t orig_pc = 0;
+    uint64_t orig_lr = 0;
+    uint64_t orig_sp = 0;
     uint64_t log_hits = 0;
     uint64_t log_addr = 0;
     uint32_t log_rid = 0;
@@ -469,9 +490,13 @@ static int handle_hwbp_hit(void *bp, struct splyra_user_pt_regs *regs)
             break;
         }
     }
-    if (!hit || hit->muted) {
+    if (!hit) {
         bridge_unlock();
         return 0;
+    }
+    if (hit->muted || hit->user_disabled) {
+        bridge_unlock();
+        return 1;
     }
 
     hit->hits++;
@@ -481,9 +506,29 @@ static int handle_hwbp_hit(void *bp, struct splyra_user_pt_regs *regs)
     log_rid = hit->rule_id;
     log_type = hit->bp_type;
 
-    if (regs && (hit->flags & SPLYRA_HW_FLAG_SET_REG) != 0 &&
-        hit->set_reg_idx >= 0 && hit->set_reg_idx <= 30) {
-        regs->regs[hit->set_reg_idx] = hit->set_reg_val;
+    if (regs) {
+        orig_pc = regs->pc;
+        orig_lr = regs->regs[30];
+        orig_sp = regs->sp;
+    }
+
+    if (regs && (hit->flags & SPLYRA_HW_FLAG_SET_REG) != 0 && hit->reg_op_cnt > 0) {
+        uint32_t cnt = (hit->reg_op_cnt <= SPLYRA_HW_MAX_REG_OPS) ? hit->reg_op_cnt : SPLYRA_HW_MAX_REG_OPS;
+        uint32_t j;
+        for (j = 0; j < cnt; j++) {
+            int32_t ridx = hit->reg_ops[j].reg_idx;
+            if (ridx >= 0 && ridx <= 30)
+                regs->regs[ridx] = hit->reg_ops[j].val;
+            else if (ridx == SPLYRA_HW_REG_SP)
+                regs->sp = hit->reg_ops[j].val;
+        }
+        for (j = 0; j < cnt; j++) {
+            int32_t ridx = hit->reg_ops[j].reg_idx;
+            if (ridx == SPLYRA_HW_REG_PC)
+                regs->pc = hit->reg_ops[j].val;
+            else if (ridx == SPLYRA_HW_REG_PC_TO_LR)
+                regs->pc = regs->regs[30];
+        }
     }
 
     if ((hit->flags & SPLYRA_HW_FLAG_ONCE) != 0) {
@@ -506,11 +551,14 @@ static int handle_hwbp_hit(void *bp, struct splyra_user_pt_regs *regs)
     if (regs) {
         for (k = 0; k < 6; k++)
             ev.args[k] = regs->regs[k];
-        ev.ret = (int64_t)regs->pc;
+        ev.ret = (int64_t)orig_pc;
+        ev.pc = orig_pc;
+        ev.lr = orig_lr;
+        ev.sp = orig_sp;
         len = snprintf(ev.str, sizeof(ev.str), "addr=%llx lr=%llx sp=%llx hits=%llu",
                        (unsigned long long)hit->addr,
-                       (unsigned long long)regs->regs[30],
-                       (unsigned long long)regs->sp,
+                       (unsigned long long)orig_lr,
+                       (unsigned long long)orig_sp,
                        (unsigned long long)hit->hits);
     } else {
         len = snprintf(ev.str, sizeof(ev.str), "addr=%llx lr=0 sp=0 hits=%llu",
@@ -531,7 +579,7 @@ static int handle_hwbp_hit(void *bp, struct splyra_user_pt_regs *regs)
         pr_info("[splyra_bridge] hwbp hit id=%u type=%u hits=%llu addr=0x%llx pc=0x%llx mode=%d\n",
                 log_rid, log_type, (unsigned long long)log_hits,
                 (unsigned long long)log_addr,
-                regs ? (unsigned long long)regs->pc : 0ULL,
+                (unsigned long long)orig_pc,
                 g_hwbp_hook_mode);
     }
     return 1;

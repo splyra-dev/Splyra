@@ -23,6 +23,15 @@ function KernelRuleHandle:remove() end
 ---@return boolean
 function KernelRuleHandle:isUnhooked() end
 
+--- 暂停/恢复此路径隐藏规则（不传参返回当前启用状态）；兼容 `Ui.HookSwitch`
+---@param enable? boolean
+---@return boolean ok
+function KernelRuleHandle:enable(enable) end
+
+--- 返回该规则是否处于激活状态（未卸载且已启用）
+---@return boolean
+function KernelRuleHandle:isEnabled() end
+
 ---@class SplyraKernelRedirectHandle
 ---@field from string 原始路径匹配子串
 ---@field to string 重定向目标路径
@@ -40,6 +49,15 @@ function KernelRedirectHandle:remove() end
 --- 返回该重定向规则是否已被卸载
 ---@return boolean
 function KernelRedirectHandle:isUnhooked() end
+
+--- 暂停/恢复此路径重定向规则（不传参返回当前启用状态）；兼容 `Ui.HookSwitch`
+---@param enable? boolean
+---@return boolean ok
+function KernelRedirectHandle:enable(enable) end
+
+--- 返回该重定向规则是否处于激活状态
+---@return boolean
+function KernelRedirectHandle:isEnabled() end
 
 ---@class SplyraKernelMapsHandle
 ---@field keyword? string 单条规则时生效的关键字
@@ -59,6 +77,15 @@ function KernelMapsHandle:remove() end
 ---@return boolean
 function KernelMapsHandle:isUnhooked() end
 
+--- 暂停/恢复此 `/proc/*/maps` 过滤规则；兼容 `Ui.HookSwitch`
+---@param enable? boolean
+---@return boolean ok
+function KernelMapsHandle:enable(enable) end
+
+--- 返回该 maps 过滤规则是否处于激活状态
+---@return boolean
+function KernelMapsHandle:isEnabled() end
+
 ---@class SplyraKernelTraceHandle
 ---@field ruleIds integer[] 已注册的内核规则 ID 列表
 ---@field nrs integer[] 监听的 ARM64 syscall 编号列表
@@ -75,6 +102,15 @@ function KernelTraceHandle:remove() end
 --- 返回该追踪规则是否已被卸载
 ---@return boolean
 function KernelTraceHandle:isUnhooked() end
+
+--- 暂停/恢复此 syscall 追踪规则（保留规则槽位）；兼容 `Ui.HookSwitch`
+---@param enable? boolean
+---@return boolean ok
+function KernelTraceHandle:enable(enable) end
+
+--- 返回该追踪规则是否处于激活状态
+---@return boolean
+function KernelTraceHandle:isEnabled() end
 
 ---@class SplyraKernelHookHandle
 ---@field ruleId integer 已注册的内核规则 ID
@@ -94,6 +130,39 @@ function KernelHookHandle:remove() end
 ---@return boolean
 function KernelHookHandle:isUnhooked() end
 
+--- 暂停/恢复此 syscall 拦截规则（保留规则槽位）；兼容 `Ui.HookSwitch`
+---@param enable? boolean
+---@return boolean ok
+function KernelHookHandle:enable(enable) end
+
+--- 返回该 hook 规则是否处于激活状态
+---@return boolean
+function KernelHookHandle:isEnabled() end
+
+---@class SplyraKernelPolicyHandle
+local KernelPolicyHandle = {}
+
+--- 永久关闭并解绑此反调试策略
+---@return boolean removed
+function KernelPolicyHandle:unhook() end
+
+--- KernelPolicyHandle:unhook() 的别名
+---@return boolean removed
+function KernelPolicyHandle:remove() end
+
+--- 返回该策略句柄是否已被卸载
+---@return boolean
+function KernelPolicyHandle:isUnhooked() end
+
+--- 开关或查询此反调试策略；兼容 `Ui.HookSwitch`
+---@param enable? boolean
+---@return boolean ok
+function KernelPolicyHandle:enable(enable) end
+
+--- 返回该策略是否处于激活状态
+---@return boolean
+function KernelPolicyHandle:isEnabled() end
+
 ---@class SplyraKernelPolicies
 ---@field hideTracerPid boolean 是否在 `/proc/*/status` 中伪装 `TracerPid: 0`
 ---@field blockPtrace boolean 是否拦截 `ptrace` 反调试探测
@@ -102,6 +171,17 @@ function KernelHookHandle:isUnhooked() end
 
 ---@class SplyraKernelSelfKillOpts
 ---@field blockExitGroup? boolean 若为 true 则同时拦截 `exit_group(0)`；默认仅拦非零退出码与致命信号
+
+---@class SplyraKernelEventRegs
+---@field x0 number
+---@field x1 number
+---@field x2 number
+---@field x3 number
+---@field x4 number
+---@field x5 number
+---@field sp? SplyraPtr
+---@field lr? SplyraPtr
+---@field pc? SplyraPtr
 
 ---@class SplyraKernelEvent
 ---@field seq number 全局递增事件序号
@@ -116,14 +196,15 @@ function KernelHookHandle:isUnhooked() end
 ---@field tgid integer 进程 TGID (PID)
 ---@field tid integer 触发线程 TID
 ---@field args number[] 6 个原始寄存器参数 `args[1]..args[6]`（`x0..x5`）
+---@field regs SplyraKernelEventRegs 按名称访问的寄存器视图 `{ x0..x5, sp, lr, pc }`
 ---@field ret integer 系统调用返回值（`hwbp` 事件同时作为 `pc` 整数形式）
 ---@field skipped boolean 是否被 `skip` 拦截跳过或 `once` 触发静默
 ---@field hasRet boolean 是否包含返回值
----@field str? string 若规则指定了字符串参数索引 (`strArg`)，读取到的前 95 字节字符串（`hwbp` 事件为寄存器摘要）
----@field pc? SplyraPtr `hwbp` 命中时的指令地址（`regs->pc`）
+---@field str? string 若规则指定了字符串参数索引 (`strArg`)，读取到的字符串（最长 255 字节，超长路径自动保留 `...` 尾部文件名）
+---@field pc? SplyraPtr 命中时的用户态 PC（`trace`/`hook` 为 `svc #0` 返回地址，`hwbp` 为断点指令地址）
 ---@field addr? SplyraPtr `hwbp` 监视的目标地址
----@field lr? SplyraPtr `hwbp` 命中时的返回地址（`x30`）
----@field sp? SplyraPtr `hwbp` 命中时的栈指针（`sp`）
+---@field lr? SplyraPtr 命中时的返回地址（`x30`）
+---@field sp? SplyraPtr 命中时的用户态栈指针（`sp`）
 ---@field hits? integer `hwbp` 累计命中次数
 
 ---@class SplyraKernelTraceOpts
@@ -140,24 +221,26 @@ function KernelHookHandle:isUnhooked() end
 ---@field onMatch? fun(ev: SplyraKernelEvent) 命中回调（自动隐含 `trace = true`）
 
 ---@class SplyraKernelRingStats
----@field dropped integer RingBuffer 因满载（容量 64）而覆写丢弃的累计事件数
+---@field dropped integer RingBuffer 因满载（容量 512）而覆写丢弃的累计事件数
 ---@field pending integer 当前尚未被 `pollEvents` / 后台线程消费的积压事件数
----@field capacity integer 当前进程/UID RingBuffer 槽位容量（固定 64）
+---@field capacity integer 当前进程/UID RingBuffer 槽位容量（固定 512）
 
 ---@class SplyraKernelMemOpts
 ---@field pid? integer 可选目标 PID（默认 0/当前进程；跨进程非 Root 仅限同 UID 进程）
 ---@field force? boolean 写入时是否携带 `FOLL_FORCE`（写只读 `.text` 页需开启，默认 true）
 
 ---@class SplyraKernelSetRegOpts
----@field idx integer 通用寄存器索引（0..30 对应 `x0..x30`）
----@field val integer|SplyraPtr|string 要写入的新寄存器值
+---@field idx? integer|string 寄存器索引（0..32）或寄存器名（`"x0"`..`"x30"`, `"fp"`, `"lr"`, `"sp"`, `"pc"`）
+---@field reg? integer|string `idx` 的别名
+---@field val integer|SplyraPtr|string 要写入的新寄存器值（当修改 `pc` 时支持 `"lr"` 表示直接跳回 `x30`）
 
 ---@class SplyraKernelHwWatchOpts
 ---@field mode? '"r"'|'"w"'|'"rw"'|'"x"' 断点模式：`"x"` 执行断点，`"w"` 写观察点，`"r"` 读观察点，`"rw"` 读写观察点（默认 `"x"`）
 ---@field size? integer|1|2|4|8 监控字节长度（`"x"` 固定为 4；地址需对齐到 size，默认 4）
 ---@field tid? integer 目标线程 TID（默认 0：自动覆盖当前调用线程及主线程）
 ---@field once? boolean 命中一次后自动静默/回收，避免重复回调（默认 false）
----@field setReg? SplyraKernelSetRegOpts 命中瞬间原地修改 CPU 寄存器（`x0..x30`）
+---@field setReg? SplyraKernelSetRegOpts 命中瞬间修改单个 CPU 寄存器（兼容旧写法）
+---@field setRegs? table<string|integer, integer|SplyraPtr|string> 命中瞬间同时修改最多 4 个寄存器，如 `{ x0 = 1, pc = "lr" }`
 ---@field onHit? fun(ev: SplyraKernelEvent) 命中回调（也可直接作为第 2 或第 3 参数传入）
 
 ---@class SplyraKernelHwWatchHandle
@@ -178,6 +261,15 @@ function KernelHwWatchHandle:remove() end
 --- 返回该硬件断点是否已被卸载
 ---@return boolean
 function KernelHwWatchHandle:isUnhooked() end
+
+--- 暂停/恢复此硬件断点触发；兼容 `Ui.HookSwitch`
+---@param enable? boolean
+---@return boolean ok
+function KernelHwWatchHandle:enable(enable) end
+
+--- 返回该硬件断点是否处于激活状态
+---@return boolean
+function KernelHwWatchHandle:isEnabled() end
 
 --- 基于 KernelPatch (`splyra_bridge.kpm`) 的受控内核级反检测、系统调用追踪与伪装接口
 ---@class SplyraKernel
@@ -248,18 +340,18 @@ function Kernel.unhideMaps(keyword) end
 
 --- 拦截目标进程读取 `/proc/*/status` 并实时将非零 `TracerPid` 改写为 `0`
 ---@param enabled? boolean 默认为 true；传 false 关闭
----@return boolean ok, string|nil err
+---@return SplyraKernelPolicyHandle|nil handle, string|nil err
 function Kernel.hideTracerPid(enabled) end
 
 --- 拦截目标进程内的 `ptrace` 反调试调用（`PTRACE_TRACEME` 伪装成功，`PTRACE_ATTACH`/`PTRACE_SEIZE` 返回 `-EPERM`）
 ---@param enabled? boolean 默认为 true；传 false 关闭
----@return boolean ok, string|nil err
+---@return SplyraKernelPolicyHandle|nil handle, string|nil err
 function Kernel.blockPtrace(enabled) end
 
 --- 拦截目标进程针对自身的致命信号（`kill`/`tkill`/`tgkill`）以及非零 `exit_group` 自杀退出
 ---@param enabled? boolean 默认为 true；传 false 关闭
 ---@param opts? SplyraKernelSelfKillOpts
----@return boolean ok, string|nil err
+---@return SplyraKernelPolicyHandle|nil handle, string|nil err
 function Kernel.blockSelfKill(enabled, opts) end
 
 --- 查询当前进程在 `splyra_bridge.kpm` 中生效的反调试策略位图
@@ -280,8 +372,8 @@ function Kernel.traceSyscall(nrOrNames, callback, opts) end
 function Kernel.hookSyscall(nrOrName, opts) end
 
 --- 手动非阻塞批量拉取当前进程的内核 RingBuffer 事件（未传回调或手动轮询时使用）
---- 传参时必须为 1..16 的有限整数；传入非法类型或越界值时返回 `(nil, err)`
----@param maxCount? integer 单次最多拉取条数（1..16，默认或 nil 为 16）
+--- 传参时必须为 1..64 的有限整数；传入非法类型或越界值时返回 `(nil, err)`
+---@param maxCount? integer 单次最多拉取条数（1..64，默认或 nil 为 64）
 ---@return SplyraKernelEvent[]|nil events, string|nil err
 function Kernel.pollEvents(maxCount) end
 
@@ -318,8 +410,12 @@ function Kernel.watchHw(addr, opts, callback) end
 ---@return string|nil listText, string|nil err
 function Kernel.listRules() end
 
---- 清空当前进程在 `splyra_bridge.kpm` 中的全部规则、策略与事件回调
+---@class SplyraKernelClearOpts
+---@field allUid? boolean 若为 true 则一并清空同 UID 其它进程与 UID 持久规则；默认 false（仅清当前进程）
+
+--- 清空当前进程在 `splyra_bridge.kpm` 中的规则、策略与事件回调（传 `{ allUid = true }` 时清空整 UID）
+---@param opts? SplyraKernelClearOpts
 ---@return integer|nil count, string|nil err
-function Kernel.clear() end
+function Kernel.clear(opts) end
 
 return Kernel

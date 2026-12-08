@@ -1,8 +1,5 @@
 #include "splyra_bridge.h"
 
-#define SPLYRA_FOLL_WRITE 0x01U
-#define SPLYRA_FOLL_FORCE 0x10U
-
 static inline void splyra_flush_icache_all(void)
 {
     asm volatile("dsb ish" : : : "memory");

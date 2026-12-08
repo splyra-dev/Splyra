@@ -483,19 +483,22 @@ w:unhook()
 
 ```lua
 local Kernel = require("Kernel")
+-- 先判断 Kernel.isAvailable()（独立打包 APK 无 Token 时返回 false / 其余接口返回 nil, err，不会崩溃）
+-- 多应用并发上限：16 UIDs / 8 rings (cap 512) / 64 hide / 32 redir / 32 maps / 64 sc / 16 hwbp
+-- 时机：反检测与 Syscall 放 onNativeInit() 越早越好；readMem/writeMem/watchHw 放 Native.onLoad("libxxx.so", ...) 内
 Kernel.isAvailable() / Kernel.ping()
-Kernel.hidePath("frida")                         -- openat/openat2/stat/access/readlink/getdents64 隐藏
+Kernel.hidePath("frida")                         -- openat/openat2/stat/statx/access/readlink/inotify/getdents64
 Kernel.redirectPath("/data/x", "/data/y")        -- 内核态路径重定向
-Kernel.hideMaps({ "frida", "lsposed" })          -- /proc/*/maps 实时过滤（可与 openat 规则共存）
-Kernel.hideTracerPid(true)                       -- /proc/*/status TracerPid -> 0
+Kernel.hideMaps({ "frida", "lsposed" })          -- /proc/*/maps/smaps/mountinfo 实时过滤
+Kernel.hideTracerPid(true)                       -- 返回统一 HookHandle，支持 :enable() / Ui.HookSwitch
 Kernel.blockPtrace(true)                         -- PTRACE_TRACEME->0, ATTACH/SEIZE->-EPERM
 Kernel.blockSelfKill(true, { blockExitGroup = false })
-Kernel.traceSyscall({ "openat", "execve" }, function(ev) print(ev.str, ev.ret) end, { matchArg = 0, matchVal = -100 })
+Kernel.traceSyscall({ "openat", "execve" }, function(ev) print(ev.str, ev.pc, ev.ret) end, { matchArg = 0, matchVal = -100 })
 Kernel.hookSyscall("openat", { match = "su", skip = true, ret = -2 }) -- 多条规则同号互不覆盖
-Kernel.pollEvents(16)                            -- 必须省略/nil 或传入 1..16 整数
-Kernel.ringStats()                               -- -> { dropped, pending, capacity }
+Kernel.pollEvents(64)                            -- 必须省略/nil 或传入 1..64 整数
+Kernel.ringStats()                               -- -> { dropped, pending, capacity=512 }
 Kernel.readMem(addr, len, [{ pid }])             -- 无痕内核内存读（支持 FOLL_FORCE）
 Kernel.writeMem(addr, data, [{ pid, force }])    -- 无痕内存写 + flush_icache（保持 r-xp）
-Kernel.watchHw(addr, { mode="x"|"w"|"r"|"rw", size=4, once=true, setReg={idx=0,val=1} }, cb)
-Kernel.listRules() / Kernel.clear()
+Kernel.watchHw(addr, { mode="x"|"w"|"r"|"rw", size=4, once=true, setRegs={x0=1,pc="lr"} }, cb)
+Kernel.listRules() / Kernel.clear([{ allUid = true }])
 ```

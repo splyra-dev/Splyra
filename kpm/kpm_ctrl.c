@@ -582,6 +582,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
             if (new_id == 0)
                 new_id = g_next_rule_id++;
             g_sc_rules[rule_slot].active = 1;
+            g_sc_rules[rule_slot].muted = 0;
             g_sc_rules[rule_slot].rule_id = new_id;
             g_sc_rules[rule_slot].uid = uid;
             g_sc_rules[rule_slot].owner_tgid = rule_tgid;
@@ -613,6 +614,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
                 g_sc_rules[i].rule_id == target_id &&
                 (g_sc_rules[i].owner_tgid == 0 || g_sc_rules[i].owner_tgid == tgid)) {
                 g_sc_rules[i].active = 0;
+                g_sc_rules[i].muted = 0;
                 g_sc_rules[i].rule_id = 0;
                 g_sc_rules[i].owner_tgid = 0;
                 g_sc_rules[i].match_str[0] = '\0';
@@ -718,14 +720,46 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
     case SPLYRA_CMD_HWBP_DEL:
         rc = splyra_cmd_hwbp_del(uid, tgid, (uint32_t)(unsigned long)in_user);
         break;
+    case SPLYRA_CMD_RULE_SET_ENABLED: {
+        uint32_t target_id = (uint32_t)(unsigned long)in_user;
+        int enable = ((unsigned long)out_user != 0) ? 1 : 0;
+        int updated = 0;
+        if (target_id == 0) {
+            rc = -EINVAL;
+            break;
+        }
+        bridge_lock();
+        for (i = 0; i < MAX_SC_RULES; i++) {
+            if (g_sc_rules[i].active && g_sc_rules[i].uid == uid &&
+                g_sc_rules[i].rule_id == target_id &&
+                (g_sc_rules[i].owner_tgid == 0 || g_sc_rules[i].owner_tgid == tgid)) {
+                g_sc_rules[i].muted = enable ? 0 : 1;
+                updated++;
+            }
+        }
+        for (i = 0; i < MAX_HW_WATCHES; i++) {
+            if (g_hw_watches[i].active && g_hw_watches[i].uid == uid &&
+                g_hw_watches[i].owner_tgid == tgid &&
+                g_hw_watches[i].rule_id == target_id) {
+                g_hw_watches[i].user_disabled = enable ? 0 : 1;
+                updated++;
+            }
+        }
+        if (updated > 0)
+            splyra_refresh_counts_locked();
+        bridge_unlock();
+        rc = (updated > 0) ? (long)updated : -ENOENT;
+        break;
+    }
     case SPLYRA_CMD_CLEAR: {
+        int all_uid = ((unsigned long)in_user != 0) ? 1 : 0;
         int removed = 0;
         struct splyra_event *free_bufs[MAX_EVENT_RINGS];
         int free_cnt = 0;
         void *free_bps[MAX_HW_WATCHES];
         int bp_cnt = 0;
         bridge_lock();
-        splyra_clear_uid_rules_locked(uid, tgid, 0, &removed, free_bufs, &free_cnt, free_bps, &bp_cnt);
+        splyra_clear_uid_rules_locked(uid, tgid, all_uid, &removed, free_bufs, &free_cnt, free_bps, &bp_cnt);
         bridge_unlock();
         splyra_hwbp_unreg_list(free_bps, bp_cnt);
         splyra_free_detached_ring_bufs(free_bufs, free_cnt);
@@ -807,8 +841,9 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
             if (g_sc_rules[i].active && g_sc_rules[i].uid == uid &&
                 (g_sc_rules[i].owner_tgid == 0 || g_sc_rules[i].owner_tgid == tgid)) {
                 int w = snprintf(resp + pos, sizeof(resp) - (size_t)pos,
-                                 "sc[%u]:nr=%u flags=0x%x (tgid=%d hits=%llu)\n",
+                                 "sc[%u]:nr=%u flags=0x%x en=%d (tgid=%d hits=%llu)\n",
                                  g_sc_rules[i].rule_id, g_sc_rules[i].nr, g_sc_rules[i].flags,
+                                 g_sc_rules[i].muted ? 0 : 1,
                                  g_sc_rules[i].owner_tgid, (unsigned long long)g_sc_rules[i].hits);
                 if (w > 0) {
                     if (pos + w >= (int)sizeof(resp)) {
@@ -823,9 +858,10 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
             if (g_hw_watches[i].active && g_hw_watches[i].uid == uid &&
                 g_hw_watches[i].owner_tgid == tgid) {
                 int w = snprintf(resp + pos, sizeof(resp) - (size_t)pos,
-                                 "hwbp[%u]:tid=%d type=%u len=%u addr=0x%llx (hits=%llu)\n",
+                                 "hwbp[%u]:tid=%d type=%u len=%u en=%d addr=0x%llx (hits=%llu)\n",
                                  g_hw_watches[i].rule_id, g_hw_watches[i].target_tid,
                                  g_hw_watches[i].bp_type, g_hw_watches[i].bp_len,
+                                 g_hw_watches[i].user_disabled ? 0 : 1,
                                  (unsigned long long)g_hw_watches[i].addr,
                                  (unsigned long long)g_hw_watches[i].hits);
                 if (w > 0) {

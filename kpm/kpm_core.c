@@ -54,6 +54,8 @@ int g_exit_hook_installed = 0;
 int g_hwbp_hook_mode = 0;
 int g_hooked_openat2 = 0;
 int g_hooked_faccessat2 = 0;
+int g_hooked_statx = 0;
+int g_hooked_inotify_add_watch = 0;
 
 pid_t splyra_get_current_tgid(void)
 {
@@ -219,7 +221,7 @@ void splyra_refresh_counts_locked(void)
             fds++;
     }
     for (i = 0; i < MAX_SC_RULES; i++) {
-        if (g_sc_rules[i].active)
+        if (g_sc_rules[i].active && !g_sc_rules[i].muted)
             sc++;
     }
     for (i = 0; i < MAX_HW_WATCHES; i++) {
@@ -396,7 +398,7 @@ void splyra_clear_uid_rules_locked(
 
     for (i = 0; i < MAX_RULES; i++) {
         if (g_rules[i].active && g_rules[i].uid == uid &&
-            (all_tgids || g_rules[i].owner_tgid == 0 || g_rules[i].owner_tgid == match_tgid)) {
+            (all_tgids || g_rules[i].owner_tgid == match_tgid)) {
             g_rules[i].active = 0;
             g_rules[i].owner_tgid = 0;
             g_rules[i].pattern[0] = '\0';
@@ -405,7 +407,7 @@ void splyra_clear_uid_rules_locked(
     }
     for (i = 0; i < MAX_REDIRECTS; i++) {
         if (g_redirects[i].active && g_redirects[i].uid == uid &&
-            (all_tgids || g_redirects[i].owner_tgid == 0 || g_redirects[i].owner_tgid == match_tgid)) {
+            (all_tgids || g_redirects[i].owner_tgid == match_tgid)) {
             g_redirects[i].active = 0;
             g_redirects[i].owner_tgid = 0;
             g_redirects[i].from[0] = '\0';
@@ -415,7 +417,7 @@ void splyra_clear_uid_rules_locked(
     }
     for (i = 0; i < MAX_MAPS_RULES; i++) {
         if (g_maps_rules[i].active && g_maps_rules[i].uid == uid &&
-            (all_tgids || g_maps_rules[i].owner_tgid == 0 || g_maps_rules[i].owner_tgid == match_tgid)) {
+            (all_tgids || g_maps_rules[i].owner_tgid == match_tgid)) {
             g_maps_rules[i].active = 0;
             g_maps_rules[i].owner_tgid = 0;
             g_maps_rules[i].keyword[0] = '\0';
@@ -424,7 +426,7 @@ void splyra_clear_uid_rules_locked(
     }
     for (i = 0; i < MAX_POLICIES; i++) {
         if (g_policies[i].active && g_policies[i].uid == uid &&
-            (all_tgids || g_policies[i].owner_tgid == 0 || g_policies[i].owner_tgid == match_tgid)) {
+            (all_tgids || g_policies[i].owner_tgid == match_tgid)) {
             g_policies[i].active = 0;
             g_policies[i].owner_tgid = 0;
             g_policies[i].flags = 0;
@@ -433,8 +435,9 @@ void splyra_clear_uid_rules_locked(
     }
     for (i = 0; i < MAX_SC_RULES; i++) {
         if (g_sc_rules[i].active && g_sc_rules[i].uid == uid &&
-            (all_tgids || g_sc_rules[i].owner_tgid == 0 || g_sc_rules[i].owner_tgid == match_tgid)) {
+            (all_tgids || g_sc_rules[i].owner_tgid == match_tgid)) {
             g_sc_rules[i].active = 0;
+            g_sc_rules[i].muted = 0;
             g_sc_rules[i].rule_id = 0;
             g_sc_rules[i].owner_tgid = 0;
             g_sc_rules[i].match_str[0] = '\0';
@@ -443,7 +446,7 @@ void splyra_clear_uid_rules_locked(
     }
     for (i = 0; i < MAX_EVENT_RINGS; i++) {
         if (g_event_rings[i].active && g_event_rings[i].uid == uid &&
-            (all_tgids || g_event_rings[i].owner_tgid == 0 || g_event_rings[i].owner_tgid == match_tgid)) {
+            (all_tgids || g_event_rings[i].owner_tgid == match_tgid)) {
             if (free_bufs && g_event_rings[i].buf && free_cnt < MAX_EVENT_RINGS)
                 free_bufs[free_cnt++] = g_event_rings[i].buf;
             g_event_rings[i].active = 0;
@@ -534,6 +537,7 @@ void splyra_clear_all_state_locked(
     }
     for (i = 0; i < MAX_SC_RULES; i++) {
         g_sc_rules[i].active = 0;
+        g_sc_rules[i].muted = 0;
         g_sc_rules[i].rule_id = 0;
         g_sc_rules[i].owner_tgid = 0;
         g_sc_rules[i].match_str[0] = '\0';
@@ -664,6 +668,14 @@ static void unhook_all_syscalls(void)
     fp_unhook_syscalln(__NR_read, splyra_before_read, splyra_after_read);
     fp_unhook_syscalln(__NR_close, splyra_before_close, NULL);
     fp_unhook_syscalln(__NR_getdents64, splyra_before_getdents64, splyra_after_getdents64);
+    if (g_hooked_inotify_add_watch) {
+        fp_unhook_syscalln(__NR_inotify_add_watch, splyra_before_inotify_add_watch, NULL);
+        g_hooked_inotify_add_watch = 0;
+    }
+    if (g_hooked_statx) {
+        fp_unhook_syscalln(__NR_statx, splyra_before_statx, NULL);
+        g_hooked_statx = 0;
+    }
     if (g_hooked_faccessat2) {
         fp_unhook_syscalln(__NR_faccessat2, splyra_before_faccessat2, NULL);
         g_hooked_faccessat2 = 0;
@@ -762,6 +774,16 @@ static long splyra_init(const char *args, const char *event, void *__user reserv
         g_hooked_faccessat2 = 1;
     else
         pr_warn("[splyra_bridge] optional hook __NR_faccessat2 skipped\n");
+
+    if (fp_hook_syscalln(__NR_statx, 5, splyra_before_statx, NULL, NULL) == HOOK_NO_ERR)
+        g_hooked_statx = 1;
+    else
+        pr_warn("[splyra_bridge] optional hook __NR_statx skipped\n");
+
+    if (fp_hook_syscalln(__NR_inotify_add_watch, 3, splyra_before_inotify_add_watch, NULL, NULL) == HOOK_NO_ERR)
+        g_hooked_inotify_add_watch = 1;
+    else
+        pr_warn("[splyra_bridge] optional hook __NR_inotify_add_watch skipped\n");
 
     if (g_task_pid_nr_ns && g_do_exit_addr) {
         if (hook_wrap1(g_do_exit_addr, splyra_before_do_exit, NULL, NULL) == HOOK_NO_ERR)

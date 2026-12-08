@@ -24,7 +24,8 @@ static int classify_proc_path(const char *path)
         p += digits + 1;
     }
 
-    if (strcmp(p, "maps") == 0 || strcmp(p, "smaps") == 0)
+    if (strcmp(p, "maps") == 0 || strcmp(p, "smaps") == 0 ||
+        strcmp(p, "mountinfo") == 0 || strcmp(p, "mounts") == 0)
         return FD_KIND_MAPS;
     if (strcmp(p, "status") == 0)
         return FD_KIND_STATUS;
@@ -115,8 +116,9 @@ static int find_tracked_fd(uid_t uid, pid_t tgid, int fd)
     return kind;
 }
 
-static void handle_path_syscall(hook_fargs4_t *args, const char *tag, int is_open)
+static void handle_path_syscall(void *fargs, const char *tag, int is_open)
 {
+    hook_fargs0_t *args = (hook_fargs0_t *)fargs;
     const char __user *filename;
     char path[256];
     char redir_to[MAX_REDIRECT_TO];
@@ -270,6 +272,18 @@ void splyra_before_newfstatat(hook_fargs4_t *args, void *udata)
 {
     (void)udata;
     handle_path_syscall(args, "newfstatat", 0);
+}
+
+void splyra_before_statx(hook_fargs5_t *args, void *udata)
+{
+    (void)udata;
+    handle_path_syscall(args, "statx", 0);
+}
+
+void splyra_before_inotify_add_watch(hook_fargs3_t *args, void *udata)
+{
+    (void)udata;
+    handle_path_syscall(args, "inotify_add_watch", 0);
 }
 
 void splyra_before_readlinkat(hook_fargs4_t *args, void *udata)
