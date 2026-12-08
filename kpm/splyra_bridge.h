@@ -82,6 +82,9 @@ extern struct task_struct_offset task_struct_offset;
 #ifndef __NR_rt_sigreturn
 #define __NR_rt_sigreturn 139
 #endif
+#ifndef __NR_uname
+#define __NR_uname 160
+#endif
 #ifndef __NR_execve
 #define __NR_execve 221
 #endif
@@ -95,7 +98,7 @@ extern struct task_struct_offset task_struct_offset;
 #define __NR_faccessat2 439
 #endif
 
-#define SPLYRA_KPM_VER "0.6.1"
+#define SPLYRA_KPM_VER "0.7.0"
 
 #define SPLYRA_PRCTL_MAGIC         0x53504C59UL
 #define SPLYRA_CMD_PING            1UL
@@ -118,6 +121,11 @@ extern struct task_struct_offset task_struct_offset;
 #define SPLYRA_CMD_HWBP_ADD        18UL
 #define SPLYRA_CMD_HWBP_DEL        19UL
 #define SPLYRA_CMD_RULE_SET_ENABLED 20UL
+#define SPLYRA_CMD_DIAG            21UL
+#define SPLYRA_CMD_FD_HIDE_ADD     22UL
+#define SPLYRA_CMD_FD_HIDE_DEL     23UL
+#define SPLYRA_CMD_UNAME_SET       24UL
+#define SPLYRA_CMD_UNAME_CLEAR     25UL
 
 #define SPLYRA_CMD_ADMIN_STATUS    0x100UL
 #define SPLYRA_CMD_ADMIN_GRANT     0x101UL
@@ -143,6 +151,8 @@ extern struct task_struct_offset task_struct_offset;
 #define MAX_MAPS_RULES    32
 #define MAX_POLICIES      32
 #define MAX_TRACKED_FDS   64
+#define MAX_FD_HIDE_RULES 32
+#define MAX_UNAME_RULES   16
 #define MAX_PATTERN_LEN   64
 #define MAX_REDIRECT_TO   192
 #define MAX_FILTER_BUF    (256UL * 1024UL)
@@ -180,9 +190,32 @@ extern struct task_struct_offset task_struct_offset;
 #define SPLYRA_HW_REG_PC_TO_LR     33 /* regs->pc = regs->regs[30] */
 #define MAX_HW_WATCHES             16
 
-#define FD_KIND_NONE      0
-#define FD_KIND_MAPS      1
-#define FD_KIND_STATUS    2
+#define FD_KIND_NONE         0
+#define FD_KIND_MAPS         1
+#define FD_KIND_STATUS       2
+#define FD_KIND_HIDDEN_FD    3
+#define FD_KIND_REDIRECTED   4
+#define FD_KIND_PROC_FD_DIR  5
+
+#define SPLYRA_UNAME_FIELD_LEN 65
+#define SPLYRA_UNAME_F_SYSNAME  (1U << 0)
+#define SPLYRA_UNAME_F_NODENAME (1U << 1)
+#define SPLYRA_UNAME_F_RELEASE  (1U << 2)
+#define SPLYRA_UNAME_F_VERSION  (1U << 3)
+#define SPLYRA_UNAME_F_MACHINE  (1U << 4)
+
+#define SPLYRA_DIAG_LOG_CAP    32
+#define SPLYRA_DIAG_LINE_LEN   96
+#define SPLYRA_DIAG_TEXT_MAX   2048
+#define SPLYRA_DIAG_FLAG_EXIT_HOOK   (1U << 0)
+#define SPLYRA_DIAG_FLAG_BUF_OPS     (1U << 1)
+#define SPLYRA_DIAG_FLAG_MEM_OPS     (1U << 2)
+#define SPLYRA_DIAG_FLAG_HWBP_OPS    (1U << 3)
+#define SPLYRA_DIAG_FLAG_OPENAT2     (1U << 4)
+#define SPLYRA_DIAG_FLAG_FACCESSAT2  (1U << 5)
+#define SPLYRA_DIAG_FLAG_STATX       (1U << 6)
+#define SPLYRA_DIAG_FLAG_INOTIFY     (1U << 7)
+#define SPLYRA_DIAG_FLAG_UNAME       (1U << 8)
 
 #define PTRACE_TRACEME    0UL
 #define PTRACE_ATTACH     16UL
@@ -249,6 +282,56 @@ struct splyra_tracked_fd {
     int fd;
     int kind;
     uint64_t seq;
+    char orig_path[MAX_REDIRECT_TO];
+};
+
+struct splyra_fd_hide_rule {
+    int active;
+    uid_t uid;
+    pid_t owner_tgid;
+    char pattern[MAX_PATTERN_LEN];
+    uint64_t hits;
+};
+
+struct splyra_uname_req {
+    uint32_t mask;
+    uint32_t _pad;
+    char sysname[SPLYRA_UNAME_FIELD_LEN];
+    char nodename[SPLYRA_UNAME_FIELD_LEN];
+    char release[SPLYRA_UNAME_FIELD_LEN];
+    char version[SPLYRA_UNAME_FIELD_LEN];
+    char machine[SPLYRA_UNAME_FIELD_LEN];
+    char _pad2[3];
+};
+
+struct splyra_uname_rule {
+    int active;
+    uid_t uid;
+    pid_t owner_tgid;
+    uint32_t mask;
+    char sysname[SPLYRA_UNAME_FIELD_LEN];
+    char nodename[SPLYRA_UNAME_FIELD_LEN];
+    char release[SPLYRA_UNAME_FIELD_LEN];
+    char version[SPLYRA_UNAME_FIELD_LEN];
+    char machine[SPLYRA_UNAME_FIELD_LEN];
+    uint64_t hits;
+};
+
+struct splyra_diag_info {
+    char version[16];
+    uint32_t kpver;
+    uint32_t flags;
+    int32_t hwbp_mode;
+    uint32_t brp_slots;
+    uint32_t wrp_slots;
+    uint32_t ring_cap;
+    uint64_t mdscr_el1;
+    uint64_t total_hits;
+    uint32_t sessions;
+    uint32_t active_rules;
+    uint32_t log_count;
+    uint32_t log_seq;
+    char logs[SPLYRA_DIAG_TEXT_MAX];
 };
 
 struct splyra_sc_rule_req {
@@ -391,6 +474,8 @@ extern volatile int g_active_policies;
 extern volatile int g_active_tracked_fds;
 extern volatile int g_active_sc_rules;
 extern volatile int g_active_hw_watches;
+extern volatile int g_active_fd_hide_rules;
+extern volatile int g_active_uname_rules;
 extern volatile int g_dyn_hooked[MAX_DYN_SYSCALL_NR];
 
 extern struct splyra_session g_sessions[MAX_SESSIONS];
@@ -399,9 +484,13 @@ extern struct splyra_redirect g_redirects[MAX_REDIRECTS];
 extern struct splyra_maps_rule g_maps_rules[MAX_MAPS_RULES];
 extern struct splyra_policy g_policies[MAX_POLICIES];
 extern struct splyra_tracked_fd g_tracked_fds[MAX_TRACKED_FDS];
+extern struct splyra_fd_hide_rule g_fd_hide_rules[MAX_FD_HIDE_RULES];
+extern struct splyra_uname_rule g_uname_rules[MAX_UNAME_RULES];
 extern struct splyra_sc_rule g_sc_rules[MAX_SC_RULES];
 extern struct splyra_event_ring g_event_rings[MAX_EVENT_RINGS];
 extern struct splyra_hw_watch g_hw_watches[MAX_HW_WATCHES];
+extern char g_diag_lines[SPLYRA_DIAG_LOG_CAP][SPLYRA_DIAG_LINE_LEN];
+extern uint32_t g_diag_head;
 extern uint64_t g_total_hits;
 extern uint64_t g_fd_seq;
 extern uint64_t g_ev_seq;
@@ -441,6 +530,7 @@ extern int g_hooked_openat2;
 extern int g_hooked_faccessat2;
 extern int g_hooked_statx;
 extern int g_hooked_inotify_add_watch;
+extern int g_hooked_uname;
 
 static inline void bridge_lock(void)
 {
@@ -496,8 +586,11 @@ void splyra_clear_all_state_locked(
 int splyra_uid_has_hide_rules_locked(uid_t uid, pid_t tgid);
 int splyra_uid_has_redirects_locked(uid_t uid, pid_t tgid);
 int splyra_uid_has_maps_rules_locked(uid_t uid, pid_t tgid);
+int splyra_uid_has_fd_hide_rules_locked(uid_t uid, pid_t tgid);
 uint32_t splyra_get_effective_policy_locked(uid_t uid, pid_t tgid);
 void splyra_record_policy_hit_locked(uid_t uid, pid_t tgid, uint32_t bit);
+void splyra_diag_log_locked(const char *msg);
+void splyra_diag_log(const char *msg);
 
 /* kpm_fs.c */
 void splyra_before_openat(hook_fargs4_t *args, void *udata);
@@ -510,6 +603,9 @@ void splyra_before_newfstatat(hook_fargs4_t *args, void *udata);
 void splyra_before_statx(hook_fargs5_t *args, void *udata);
 void splyra_before_inotify_add_watch(hook_fargs3_t *args, void *udata);
 void splyra_before_readlinkat(hook_fargs4_t *args, void *udata);
+void splyra_after_readlinkat(hook_fargs4_t *args, void *udata);
+void splyra_before_uname(hook_fargs1_t *args, void *udata);
+void splyra_after_uname(hook_fargs1_t *args, void *udata);
 void splyra_before_getdents64(hook_fargs3_t *args, void *udata);
 void splyra_after_getdents64(hook_fargs3_t *args, void *udata);
 void splyra_before_close(hook_fargs1_t *args, void *udata);

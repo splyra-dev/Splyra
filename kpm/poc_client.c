@@ -27,6 +27,11 @@
 #define SPLYRA_CMD_HWBP_ADD        18UL
 #define SPLYRA_CMD_HWBP_DEL        19UL
 #define SPLYRA_CMD_RULE_SET_ENABLED 20UL
+#define SPLYRA_CMD_DIAG            21UL
+#define SPLYRA_CMD_FD_HIDE_ADD     22UL
+#define SPLYRA_CMD_FD_HIDE_DEL     23UL
+#define SPLYRA_CMD_UNAME_SET       24UL
+#define SPLYRA_CMD_UNAME_CLEAR     25UL
 #define MAX_POLL_BATCH             64
 
 #define SPLYRA_CMD_ADMIN_STATUS    0x100UL
@@ -109,6 +114,34 @@ struct splyra_hwbp_req {
     struct splyra_hw_reg_op reg_ops[4];
 };
 
+struct splyra_uname_req {
+    uint32_t mask;
+    uint32_t _pad;
+    char sysname[65];
+    char nodename[65];
+    char release[65];
+    char version[65];
+    char machine[65];
+    char _pad2[3];
+};
+
+struct splyra_diag_info {
+    char version[16];
+    uint32_t kpver;
+    uint32_t flags;
+    int32_t hwbp_mode;
+    uint32_t brp_slots;
+    uint32_t wrp_slots;
+    uint32_t ring_cap;
+    uint64_t mdscr_el1;
+    uint64_t total_hits;
+    uint32_t sessions;
+    uint32_t active_rules;
+    uint32_t log_count;
+    uint32_t log_seq;
+    char logs[2048];
+};
+
 static uint32_t parse_hw_mode(const char *s)
 {
     if (strcmp(s, "r") == 0)
@@ -167,6 +200,11 @@ static void usage(const char *prog)
             "  %s <hex_token> hwbp-add <tid> <r|w|rw|x> <len> <hex_addr> [once]\n"
             "  %s <hex_token> hwbp-del <rule_id>\n"
             "  %s <hex_token> rule-enable <rule_id> <0|1>\n"
+            "  %s <hex_token> diag\n"
+            "  %s <hex_token> fd-hide <pattern>\n"
+            "  %s <hex_token> fd-unhide <pattern>\n"
+            "  %s <hex_token> uname-set <release>\n"
+            "  %s <hex_token> uname-clear\n"
             "  %s <hex_token> list\n"
             "  %s <hex_token> clear [self]\n"
             "  %s admin-status\n"
@@ -176,7 +214,8 @@ static void usage(const char *prog)
             "Note: data-plane commands must run as target UID (e.g. `su <uid> -c ...`).\n",
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
-            prog, prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
+            prog);
 }
 
 static unsigned long parse_policy_bit(const char *name)
@@ -206,10 +245,13 @@ int main(int argc, char **argv)
     struct splyra_ring_stats rstats;
     struct splyra_mem_req mem_req;
     struct splyra_hwbp_req hwbp_req;
+    struct splyra_uname_req uname_req;
+    struct splyra_diag_info diag_info;
     uint8_t mem_buf[4096];
     int is_poll = 0;
     int is_ring_stats = 0;
     int is_mem_read = 0;
+    int is_diag = 0;
     long rc;
 
     if (argc < 2) {
@@ -224,6 +266,8 @@ int main(int argc, char **argv)
     memset(&rstats, 0, sizeof(rstats));
     memset(&mem_req, 0, sizeof(mem_req));
     memset(&hwbp_req, 0, sizeof(hwbp_req));
+    memset(&uname_req, 0, sizeof(uname_req));
+    memset(&diag_info, 0, sizeof(diag_info));
     memset(mem_buf, 0, sizeof(mem_buf));
 
     if (strcmp(argv[1], "admin-status") == 0) {
@@ -462,6 +506,37 @@ int main(int argc, char **argv)
             cmd = SPLYRA_CMD_RULE_SET_ENABLED;
             arg3 = strtoul(argv[3], NULL, 10);
             arg4 = (strtoul(argv[4], NULL, 10) != 0) ? 1UL : 0UL;
+        } else if (strcmp(op, "diag") == 0) {
+            is_diag = 1;
+            cmd = SPLYRA_CMD_DIAG;
+            arg4 = (unsigned long)&diag_info;
+        } else if (strcmp(op, "fd-hide") == 0) {
+            if (argc < 4) {
+                usage(argv[0]);
+                return 2;
+            }
+            cmd = SPLYRA_CMD_FD_HIDE_ADD;
+            arg3 = (unsigned long)argv[3];
+            arg4 = SPLYRA_RULE_PERSIST_UID;
+        } else if (strcmp(op, "fd-unhide") == 0) {
+            if (argc < 4) {
+                usage(argv[0]);
+                return 2;
+            }
+            cmd = SPLYRA_CMD_FD_HIDE_DEL;
+            arg3 = (unsigned long)argv[3];
+        } else if (strcmp(op, "uname-set") == 0) {
+            if (argc < 4) {
+                usage(argv[0]);
+                return 2;
+            }
+            uname_req.mask = (1U << 2);
+            snprintf(uname_req.release, sizeof(uname_req.release), "%s", argv[3]);
+            cmd = SPLYRA_CMD_UNAME_SET;
+            arg3 = (unsigned long)&uname_req;
+            arg4 = SPLYRA_RULE_PERSIST_UID;
+        } else if (strcmp(op, "uname-clear") == 0) {
+            cmd = SPLYRA_CMD_UNAME_CLEAR;
         } else if (strcmp(op, "list") == 0) {
             cmd = SPLYRA_CMD_LIST;
             arg4 = (unsigned long)out_buf;
@@ -511,6 +586,15 @@ int main(int argc, char **argv)
                (unsigned long long)rstats.dropped,
                rstats.pending,
                rstats.capacity);
+        return 0;
+    }
+    if (is_diag) {
+        printf("\nver=%s kpver=0x%x flags=0x%x hwbp_mode=%d brp=%u wrp=%u ring=%u mdscr=0x%llx hits=%llu sessions=%u rules=%u logs=%u/%u\n%s",
+               diag_info.version, diag_info.kpver, diag_info.flags, diag_info.hwbp_mode,
+               diag_info.brp_slots, diag_info.wrp_slots, diag_info.ring_cap,
+               (unsigned long long)diag_info.mdscr_el1, (unsigned long long)diag_info.total_hits,
+               diag_info.sessions, diag_info.active_rules,
+               diag_info.log_count, diag_info.log_seq, diag_info.logs);
         return 0;
     }
     if (is_mem_read) {

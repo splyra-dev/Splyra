@@ -751,6 +751,287 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         rc = (updated > 0) ? (long)updated : -ENOENT;
         break;
     }
+    case SPLYRA_CMD_DIAG: {
+        struct splyra_diag_info *diag;
+        uint64_t dfr0 = 0;
+        uint64_t mdscr = 0;
+        uint32_t sess_cnt = 0;
+        uint32_t rule_cnt = 0;
+        uint32_t total_logs;
+        uint32_t lcount;
+        uint32_t lstart;
+        uint32_t k;
+        int lpos = 0;
+
+        if (!out_user) {
+            rc = -EINVAL;
+            break;
+        }
+        if (!g_vmalloc || !g_vfree) {
+            rc = -EOPNOTSUPP;
+            break;
+        }
+        diag = (struct splyra_diag_info *)g_vmalloc(sizeof(*diag));
+        if (!diag) {
+            rc = -ENOMEM;
+            break;
+        }
+        memset(diag, 0, sizeof(*diag));
+        splyra_copy_str_safe(diag->version, SPLYRA_KPM_VER, sizeof(diag->version));
+        diag->kpver = kpver;
+        if (g_exit_hook_installed)
+            diag->flags |= SPLYRA_DIAG_FLAG_EXIT_HOOK;
+        if (g_arch_copy_from_user && g_vmalloc && g_vfree)
+            diag->flags |= SPLYRA_DIAG_FLAG_BUF_OPS;
+        if (g_access_process_vm && g_vmalloc && g_vfree)
+            diag->flags |= SPLYRA_DIAG_FLAG_MEM_OPS;
+        if (g_hwbp_hook_mode != 0)
+            diag->flags |= SPLYRA_DIAG_FLAG_HWBP_OPS;
+        if (g_hooked_openat2)
+            diag->flags |= SPLYRA_DIAG_FLAG_OPENAT2;
+        if (g_hooked_faccessat2)
+            diag->flags |= SPLYRA_DIAG_FLAG_FACCESSAT2;
+        if (g_hooked_statx)
+            diag->flags |= SPLYRA_DIAG_FLAG_STATX;
+        if (g_hooked_inotify_add_watch)
+            diag->flags |= SPLYRA_DIAG_FLAG_INOTIFY;
+        if (g_hooked_uname)
+            diag->flags |= SPLYRA_DIAG_FLAG_UNAME;
+
+        diag->hwbp_mode = g_hwbp_hook_mode;
+        diag->ring_cap = SPLYRA_RING_CAP;
+
+        asm volatile(
+            "mrs %0, id_aa64dfr0_el1\n\t"
+            "mrs %1, mdscr_el1\n\t"
+            : "=r"(dfr0), "=r"(mdscr)
+        );
+        diag->brp_slots = (uint32_t)(((dfr0 >> 12) & 0xFULL) + 1ULL);
+        diag->wrp_slots = (uint32_t)(((dfr0 >> 20) & 0xFULL) + 1ULL);
+        diag->mdscr_el1 = mdscr;
+
+        bridge_lock();
+        for (i = 0; i < MAX_SESSIONS; i++) {
+            if (g_sessions[i].active)
+                sess_cnt++;
+        }
+        for (i = 0; i < MAX_RULES; i++) {
+            if (g_rules[i].active)
+                rule_cnt++;
+        }
+        for (i = 0; i < MAX_REDIRECTS; i++) {
+            if (g_redirects[i].active)
+                rule_cnt++;
+        }
+        for (i = 0; i < MAX_MAPS_RULES; i++) {
+            if (g_maps_rules[i].active)
+                rule_cnt++;
+        }
+        for (i = 0; i < MAX_POLICIES; i++) {
+            if (g_policies[i].active && g_policies[i].flags != 0)
+                rule_cnt++;
+        }
+        for (i = 0; i < MAX_SC_RULES; i++) {
+            if (g_sc_rules[i].active)
+                rule_cnt++;
+        }
+        for (i = 0; i < MAX_HW_WATCHES; i++) {
+            if (g_hw_watches[i].active)
+                rule_cnt++;
+        }
+        for (i = 0; i < MAX_FD_HIDE_RULES; i++) {
+            if (g_fd_hide_rules[i].active)
+                rule_cnt++;
+        }
+        for (i = 0; i < MAX_UNAME_RULES; i++) {
+            if (g_uname_rules[i].active)
+                rule_cnt++;
+        }
+        diag->sessions = sess_cnt;
+        diag->active_rules = rule_cnt;
+        diag->total_hits = g_total_hits;
+
+        total_logs = g_diag_head;
+        lcount = (total_logs < SPLYRA_DIAG_LOG_CAP) ? total_logs : SPLYRA_DIAG_LOG_CAP;
+        lstart = total_logs - lcount;
+        diag->log_seq = total_logs;
+        for (k = 0; k < lcount; k++) {
+            const char *line = g_diag_lines[(lstart + k) % SPLYRA_DIAG_LOG_CAP];
+            int w;
+            if (line[0] == '\0')
+                continue;
+            w = snprintf(diag->logs + lpos, (size_t)SPLYRA_DIAG_TEXT_MAX - (size_t)lpos, "%s\n", line);
+            if (w <= 0 || lpos + w >= SPLYRA_DIAG_TEXT_MAX)
+                break;
+            lpos += w;
+            diag->log_count++;
+        }
+        bridge_unlock();
+
+        rc = (splyra_safe_copy_to_user(out_user, diag, sizeof(*diag)) == 0) ? 0L : -EFAULT;
+        g_vfree(diag);
+        break;
+    }
+    case SPLYRA_CMD_FD_HIDE_ADD: {
+        unsigned long flags = (unsigned long)out_user;
+        pid_t rule_tgid = (flags & SPLYRA_RULE_PERSIST_UID) ? 0 : tgid;
+        long n;
+        int slot = -1;
+        if (!in_user) {
+            rc = -EINVAL;
+            break;
+        }
+        n = compat_strncpy_from_user(pat, in_user, sizeof(pat) - 1);
+        if (n <= 0) {
+            rc = -EINVAL;
+            break;
+        }
+        pat[sizeof(pat) - 1] = '\0';
+        if (pat[0] == '\0') {
+            rc = -EINVAL;
+            break;
+        }
+        bridge_lock();
+        if (!splyra_is_authorized_locked(uid, token)) {
+            bridge_unlock();
+            return;
+        }
+        for (i = 0; i < MAX_FD_HIDE_RULES; i++) {
+            if (g_fd_hide_rules[i].active && g_fd_hide_rules[i].uid == uid &&
+                g_fd_hide_rules[i].owner_tgid == rule_tgid &&
+                strcmp(g_fd_hide_rules[i].pattern, pat) == 0) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            for (i = 0; i < MAX_FD_HIDE_RULES; i++) {
+                if (!g_fd_hide_rules[i].active) {
+                    g_fd_hide_rules[i].active = 1;
+                    g_fd_hide_rules[i].uid = uid;
+                    g_fd_hide_rules[i].owner_tgid = rule_tgid;
+                    splyra_copy_str_safe(g_fd_hide_rules[i].pattern, pat, sizeof(g_fd_hide_rules[i].pattern));
+                    g_fd_hide_rules[i].hits = 0;
+                    slot = i;
+                    break;
+                }
+            }
+            splyra_refresh_counts_locked();
+        }
+        bridge_unlock();
+        rc = (slot >= 0) ? slot : -ENOSPC;
+        break;
+    }
+    case SPLYRA_CMD_FD_HIDE_DEL: {
+        long n;
+        int removed = 0;
+        if (!in_user) {
+            rc = -EINVAL;
+            break;
+        }
+        n = compat_strncpy_from_user(pat, in_user, sizeof(pat) - 1);
+        if (n <= 0) {
+            rc = -EINVAL;
+            break;
+        }
+        pat[sizeof(pat) - 1] = '\0';
+        bridge_lock();
+        for (i = 0; i < MAX_FD_HIDE_RULES; i++) {
+            if (g_fd_hide_rules[i].active && g_fd_hide_rules[i].uid == uid &&
+                (g_fd_hide_rules[i].owner_tgid == 0 || g_fd_hide_rules[i].owner_tgid == tgid) &&
+                strcmp(g_fd_hide_rules[i].pattern, pat) == 0) {
+                g_fd_hide_rules[i].active = 0;
+                g_fd_hide_rules[i].owner_tgid = 0;
+                g_fd_hide_rules[i].pattern[0] = '\0';
+                removed++;
+            }
+        }
+        if (removed > 0)
+            splyra_refresh_counts_locked();
+        bridge_unlock();
+        rc = removed;
+        break;
+    }
+    case SPLYRA_CMD_UNAME_SET: {
+        struct splyra_uname_req ureq;
+        unsigned long flags = (unsigned long)out_user;
+        pid_t rule_tgid = (flags & SPLYRA_RULE_PERSIST_UID) ? 0 : tgid;
+        int slot = -1;
+        if (!in_user) {
+            rc = -EINVAL;
+            break;
+        }
+        memset(&ureq, 0, sizeof(ureq));
+        if (splyra_safe_copy_from_user(&ureq, in_user, sizeof(ureq)) != 0) {
+            rc = -EFAULT;
+            break;
+        }
+        ureq.mask &= 0x1FU;
+        if (ureq.mask == 0) {
+            rc = -EINVAL;
+            break;
+        }
+        ureq.sysname[SPLYRA_UNAME_FIELD_LEN - 1] = '\0';
+        ureq.nodename[SPLYRA_UNAME_FIELD_LEN - 1] = '\0';
+        ureq.release[SPLYRA_UNAME_FIELD_LEN - 1] = '\0';
+        ureq.version[SPLYRA_UNAME_FIELD_LEN - 1] = '\0';
+        ureq.machine[SPLYRA_UNAME_FIELD_LEN - 1] = '\0';
+
+        bridge_lock();
+        if (!splyra_is_authorized_locked(uid, token)) {
+            bridge_unlock();
+            return;
+        }
+        for (i = 0; i < MAX_UNAME_RULES; i++) {
+            if (g_uname_rules[i].active && g_uname_rules[i].uid == uid &&
+                g_uname_rules[i].owner_tgid == rule_tgid) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            for (i = 0; i < MAX_UNAME_RULES; i++) {
+                if (!g_uname_rules[i].active) {
+                    slot = i;
+                    g_uname_rules[i].hits = 0;
+                    break;
+                }
+            }
+        }
+        if (slot >= 0) {
+            g_uname_rules[slot].active = 1;
+            g_uname_rules[slot].uid = uid;
+            g_uname_rules[slot].owner_tgid = rule_tgid;
+            g_uname_rules[slot].mask = ureq.mask;
+            splyra_copy_str_safe(g_uname_rules[slot].sysname, ureq.sysname, SPLYRA_UNAME_FIELD_LEN);
+            splyra_copy_str_safe(g_uname_rules[slot].nodename, ureq.nodename, SPLYRA_UNAME_FIELD_LEN);
+            splyra_copy_str_safe(g_uname_rules[slot].release, ureq.release, SPLYRA_UNAME_FIELD_LEN);
+            splyra_copy_str_safe(g_uname_rules[slot].version, ureq.version, SPLYRA_UNAME_FIELD_LEN);
+            splyra_copy_str_safe(g_uname_rules[slot].machine, ureq.machine, SPLYRA_UNAME_FIELD_LEN);
+            splyra_refresh_counts_locked();
+        }
+        bridge_unlock();
+        rc = (slot >= 0) ? slot : -ENOSPC;
+        break;
+    }
+    case SPLYRA_CMD_UNAME_CLEAR: {
+        int removed = 0;
+        bridge_lock();
+        for (i = 0; i < MAX_UNAME_RULES; i++) {
+            if (g_uname_rules[i].active && g_uname_rules[i].uid == uid &&
+                (g_uname_rules[i].owner_tgid == 0 || g_uname_rules[i].owner_tgid == tgid)) {
+                g_uname_rules[i].active = 0;
+                g_uname_rules[i].owner_tgid = 0;
+                g_uname_rules[i].mask = 0;
+                removed++;
+            }
+        }
+        if (removed > 0)
+            splyra_refresh_counts_locked();
+        bridge_unlock();
+        rc = removed;
+        break;
+    }
     case SPLYRA_CMD_CLEAR: {
         int all_uid = ((unsigned long)in_user != 0) ? 1 : 0;
         int removed = 0;
@@ -864,6 +1145,39 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
                                  g_hw_watches[i].user_disabled ? 0 : 1,
                                  (unsigned long long)g_hw_watches[i].addr,
                                  (unsigned long long)g_hw_watches[i].hits);
+                if (w > 0) {
+                    if (pos + w >= (int)sizeof(resp)) {
+                        pos = (int)sizeof(resp) - 1;
+                        goto list_done;
+                    }
+                    pos += w;
+                }
+            }
+        }
+        for (i = 0; i < MAX_FD_HIDE_RULES; i++) {
+            if (g_fd_hide_rules[i].active && g_fd_hide_rules[i].uid == uid &&
+                (g_fd_hide_rules[i].owner_tgid == 0 || g_fd_hide_rules[i].owner_tgid == tgid)) {
+                int w = snprintf(resp + pos, sizeof(resp) - (size_t)pos,
+                                 "fdhide[%d]:%s (tgid=%d hits=%llu)\n",
+                                 i, g_fd_hide_rules[i].pattern, g_fd_hide_rules[i].owner_tgid,
+                                 (unsigned long long)g_fd_hide_rules[i].hits);
+                if (w > 0) {
+                    if (pos + w >= (int)sizeof(resp)) {
+                        pos = (int)sizeof(resp) - 1;
+                        goto list_done;
+                    }
+                    pos += w;
+                }
+            }
+        }
+        for (i = 0; i < MAX_UNAME_RULES; i++) {
+            if (g_uname_rules[i].active && g_uname_rules[i].uid == uid &&
+                (g_uname_rules[i].owner_tgid == 0 || g_uname_rules[i].owner_tgid == tgid)) {
+                int w = snprintf(resp + pos, sizeof(resp) - (size_t)pos,
+                                 "uname[%d]:mask=0x%x rel=%s (tgid=%d hits=%llu)\n",
+                                 i, g_uname_rules[i].mask, g_uname_rules[i].release,
+                                 g_uname_rules[i].owner_tgid,
+                                 (unsigned long long)g_uname_rules[i].hits);
                 if (w > 0) {
                     if (pos + w >= (int)sizeof(resp)) {
                         pos = (int)sizeof(resp) - 1;

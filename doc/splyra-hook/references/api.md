@@ -1195,41 +1195,45 @@ end
 
 ## 12. Kernel 模块 (`require("Kernel")`)
 
-基于 KernelPatch 常驻桥接模块 `splyra_bridge.kpm`（v0.6.1+）的内核级反检测与系统调用引擎（当前仅限 `arm64-v8a`，需设备通过 APatch 加载配套 `splyra_bridge.kpm` 并在 Splyra 设置中开启 Root 模式）。相比用户态 Hook，它直接工作在 Linux 系统调用与进程页表上下文中，可直接捕获/伪装加固二进制里的内联 `svc #0` 系统调用且不触碰目标 `.text` 段字节。
+基于 KernelPatch 常驻桥接模块 `splyra_bridge.kpm`（v0.7.0+）的内核级反检测与系统调用引擎（当前仅限 `arm64-v8a`，需设备通过 APatch 加载配套 `splyra_bridge.kpm` 并在 Splyra 设置中开启 Root 模式）。相比用户态 Hook，它直接工作在 Linux 系统调用与进程页表上下文中，可直接捕获/伪装加固二进制里的内联 `svc #0` 系统调用且不触碰目标 `.text` 段字节。
 
 ### 12.1 授权握手、时机、并发上限与独立打包降级
 
 - **零 SuperKey 自动授权**：在 Splyra 设置页开启 Root 模式后，无论是 App 内部署还是通过 `./splyra -p <pkg> -s / -P / push / resume` 推送，Splyra 都会通过 `libsu` `RootService` 向 `splyra_bridge.kpm` 申请目标包 UID 的随机 64 位 Session Token，并写入由 LSPosed 框架托管的 RemoteFile（`splyra_kp_token_<pkg>`）；脚本启动前 `SplyraModule` 会自动完成注入，`Lua` 中可直接调用 `Kernel.isAvailable()`。
 - **进程生命周期隔离**：从目标进程注册的所有规则、策略与事件 RingBuffer 默认绑定当前 `TGID`；在 `Splyra.reset()`、CLI `scripts clear`、`Kernel.clear()` 或目标进程退出时（内核 `do_exit` Hook），所有规则与内存自动回收清理，不会污染系统或其它进程。
 - **调用时机与搭配使用**：
-  - `hidePath` / `redirectPath` / `hideMaps` / `hideTracerPid` / `blockPtrace` / `blockSelfKill` / `traceSyscall` / `hookSyscall` 不依赖 `.so` 加载，**越早越好**：建议直接写在脚本顶层或 `onNativeInit()` 内（运行在 `onModuleLoaded` 最早阶段，早于 `Application` 与多数业务 `.so` 初始化）。
-  - `readMem` / `writeMem` / `watchHw` 依赖目标虚拟地址，需等对应 `.so` 映射进内存后在 `Native.onLoad("libxxx.so", function(mod) ... end)`（或 REPL）中调用。
-  - `Kernel` 可与 `Native` / `Java` / `Ui.HookSwitch` 自由搭配使用：`ev.pc` / `ev.lr` 可直接传入 `Native.resolve()`，全部规则句柄兼容 `Ui.HookSwitch`（同一地址避免同时混用 `Native.patchHex` 与 `Kernel.writeMem`）。
+  - `hidePath` / `redirectPath` / `hideMaps` / `hideFd` / `spoofUname` / `hideTracerPid` / `blockPtrace` / `blockSelfKill` / `traceSyscall` / `hookSyscall` 不依赖 `.so` 加载，**越早越好**：建议直接写在脚本顶层或 `onNativeInit()` 内（运行在 `onModuleLoaded` 最早阶段，早于 `Application` 与多数业务 `.so` 初始化）。
+  - `readMem` / `writeMem` / `patchBytes` / `patchHex` / `nop` / `retBool` / `retInt` / `scanMem` / `watchHw` 依赖目标虚拟地址，需等对应 `.so` 映射进内存后在 `Native.onLoad("libxxx.so", function(mod) ... end)`（或 REPL）中调用。
+  - `Kernel` 可与 `Native` / `Java` / `Ui.HookSwitch` 自由搭配使用：`ev.pc` / `ev.lr` 可直接传入 `Native.resolve()`，全部规则句柄与 `Kernel.patch*`/`nop`/`retBool`/`retInt` 补丁句柄均兼容 `Ui.HookSwitch`（同一地址避免同时混用 `Native.patchHex` 与 `Kernel.patch*` / `Kernel.writeMem`）。
 - **多应用并发与内核资源上限**：KPM 按 `uid + owner_tgid` 隔离，**支持多个目标应用同时启动运行**；全局静态槽位池上限如下：
   - 并发授权会话：最多 **16** 个不同 UID（`MAX_SESSIONS`）；并发异步事件 RingBuffer：最多 **8** 个进程（`MAX_EVENT_RINGS`，每环容量 **512** 条、`pollEvents` 单次上限 **64** 条、`str` 最长 **255** 字节保留尾部）；
-  - 全局规则池：`hidePath` **64** 条、`redirectPath` **32** 条、`hideMaps` **32** 条、策略 **32** 项、`traceSyscall`/`hookSyscall` **64** 条、`watchHw` **16** 槽位（单线程受 ARM64 硬件调试寄存器限制约 4 执行断点 + 4 观察点）、单次 `readMem`/`writeMem` 上限 **256 KiB**、`setRegs` 单条最多 **4** 个寄存器。
+  - 全局规则池：`hidePath` **64** 条、`redirectPath` **32** 条、`hideMaps` **32** 条、`hideFd` **32** 条、`spoofUname` **16** 条、策略 **32** 项、`traceSyscall`/`hookSyscall` **64** 条、`watchHw` **16** 槽位（单线程受 ARM64 硬件调试寄存器限制约 4 执行断点 + 4 观察点）、单次 `readMem`/`writeMem` 上限 **256 KiB**、`setRegs` 单条最多 **4** 个寄存器。
 - **独立打包模块（Standalone APK）降级行为**：独立 Xposed 模块默认不注入 KPM Token，但 `require("Kernel")` 不会抛错：`Kernel.isAvailable()` 返回 `false`，其余 `Kernel.*` 接口优雅返回 `(nil, "Kernel session token not set ...")` 而不会崩溃。请务必先判断 `if Kernel.isAvailable() then ... end`，不要在未检测时直接 `assert(...)`，即可让同一份脚本兼容独立模块与调试环境。
 
 | API | 说明 | 返回值 |
 | :--- | :--- | :--- |
 | `Kernel.isAvailable()` | 检测配套 `splyra_bridge.kpm` 是否已加载且当前进程已完成授权握手 | `boolean` |
 | `Kernel.ping()` | 探测内核桥接模块版本、`kpver` 及当前 `uid`/`tgid` | `string \| nil, err` |
+| `Kernel.diag()` | 查询内核诊断信息：`version`/`kpver`/`hwbpMode`/`brpSlots`/`wrpSlots`/`mdscrEl1`/`hooks`（含 `openat2`/`faccessat2`/`statx`/`inotify`/`uname` 状态）及最近 32 条环形日志 `logs`（`v0.7.0+`） | `table \| nil, err` |
 | `Kernel.setToken(hexStrOrNum)` / `Kernel.getToken()` | 手动覆盖或读取当前会话 64 位十六进制 Token（一般无需手动调用；传 `nil` 清空） | `boolean, [err]` / `string \| nil` |
-| `Kernel.listRules()` | 查看当前进程/UID 的全部活跃隐藏/重定向/Maps/策略/Syscall 规则与命中次数 | `string \| nil, err` |
+| `Kernel.listRules()` | 查看当前进程/UID 的全部活跃隐藏/重定向/Maps/FD/Uname/策略/Syscall 规则与命中次数 | `string \| nil, err` |
 | `Kernel.clear([opts])` | 清空当前进程在内核态与本地的全部规则、策略与回调引用；传 `{ allUid = true }` 时一并清空同 UID 其它进程与 UID 持久规则 | `integer \| nil, err` |
 
 ### 12.2 文件路径伪装、Maps 过滤与反反调试策略
 
-所有路径、Maps 与反调试策略 API 均返回统一 `HookHandle`（支持 `:enable([bool])`、`:isEnabled()`、`:unhook()`、`:isUnhooked()`，可直接传给 `Ui.HookSwitch` 一键开关）：
+所有路径、Maps、FD/Uname 伪装与反调试策略 API 均返回统一 `HookHandle`（支持 `:enable([bool])`、`:isEnabled()`、`:unhook()`、`:isUnhooked()`，可直接传给 `Ui.HookSwitch` 一键开关）：
 
 | API | 说明 | 返回值 |
 | :--- | :--- | :--- |
 | `Kernel.hidePath(pattern)` | 在内核 Syscall 层（`openat`/`openat2`/`faccessat`/`faccessat2`/`newfstatat`/`statx`/`readlinkat`/`inotify_add_watch`/`getdents64`）隐藏路径与目录枚举项 | `handle \| nil, err` |
 | `Kernel.unhidePath(pattern)` | 按子串移除路径隐藏规则，返回移除数量 | `integer \| nil, err` |
-| `Kernel.redirectPath(fromPattern, toPath)` | 命中 `fromPattern` 时在内核态将路径参数替换为 `toPath`（涵盖 `statx` / `inotify_add_watch`） | `handle \| nil, err` |
+| `Kernel.redirectPath(fromPattern, toPath)` | 命中 `fromPattern` 时在内核态将路径参数替换为 `toPath`（涵盖 `statx` / `inotify_add_watch`），且自动记录原始路径以便 `readlinkat("/proc/*/fd/<fd>")` 返回真实来源路径而非伪造目标路径（`v0.7.0+`） | `handle \| nil, err` |
 | `Kernel.unredirectPath(fromPattern)` | 按 `fromPattern` 移除路径重定向规则，返回移除数量 | `integer \| nil, err` |
 | `Kernel.hideMaps(keywordOrList)` | 实时剔除目标读取 `/proc/self/maps`（含 `smaps`、`mountinfo`、`mounts` 及 `/proc/<tgid>/maps`）中匹配关键字的行；支持单字符串或数组，可与 `openat` 通用 Syscall 规则安全共存 | `handle \| nil, err` |
 | `Kernel.unhideMaps(keyword)` | 移除指定 `maps` 过滤关键字 | `integer \| nil, err` |
+| `Kernel.hideFd(pattern)` | 隐藏目标路径匹配 `pattern` 的 `/proc/*/fd/<n>` 目录项与 `readlinkat("/proc/*/fd/<n>")` 符号链接（返回 `-ENOENT`，`v0.7.0+`） | `handle \| nil, err` |
+| `Kernel.unhideFd(pattern)` | 按匹配子串移除 FD 隐藏规则，返回移除数量（`v0.7.0+`） | `integer \| nil, err` |
+| `Kernel.spoofUname(opts)` | 拦截 `__NR_uname` 并篡改 `utsname` 字段：`opts = { sysname, nodename, release, version, machine }`（每项最多 64 字节，`v0.7.0+`） | `handle \| nil, err` |
 | `Kernel.hideTracerPid([enabled])` | 实时将读取 `/proc/*/status` 返回的 `TracerPid` 改写为 `0`（默认 `true`），可与 `openat` 通用 Syscall 规则共存 | `handle \| nil, err` |
 | `Kernel.blockPtrace([enabled])` | 拦截内联/直调 `ptrace` 反调试探测（`PTRACE_TRACEME` 伪装返回 `0`，`ATTACH`/`SEIZE` 返回 `-EPERM`） | `handle \| nil, err` |
 | `Kernel.blockSelfKill([enabled], [opts])` | 拦截针对自身的致命信号（`kill`/`tkill`/`tgkill`）及非零 `exit_group`；`opts = { blockExitGroup = true }` 可一并拦 `exit_group(0)` | `handle \| nil, err` |
@@ -1281,14 +1285,17 @@ function onNativeInit()
 end
 ```
 
-### 12.4 无痕内存读写与 ARM64 硬件断点
+### 12.4 无痕内存读写、COW 热补丁、特征码扫描与 ARM64 硬件断点
 
-基于内核 `access_process_vm` / `access_remote_vm` 与 `register_user_hw_breakpoint` + `perf_event_output_forward` / `perf_bp_event` Hook（`splyra_bridge.kpm` v0.6.1+），不经过 `ptrace`、不打开 `/proc/pid/mem`、也不调用 `mprotect` 或改写 `.text` 字节即可完成内存读写、代码段静默热补丁与硬件级断点/观察点监控。
+基于内核 `access_process_vm` / `access_remote_vm`（`FOLL_FORCE`）与 `register_user_hw_breakpoint` + `perf_event_output_forward` / `perf_bp_event` Hook（`splyra_bridge.kpm` v0.7.0+），不经过 `ptrace`、不打开 `/proc/pid/mem`、也不调用 `mprotect`（`/proc/maps` 仍保持 `r-xp`）即可完成内存读写、COW 静默热补丁、受保护段特征码扫描与硬件断点/观察点监控。
 
 | API | 说明 | 返回值 |
 | :--- | :--- | :--- |
 | `Kernel.readMem(addr, len, [opts])` | 无痕读取用户态内存（`len` 范围 `1..262144`，携带 `FOLL_FORCE` 可读隐藏/保护页）；`opts = { pid }`（默认当前进程，非 Root 限同 UID 进程） | `string \| nil, err` |
 | `Kernel.writeMem(addr, data, [opts])` | 无痕写入用户态内存（支持 Lua 字符串、Java `byte[]`、`ByteBuffer`，写后自动 `flush_icache_all`）；`opts = { pid, force = true }`，开启 `force` 可走 COW 写 `.text` 只读页且 `/proc/maps` 仍保持 `r-xp` | `integer \| nil, err` |
+| `Kernel.patchBytes(addr, bytes, [opts])` / `Kernel.patchHex(addr, hexStr, [opts])` | 基于 `readMem` 备份原字节 + `writeMem(force=true)` COW 写入的无痕热补丁语法糖（`1..64` 字节，`opts = { pid, force = true, apply = true }`）。**注意区分格式**：`patchBytes` 接收**原始二进制字节**（如 `"\x1f\x20\x03\xd5"` / `byte[]`；若传 `"4142"` 会按 ASCII 写入），十六进制文本请用 `patchHex(addr, "1F 20 03 D5")`；返回句柄同时实现 `MemoryPatch`（`:modify()`/`:restore()`/`:isApplied()`）与 `HookHandle`（`:enable([bool])`/`:isEnabled()`/`:unhook()`/`Splyra.reset()` 自动还原）（`v0.7.0+`） | `patch \| nil, err` |
+| `Kernel.nop(addr, [count=1], [opts])` / `Kernel.retBool(addr, [val=true], [opts])` / `Kernel.retInt(addr, val, [opts])` | 常用 ARM64 无痕 COW 补丁快捷构造器：`nop`（`1..16` 条）、`retBool`、`retInt`（32 位整数），均不触发 `mprotect` 且兼容 `Ui.HookSwitch` 与 `Splyra.reset()` 自动还原（`v0.7.0+`） | `patch \| nil, err` |
+| `Kernel.scanMem(pattern, [opts])` / `Kernel.scanMem(moduleName, pattern, [opts])` | 基于内核 `FOLL_FORCE` 页表读取的 IDA 通配符扫描器（支持 `??`/`?`，最长 128 字节）；`opts = { module, start, endAddr, size, perms, pid, limit = 64 }`（`limit` 上限 1024）。未指定 `perms` 时连同 `---p` 保护段一并扫描且跳过未映射空洞不崩溃（`v0.7.0+`） | `Ptr[] \| nil, err` |
 | `Kernel.watchHw(addr, [opts], [cb])` | 安装 ARM64 硬件断点/观察点并自动完成单步重装；`opts = { mode = "x"\|"w"\|"r"\|"rw", size = 1\|2\|4\|8, tid = 0, once = false, setRegs = { x0 = ..., pc = "lr" }, setReg, onHit }` | `handle \| nil, err` |
 
 - **约束与自动多槽位**：

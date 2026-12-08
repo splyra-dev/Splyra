@@ -6,6 +6,7 @@ const bionic = @import("../head/bionic.zig");
 const log = @import("../libs/log.zig");
 const sync = @import("../core/sync.zig");
 const lua_engine = @import("../runtime/lua_engine.zig");
+const memory = @import("../memory/mod.zig");
 const helpers = @import("helpers.zig");
 
 const TAG: [*:0]const u8 = "SplyraKernel";
@@ -31,6 +32,11 @@ const CMD_MEM_WRITE: usize = 17;
 const CMD_HWBP_ADD: usize = 18;
 const CMD_HWBP_DEL: usize = 19;
 const CMD_RULE_SET_ENABLED: usize = 20;
+const CMD_DIAG: usize = 21;
+const CMD_FD_HIDE_ADD: usize = 22;
+const CMD_FD_HIDE_DEL: usize = 23;
+const CMD_UNAME_SET: usize = 24;
+const CMD_UNAME_CLEAR: usize = 25;
 
 const CMD_ADMIN_STATUS: usize = 0x100;
 const CMD_ADMIN_GRANT: usize = 0x101;
@@ -71,6 +77,25 @@ const HW_MAX_REG_OPS: usize = 4;
 const HW_REG_SP: i32 = 31;
 const HW_REG_PC: i32 = 32;
 const HW_REG_PC_TO_LR: i32 = 33;
+
+const UNAME_FIELD_LEN: usize = 65;
+const UNAME_F_SYSNAME: u32 = 1 << 0;
+const UNAME_F_NODENAME: u32 = 1 << 1;
+const UNAME_F_RELEASE: u32 = 1 << 2;
+const UNAME_F_VERSION: u32 = 1 << 3;
+const UNAME_F_MACHINE: u32 = 1 << 4;
+
+const DIAG_FLAG_EXIT_HOOK: u32 = 1 << 0;
+const DIAG_FLAG_BUF_OPS: u32 = 1 << 1;
+const DIAG_FLAG_MEM_OPS: u32 = 1 << 2;
+const DIAG_FLAG_HWBP_OPS: u32 = 1 << 3;
+const DIAG_FLAG_OPENAT2: u32 = 1 << 4;
+const DIAG_FLAG_FACCESSAT2: u32 = 1 << 5;
+const DIAG_FLAG_STATX: u32 = 1 << 6;
+const DIAG_FLAG_INOTIFY: u32 = 1 << 7;
+const DIAG_FLAG_UNAME: u32 = 1 << 8;
+
+const KERNEL_SCAN_MAX_LIMIT: usize = 1024;
 
 pub const ScRuleReq = extern struct {
     nr: u32 = 0,
@@ -132,12 +157,42 @@ pub const HwbpReq = extern struct {
     reg_ops: [HW_MAX_REG_OPS]HwbpRegOp = @splat(.{}),
 };
 
+pub const UnameReq = extern struct {
+    mask: u32 = 0,
+    _pad: u32 = 0,
+    sysname: [UNAME_FIELD_LEN]u8 = @splat(0),
+    nodename: [UNAME_FIELD_LEN]u8 = @splat(0),
+    release: [UNAME_FIELD_LEN]u8 = @splat(0),
+    version: [UNAME_FIELD_LEN]u8 = @splat(0),
+    machine: [UNAME_FIELD_LEN]u8 = @splat(0),
+    _pad2: [3]u8 = @splat(0),
+};
+
+pub const DiagInfo = extern struct {
+    version: [16]u8 = @splat(0),
+    kpver: u32 = 0,
+    flags: u32 = 0,
+    hwbp_mode: i32 = 0,
+    brp_slots: u32 = 0,
+    wrp_slots: u32 = 0,
+    ring_cap: u32 = 0,
+    mdscr_el1: u64 = 0,
+    total_hits: u64 = 0,
+    sessions: u32 = 0,
+    active_rules: u32 = 0,
+    log_count: u32 = 0,
+    log_seq: u32 = 0,
+    logs: [2048]u8 = @splat(0),
+};
+
 comptime {
     if (@sizeOf(ScRuleReq) != 96) @compileError("ScRuleReq ABI size mismatch");
     if (@sizeOf(KernelEvent) != 384) @compileError("KernelEvent ABI size mismatch");
     if (@sizeOf(RingStats) != 16) @compileError("RingStats ABI size mismatch");
     if (@sizeOf(MemReq) != 32) @compileError("MemReq ABI size mismatch");
     if (@sizeOf(HwbpReq) != 96) @compileError("HwbpReq ABI size mismatch");
+    if (@sizeOf(UnameReq) != 336) @compileError("UnameReq ABI size mismatch");
+    if (@sizeOf(DiagInfo) != 2120) @compileError("DiagInfo ABI size mismatch");
     if (@offsetOf(KernelEvent, "args") != 40) @compileError("KernelEvent args offset mismatch");
     if (@offsetOf(KernelEvent, "pc") != 96) @compileError("KernelEvent pc offset mismatch");
     if (@offsetOf(KernelEvent, "lr") != 104) @compileError("KernelEvent lr offset mismatch");
@@ -904,7 +959,167 @@ fn markHandleUnhooked(L: ?*lua.lua_State) void {
     lua.lua_setfield(L, 1, "_enabled");
 }
 
-fn l_hide_rule_unhook(L: ?*lua.lua_State) callconv(.c) c_int {
+fn PatternRuleOps(comptime add_cmd: usize, comptime del_cmd: usize) type {
+    return struct {
+        fn unhook(L: ?*lua.lua_State) callconv(.c) c_int {
+            if (checkAndUnmarkHandle(L)) {
+                lua.lua_pushboolean(L, 0);
+                return 1;
+            }
+            if (!isHandleEnabled(L, 1)) {
+                markHandleUnhooked(L);
+                lua.lua_pushboolean(L, 1);
+                return 1;
+            }
+            var pat_buf: [MAX_PATTERN_LEN + 1]u8 = undefined;
+            const pat_z = readStringFieldZ(L, 1, "pattern", MAX_PATTERN_LEN, &pat_buf) orelse {
+                lua.lua_pushboolean(L, 0);
+                return 1;
+            };
+            switch (callBridgePrctl(del_cmd, pat_z, null)) {
+                .ok => |cnt| {
+                    markHandleUnhooked(L);
+                    lua.lua_pushboolean(L, if (cnt > 0) 1 else 0);
+                    return 1;
+                },
+                .err => |msg| {
+                    lua.lua_pushboolean(L, 0);
+                    lua.lua_pushstring(L, msg);
+                    return 2;
+                },
+            }
+        }
+
+        fn enable(L: ?*lua.lua_State) callconv(.c) c_int {
+            const want = switch (beginHandleEnable(L)) {
+                .done => |n| return n,
+                .toggle => |w| w,
+            };
+            var pat_buf: [MAX_PATTERN_LEN + 1]u8 = undefined;
+            const pat_z = readStringFieldZ(L, 1, "pattern", MAX_PATTERN_LEN, &pat_buf) orelse {
+                lua.lua_pushboolean(L, 0);
+                return 1;
+            };
+            const cmd = if (want) add_cmd else del_cmd;
+            switch (callBridgePrctl(cmd, pat_z, null)) {
+                .ok => {
+                    lua.lua_pushboolean(L, if (want) 1 else 0);
+                    lua.lua_setfield(L, 1, "_enabled");
+                    lua.lua_pushboolean(L, 1);
+                    return 1;
+                },
+                .err => |msg| {
+                    lua.lua_pushboolean(L, 0);
+                    lua.lua_pushstring(L, msg);
+                    return 2;
+                },
+            }
+        }
+    };
+}
+
+const HidePathOps = PatternRuleOps(CMD_HIDE_ADD, CMD_HIDE_DEL);
+const HideFdOps = PatternRuleOps(CMD_FD_HIDE_ADD, CMD_FD_HIDE_DEL);
+
+fn patternRuleAdd(
+    L: ?*lua.lua_State,
+    comptime add_cmd: usize,
+    unhook_fn: lua.lua_CFunction,
+    enable_fn: lua.lua_CFunction,
+    session_kind: [*:0]const u8,
+) c_int {
+    var pat_buf: [MAX_PATTERN_LEN + 1]u8 = undefined;
+    const pat_z = checkPatternBuf(L, 1, &pat_buf) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "pattern must be 1..63 non-NUL bytes");
+        return 2;
+    };
+    const pat_slice = std.mem.span(pat_z);
+    switch (callBridgePrctl(add_cmd, pat_z, null)) {
+        .ok => |slot| return pushRuleHandleCommon(
+            L,
+            "pattern",
+            pat_slice,
+            null,
+            "",
+            slot,
+            unhook_fn,
+            enable_fn,
+            session_kind,
+        ),
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    }
+}
+
+fn patternRuleDel(L: ?*lua.lua_State, comptime del_cmd: usize) c_int {
+    var pat_buf: [MAX_PATTERN_LEN + 1]u8 = undefined;
+    const pat_z = checkPatternBuf(L, 1, &pat_buf) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "pattern must be 1..63 non-NUL bytes");
+        return 2;
+    };
+    switch (callBridgePrctl(del_cmd, pat_z, null)) {
+        .ok => |cnt| {
+            lua.lua_pushinteger(L, @intCast(cnt));
+            return 1;
+        },
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    }
+}
+
+/// Kernel.hidePath(pattern) -> RuleHandle | (nil, err)
+fn l_hide_path(L: ?*lua.lua_State) callconv(.c) c_int {
+    return patternRuleAdd(L, CMD_HIDE_ADD, HidePathOps.unhook, HidePathOps.enable, "kernel_hide");
+}
+
+/// Kernel.unhidePath(pattern) -> count | (nil, err)
+fn l_unhide_path(L: ?*lua.lua_State) callconv(.c) c_int {
+    return patternRuleDel(L, CMD_HIDE_DEL);
+}
+
+/// Kernel.hideFd(pattern) -> RuleHandle | (nil, err)
+fn l_hide_fd(L: ?*lua.lua_State) callconv(.c) c_int {
+    return patternRuleAdd(L, CMD_FD_HIDE_ADD, HideFdOps.unhook, HideFdOps.enable, "kernel_fd_hide");
+}
+
+/// Kernel.unhideFd(pattern) -> count | (nil, err)
+fn l_unhide_fd(L: ?*lua.lua_State) callconv(.c) c_int {
+    return patternRuleDel(L, CMD_FD_HIDE_DEL);
+}
+
+fn copyUnameField(
+    L: ?*lua.lua_State,
+    table_idx: c_int,
+    field: [*:0]const u8,
+    bit: u32,
+    dst: *[UNAME_FIELD_LEN]u8,
+    mask: *u32,
+) ?[*:0]const u8 {
+    lua.lua_getfield(L, table_idx, field);
+    defer lua.lua_pop(L, 1);
+    if (lua.lua_isnil(L, -1)) return null;
+    if (lua.lua_type(L, -1) != lua.LUA_TSTRING) return "uname fields must be strings";
+    var len: usize = 0;
+    const ptr = lua.lua_tolstring(L, -1, &len);
+    const slice = if (ptr != null and len > 0) ptr[0..len] else "";
+    if (slice.len >= UNAME_FIELD_LEN or std.mem.indexOfScalar(u8, slice, 0) != null) {
+        return "uname field must be 0..64 non-NUL bytes";
+    }
+    @memset(dst, 0);
+    if (slice.len > 0) @memcpy(dst[0..slice.len], slice);
+    mask.* |= bit;
+    return null;
+}
+
+fn l_uname_unhook(L: ?*lua.lua_State) callconv(.c) c_int {
     if (checkAndUnmarkHandle(L)) {
         lua.lua_pushboolean(L, 0);
         return 1;
@@ -914,12 +1129,7 @@ fn l_hide_rule_unhook(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_pushboolean(L, 1);
         return 1;
     }
-    var pat_buf: [MAX_PATTERN_LEN + 1]u8 = undefined;
-    const pat_z = readStringFieldZ(L, 1, "pattern", MAX_PATTERN_LEN, &pat_buf) orelse {
-        lua.lua_pushboolean(L, 0);
-        return 1;
-    };
-    switch (callBridgePrctl(CMD_HIDE_DEL, pat_z, null)) {
+    switch (callBridgePrctlRaw(CMD_UNAME_CLEAR, 0, 0)) {
         .ok => |cnt| {
             markHandleUnhooked(L);
             lua.lua_pushboolean(L, if (cnt > 0) 1 else 0);
@@ -933,20 +1143,43 @@ fn l_hide_rule_unhook(L: ?*lua.lua_State) callconv(.c) c_int {
     }
 }
 
-fn l_hide_rule_enable(L: ?*lua.lua_State) callconv(.c) c_int {
+fn l_uname_enable(L: ?*lua.lua_State) callconv(.c) c_int {
     const want = switch (beginHandleEnable(L)) {
         .done => |n| return n,
         .toggle => |w| w,
     };
-    var pat_buf: [MAX_PATTERN_LEN + 1]u8 = undefined;
-    const pat_z = readStringFieldZ(L, 1, "pattern", MAX_PATTERN_LEN, &pat_buf) orelse {
+    if (!want) {
+        switch (callBridgePrctlRaw(CMD_UNAME_CLEAR, 0, 0)) {
+            .ok => {
+                lua.lua_pushboolean(L, 0);
+                lua.lua_setfield(L, 1, "_enabled");
+                lua.lua_pushboolean(L, 1);
+                return 1;
+            },
+            .err => |msg| {
+                lua.lua_pushboolean(L, 0);
+                lua.lua_pushstring(L, msg);
+                return 2;
+            },
+        }
+    }
+    lua.lua_getfield(L, 1, "_req_bytes");
+    defer lua.lua_pop(L, 1);
+    if (lua.lua_type(L, -1) != lua.LUA_TSTRING) {
         lua.lua_pushboolean(L, 0);
         return 1;
-    };
-    const cmd = if (want) CMD_HIDE_ADD else CMD_HIDE_DEL;
-    switch (callBridgePrctl(cmd, pat_z, null)) {
+    }
+    var rlen: usize = 0;
+    const rptr = lua.lua_tolstring(L, -1, &rlen);
+    if (rptr == null or rlen < @sizeOf(UnameReq)) {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    }
+    var req: UnameReq = .{};
+    @memcpy(std.mem.asBytes(&req), rptr[0..@sizeOf(UnameReq)]);
+    switch (callBridgePrctlRaw(CMD_UNAME_SET, @intFromPtr(&req), 0)) {
         .ok => {
-            lua.lua_pushboolean(L, if (want) 1 else 0);
+            lua.lua_pushboolean(L, 1);
             lua.lua_setfield(L, 1, "_enabled");
             lua.lua_pushboolean(L, 1);
             return 1;
@@ -959,46 +1192,58 @@ fn l_hide_rule_enable(L: ?*lua.lua_State) callconv(.c) c_int {
     }
 }
 
-/// Kernel.hidePath(pattern) -> RuleHandle | (nil, err)
-fn l_hide_path(L: ?*lua.lua_State) callconv(.c) c_int {
-    var pat_buf: [MAX_PATTERN_LEN + 1]u8 = undefined;
-    const pat_z = checkPatternBuf(L, 1, &pat_buf) orelse {
+/// Kernel.spoofUname(opts) -> HookHandle | (nil, err)
+fn l_spoof_uname(L: ?*lua.lua_State) callconv(.c) c_int {
+    if (lua.lua_type(L, 1) != lua.LUA_TTABLE) {
         lua.lua_pushnil(L);
-        lua.lua_pushstring(L, "pattern must be 1..63 non-NUL bytes");
+        lua.lua_pushstring(L, "spoofUname expects opts table");
         return 2;
-    };
-    const pat_slice = std.mem.span(pat_z);
-    switch (callBridgePrctl(CMD_HIDE_ADD, pat_z, null)) {
-        .ok => |slot| return pushRuleHandleCommon(
-            L,
-            "pattern",
-            pat_slice,
-            null,
-            "",
-            slot,
-            l_hide_rule_unhook,
-            l_hide_rule_enable,
-            "kernel_hide",
-        ),
-        .err => |msg| {
-            lua.lua_pushnil(L);
-            lua.lua_pushstring(L, msg);
-            return 2;
-        },
     }
-}
-
-/// Kernel.unhidePath(pattern) -> count | (nil, err)
-fn l_unhide_path(L: ?*lua.lua_State) callconv(.c) c_int {
-    var pat_buf: [MAX_PATTERN_LEN + 1]u8 = undefined;
-    const pat_z = checkPatternBuf(L, 1, &pat_buf) orelse {
-        lua.lua_pushnil(L);
-        lua.lua_pushstring(L, "pattern must be 1..63 non-NUL bytes");
-        return 2;
+    var req: UnameReq = .{};
+    const fields = [_]struct { name: [*:0]const u8, bit: u32, dst: *[UNAME_FIELD_LEN]u8 }{
+        .{ .name = "sysname", .bit = UNAME_F_SYSNAME, .dst = &req.sysname },
+        .{ .name = "nodename", .bit = UNAME_F_NODENAME, .dst = &req.nodename },
+        .{ .name = "release", .bit = UNAME_F_RELEASE, .dst = &req.release },
+        .{ .name = "version", .bit = UNAME_F_VERSION, .dst = &req.version },
+        .{ .name = "machine", .bit = UNAME_F_MACHINE, .dst = &req.machine },
     };
-    switch (callBridgePrctl(CMD_HIDE_DEL, pat_z, null)) {
-        .ok => |cnt| {
-            lua.lua_pushinteger(L, @intCast(cnt));
+    for (fields) |f| {
+        if (copyUnameField(L, 1, f.name, f.bit, f.dst, &req.mask)) |err_msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, err_msg);
+            return 2;
+        }
+    }
+    if (req.mask == 0) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "spoofUname requires at least one of sysname, nodename, release, version, machine");
+        return 2;
+    }
+
+    switch (callBridgePrctlRaw(CMD_UNAME_SET, @intFromPtr(&req), 0)) {
+        .ok => |slot| {
+            lua.lua_createtable(L, 0, 9);
+            const h = lua.lua_gettop(L);
+            const req_bytes = std.mem.asBytes(&req);
+            lua.lua_pushlstring(L, req_bytes.ptr, req_bytes.len);
+            lua.lua_setfield(L, h, "_req_bytes");
+            lua.lua_pushinteger(L, @intCast(slot));
+            lua.lua_setfield(L, h, "slot");
+            lua.lua_pushboolean(L, 0);
+            lua.lua_setfield(L, h, "_unhooked");
+            lua.lua_pushboolean(L, 1);
+            lua.lua_setfield(L, h, "_enabled");
+            lua.lua_pushcfunction(L, l_uname_unhook);
+            lua.lua_setfield(L, h, "unhook");
+            lua.lua_pushcfunction(L, l_uname_unhook);
+            lua.lua_setfield(L, h, "remove");
+            lua.lua_pushcfunction(L, l_rule_is_unhooked);
+            lua.lua_setfield(L, h, "isUnhooked");
+            lua.lua_pushcfunction(L, l_uname_enable);
+            lua.lua_setfield(L, h, "enable");
+            lua.lua_pushcfunction(L, l_rule_is_enabled);
+            lua.lua_setfield(L, h, "isEnabled");
+            helpers.registerSessionResource(L, "kernel_uname", h, "spoofUname");
             return 1;
         },
         .err => |msg| {
@@ -2267,6 +2512,28 @@ fn parseHwRegVal(L: ?*lua.lua_State, val_idx: c_int, ridx: i32) ?HwbpRegOp {
     return null;
 }
 
+fn kernelMemReadInto(pid: i32, addr: u64, buf: []u8) PrctlResult {
+    const req = MemReq{
+        .pid = pid,
+        .flags = MEM_FLAG_FORCE,
+        .addr = addr,
+        .buf = @intFromPtr(buf.ptr),
+        .len = @intCast(buf.len),
+    };
+    return callBridgePrctlRaw(CMD_MEM_READ, @intFromPtr(&req), 0);
+}
+
+fn kernelMemWriteFrom(pid: i32, addr: u64, data: []const u8, force_cow: bool) PrctlResult {
+    const req = MemReq{
+        .pid = pid,
+        .flags = if (force_cow) MEM_FLAG_FORCE else 0,
+        .addr = addr,
+        .buf = @intFromPtr(data.ptr),
+        .len = @intCast(data.len),
+    };
+    return callBridgePrctlRaw(CMD_MEM_WRITE, @intFromPtr(&req), 0);
+}
+
 /// Kernel.readMem(addr, len, [opts]) -> bytes | (nil, err)
 fn l_read_mem(L: ?*lua.lua_State) callconv(.c) c_int {
     const addr = helpers.checkAddr(L, 1) orelse {
@@ -2317,14 +2584,7 @@ fn l_read_mem(L: ?*lua.lua_State) callconv(.c) c_int {
     };
     defer std.heap.c_allocator.free(buf);
 
-    const req = MemReq{
-        .pid = target_pid,
-        .flags = MEM_FLAG_FORCE,
-        .addr = @intCast(addr),
-        .buf = @intFromPtr(buf.ptr),
-        .len = @intCast(len),
-    };
-    switch (callBridgePrctlRaw(CMD_MEM_READ, @intFromPtr(&req), 0)) {
+    switch (kernelMemReadInto(target_pid, @intCast(addr), buf)) {
         .ok => |got| {
             const n = @min(got, len);
             lua.lua_pushlstring(L, buf.ptr, n);
@@ -2387,14 +2647,7 @@ fn l_write_mem(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_pop(L, 1);
     }
 
-    const req = MemReq{
-        .pid = target_pid,
-        .flags = if (force_cow) MEM_FLAG_FORCE else 0,
-        .addr = @intCast(addr),
-        .buf = @intFromPtr(bv.data.ptr),
-        .len = @intCast(bv.data.len),
-    };
-    switch (callBridgePrctlRaw(CMD_MEM_WRITE, @intFromPtr(&req), 0)) {
+    switch (kernelMemWriteFrom(target_pid, @intCast(addr), bv.data, force_cow)) {
         .ok => |written| {
             lua.lua_pushinteger(L, @intCast(written));
             return 1;
@@ -2405,6 +2658,779 @@ fn l_write_mem(L: ?*lua.lua_State) callconv(.c) c_int {
             return 2;
         },
     }
+}
+
+const StealthPatchOpts = struct {
+    pid: i32 = 0,
+    force: bool = true,
+    apply: bool = true,
+};
+
+fn parseStealthPatchOpts(L: ?*lua.lua_State, idx: c_int) ?StealthPatchOpts {
+    var opts = StealthPatchOpts{};
+    if (!lua.lua_istable(L, idx)) return opts;
+
+    lua.lua_getfield(L, idx, "pid");
+    if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
+        const p = lua.lua_tointeger(L, -1);
+        if (p < 0 or p > std.math.maxInt(i32)) {
+            lua.lua_pop(L, 1);
+            return null;
+        }
+        opts.pid = @intCast(p);
+    }
+    lua.lua_pop(L, 1);
+
+    lua.lua_getfield(L, idx, "force");
+    if (!lua.lua_isnil(L, -1)) {
+        opts.force = lua.lua_toboolean(L, -1) != 0;
+    }
+    lua.lua_pop(L, 1);
+
+    lua.lua_getfield(L, idx, "apply");
+    if (!lua.lua_isnil(L, -1)) {
+        opts.apply = lua.lua_toboolean(L, -1) != 0;
+    }
+    lua.lua_pop(L, 1);
+
+    return opts;
+}
+
+fn readStealthPatchAddr(L: ?*lua.lua_State, tbl_idx: c_int) ?u64 {
+    lua.lua_getfield(L, tbl_idx, "_addr_u64");
+    defer lua.lua_pop(L, 1);
+    if (lua.lua_type(L, -1) == lua.LUA_TSTRING) {
+        var len: usize = 0;
+        const ptr = lua.lua_tolstring(L, -1, &len);
+        if (ptr != null and len == @sizeOf(u64)) {
+            var val: u64 = 0;
+            @memcpy(std.mem.asBytes(&val), ptr[0..@sizeOf(u64)]);
+            return val;
+        }
+    }
+    lua.lua_getfield(L, tbl_idx, "addr");
+    defer lua.lua_pop(L, 1);
+    if (helpers.checkAddr(L, -1)) |a| {
+        return @intCast(a);
+    }
+    return null;
+}
+
+fn stealthPatchApplyState(L: ?*lua.lua_State, tbl_idx: c_int, apply_patch: bool) c_int {
+    lua.lua_getfield(L, tbl_idx, "_unhooked");
+    const unhooked = lua.lua_toboolean(L, -1) != 0;
+    lua.lua_pop(L, 1);
+    if (unhooked and apply_patch) {
+        lua.lua_pushboolean(L, 0);
+        lua.lua_pushstring(L, "patch already removed");
+        return 2;
+    }
+
+    const addr = readStealthPatchAddr(L, tbl_idx) orelse {
+        lua.lua_pushboolean(L, 0);
+        lua.lua_pushstring(L, "invalid patch handle");
+        return 2;
+    };
+
+    lua.lua_getfield(L, tbl_idx, "pid");
+    const pid_raw = lua.lua_tointeger(L, -1);
+    lua.lua_pop(L, 1);
+    const pid: i32 = if (pid_raw >= 0 and pid_raw <= std.math.maxInt(i32)) @intCast(pid_raw) else 0;
+
+    lua.lua_getfield(L, tbl_idx, "_force");
+    const force_cow = if (lua.lua_isnil(L, -1)) true else (lua.lua_toboolean(L, -1) != 0);
+    lua.lua_pop(L, 1);
+
+    const field: [*:0]const u8 = if (apply_patch) "_patch" else "_orig";
+    lua.lua_getfield(L, tbl_idx, field);
+    var dlen: usize = 0;
+    const dptr = lua.lua_tolstring(L, -1, &dlen);
+    if (dptr == null or dlen == 0 or dlen > memory.patch.MAX_PATCH_SIZE) {
+        lua.lua_pop(L, 1);
+        lua.lua_pushboolean(L, 0);
+        lua.lua_pushstring(L, "invalid patch bytes");
+        return 2;
+    }
+    var buf: [memory.patch.MAX_PATCH_SIZE]u8 = undefined;
+    @memcpy(buf[0..dlen], dptr[0..dlen]);
+    lua.lua_pop(L, 1);
+
+    switch (kernelMemWriteFrom(pid, addr, buf[0..dlen], force_cow)) {
+        .ok => |written| {
+            if (written < dlen) {
+                lua.lua_pushboolean(L, 0);
+                lua.lua_pushstring(L, "short write in Kernel memory patch");
+                return 2;
+            }
+            lua.lua_pushboolean(L, if (apply_patch) 1 else 0);
+            lua.lua_setfield(L, tbl_idx, "_applied");
+            lua.lua_pushboolean(L, 1);
+            return 1;
+        },
+        .err => |msg| {
+            lua.lua_pushboolean(L, 0);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    }
+}
+
+fn l_kpatch_modify(L: ?*lua.lua_State) callconv(.c) c_int {
+    lua.luaL_checktype(L, 1, lua.LUA_TTABLE);
+    return stealthPatchApplyState(L, 1, true);
+}
+
+fn l_kpatch_restore(L: ?*lua.lua_State) callconv(.c) c_int {
+    lua.luaL_checktype(L, 1, lua.LUA_TTABLE);
+    return stealthPatchApplyState(L, 1, false);
+}
+
+fn l_kpatch_is_applied(L: ?*lua.lua_State) callconv(.c) c_int {
+    lua.luaL_checktype(L, 1, lua.LUA_TTABLE);
+    lua.lua_getfield(L, 1, "_unhooked");
+    const unhooked = lua.lua_toboolean(L, -1) != 0;
+    lua.lua_pop(L, 1);
+    if (unhooked) {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    }
+    lua.lua_getfield(L, 1, "_applied");
+    const applied = lua.lua_toboolean(L, -1) != 0;
+    lua.lua_pop(L, 1);
+    lua.lua_pushboolean(L, if (applied) 1 else 0);
+    return 1;
+}
+
+fn l_kpatch_enable(L: ?*lua.lua_State) callconv(.c) c_int {
+    lua.luaL_checktype(L, 1, lua.LUA_TTABLE);
+    const want = if (lua.lua_gettop(L) >= 2 and !lua.lua_isnil(L, 2))
+        lua.lua_toboolean(L, 2) != 0
+    else
+        true;
+    return stealthPatchApplyState(L, 1, want);
+}
+
+fn l_kpatch_unhook(L: ?*lua.lua_State) callconv(.c) c_int {
+    lua.luaL_checktype(L, 1, lua.LUA_TTABLE);
+    lua.lua_getfield(L, 1, "_unhooked");
+    const already = lua.lua_toboolean(L, -1) != 0;
+    lua.lua_pop(L, 1);
+    if (already) {
+        lua.lua_pushboolean(L, 1);
+        return 1;
+    }
+    lua.lua_getfield(L, 1, "_applied");
+    const applied = lua.lua_toboolean(L, -1) != 0;
+    lua.lua_pop(L, 1);
+    if (applied) {
+        const rc = stealthPatchApplyState(L, 1, false);
+        if (rc >= 1 and lua.lua_toboolean(L, -rc) == 0) {
+            return rc;
+        }
+        if (rc > 0) lua.lua_pop(L, rc);
+    }
+    lua.lua_pushboolean(L, 1);
+    lua.lua_setfield(L, 1, "_unhooked");
+    lua.lua_pushboolean(L, 0);
+    lua.lua_setfield(L, 1, "_applied");
+    lua.lua_pushboolean(L, 1);
+    return 1;
+}
+
+fn createStealthPatch(
+    L: ?*lua.lua_State,
+    addr: u64,
+    patch_bytes: []const u8,
+    opts: StealthPatchOpts,
+) c_int {
+    if (addr < 0x1000) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid memory address");
+        return 2;
+    }
+    if (patch_bytes.len == 0 or patch_bytes.len > memory.patch.MAX_PATCH_SIZE) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "patch length must be between 1 and 64");
+        return 2;
+    }
+
+    var orig_buf: [memory.patch.MAX_PATCH_SIZE]u8 = undefined;
+    switch (kernelMemReadInto(opts.pid, addr, orig_buf[0..patch_bytes.len])) {
+        .ok => |got| {
+            if (got < patch_bytes.len) {
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, "short read while backing up original bytes");
+                return 2;
+            }
+        },
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    }
+
+    if (opts.apply) {
+        switch (kernelMemWriteFrom(opts.pid, addr, patch_bytes, opts.force)) {
+            .ok => |written| {
+                if (written < patch_bytes.len) {
+                    lua.lua_pushnil(L);
+                    lua.lua_pushstring(L, "short write while applying Kernel memory patch");
+                    return 2;
+                }
+            },
+            .err => |msg| {
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, msg);
+                return 2;
+            },
+        }
+    }
+
+    lua.lua_createtable(L, 0, 16);
+    const h = lua.lua_gettop(L);
+    _ = helpers.pushPtr(L, @truncate(addr));
+    lua.lua_setfield(L, h, "addr");
+    const addr_le: u64 = addr;
+    lua.lua_pushlstring(L, std.mem.asBytes(&addr_le).ptr, @sizeOf(u64));
+    lua.lua_setfield(L, h, "_addr_u64");
+    lua.lua_pushinteger(L, @intCast(patch_bytes.len));
+    lua.lua_setfield(L, h, "size");
+    lua.lua_pushinteger(L, @intCast(opts.pid));
+    lua.lua_setfield(L, h, "pid");
+    lua.lua_pushboolean(L, if (opts.force) 1 else 0);
+    lua.lua_setfield(L, h, "_force");
+    lua.lua_pushlstring(L, &orig_buf, patch_bytes.len);
+    lua.lua_setfield(L, h, "_orig");
+    lua.lua_pushlstring(L, patch_bytes.ptr, patch_bytes.len);
+    lua.lua_setfield(L, h, "_patch");
+    lua.lua_pushboolean(L, if (opts.apply) 1 else 0);
+    lua.lua_setfield(L, h, "_applied");
+    lua.lua_pushboolean(L, 0);
+    lua.lua_setfield(L, h, "_unhooked");
+
+    lua.lua_pushcfunction(L, l_kpatch_modify);
+    lua.lua_setfield(L, h, "modify");
+    lua.lua_pushcfunction(L, l_kpatch_restore);
+    lua.lua_setfield(L, h, "restore");
+    lua.lua_pushcfunction(L, l_kpatch_is_applied);
+    lua.lua_setfield(L, h, "isApplied");
+    lua.lua_pushcfunction(L, l_kpatch_enable);
+    lua.lua_setfield(L, h, "enable");
+    lua.lua_pushcfunction(L, l_kpatch_is_applied);
+    lua.lua_setfield(L, h, "isEnabled");
+    lua.lua_pushcfunction(L, l_kpatch_unhook);
+    lua.lua_setfield(L, h, "unhook");
+    lua.lua_pushcfunction(L, l_kpatch_unhook);
+    lua.lua_setfield(L, h, "remove");
+    lua.lua_pushcfunction(L, l_rule_is_unhooked);
+    lua.lua_setfield(L, h, "isUnhooked");
+
+    var label_buf: [32]u8 = undefined;
+    const label = std.fmt.bufPrint(&label_buf, "0x{x}", .{addr}) catch "kernel_patch";
+    helpers.registerSessionResource(L, "memory_patch", h, label);
+    return 1;
+}
+
+/// Kernel.patchBytes(addr, bytes, [opts]) -> patchHandle | (nil, err)
+fn l_kpatch_bytes(L: ?*lua.lua_State) callconv(.c) c_int {
+    const addr = helpers.checkAddr(L, 1) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid memory address");
+        return 2;
+    };
+    const bv = helpers.tryBytes(L, 2, std.heap.c_allocator) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "bytes must be a string, Java byte[], or ByteBuffer");
+        return 2;
+    };
+    defer bv.deinit(std.heap.c_allocator);
+    const opts = parseStealthPatchOpts(L, 3) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid pid in opts");
+        return 2;
+    };
+    return createStealthPatch(L, @intCast(addr), bv.data, opts);
+}
+
+/// Kernel.patchHex(addr, hexStr, [opts]) -> patchHandle | (nil, err)
+fn l_kpatch_hex(L: ?*lua.lua_State) callconv(.c) c_int {
+    const addr = helpers.checkAddr(L, 1) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid memory address");
+        return 2;
+    };
+    var hlen: usize = 0;
+    const hptr = lua.luaL_checklstring(L, 2, &hlen);
+    const hex_slice = if (hptr != null and hlen > 0) hptr[0..hlen] else "";
+    var hex_buf: [memory.patch.MAX_PATCH_SIZE]u8 = undefined;
+    const plen = memory.patch.parseHex(hex_slice, &hex_buf) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid hex string (must be 1..64 bytes)");
+        return 2;
+    };
+    const opts = parseStealthPatchOpts(L, 3) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid pid in opts");
+        return 2;
+    };
+    return createStealthPatch(L, @intCast(addr), hex_buf[0..plen], opts);
+}
+
+/// Kernel.nop(addr, [count=1], [opts]) -> patchHandle | (nil, err)
+fn l_kpatch_nop(L: ?*lua.lua_State) callconv(.c) c_int {
+    const addr = helpers.checkAddr(L, 1) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid memory address");
+        return 2;
+    };
+    var count: usize = 1;
+    var opts_idx: c_int = 3;
+    if (lua.lua_istable(L, 2)) {
+        opts_idx = 2;
+    } else if (!lua.lua_isnoneornil(L, 2)) {
+        if (lua.lua_type(L, 2) != lua.LUA_TNUMBER) {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "nop count must be an integer between 1 and 16");
+            return 2;
+        }
+        const n = lua.lua_tointeger(L, 2);
+        if (n < 1 or n > @as(lua.lua_Integer, @intCast(memory.patch.MAX_PATCH_SIZE / 4))) {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "nop count must be between 1 and 16");
+            return 2;
+        }
+        count = @intCast(n);
+    }
+    const opts = parseStealthPatchOpts(L, opts_idx) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid pid in opts");
+        return 2;
+    };
+    var buf: [memory.patch.MAX_PATCH_SIZE]u8 = undefined;
+    const nop_insn = [4]u8{ 0x1f, 0x20, 0x03, 0xd5 };
+    for (0..count) |i| {
+        @memcpy(buf[i * 4 ..][0..4], &nop_insn);
+    }
+    return createStealthPatch(L, @intCast(addr), buf[0 .. count * 4], opts);
+}
+
+fn stealthPatchRetInt(L: ?*lua.lua_State, addr: u64, val: u32, opts: StealthPatchOpts) c_int {
+    var buf: [12]u8 = undefined;
+    const lo16: u32 = val & 0xffff;
+    const hi16: u32 = (val >> 16) & 0xffff;
+    const movz_insn: u32 = 0x52800000 | (lo16 << 5);
+    std.mem.writeInt(u32, buf[0..4], movz_insn, .little);
+    var total_len: usize = 4;
+    if (hi16 != 0) {
+        const movk_insn: u32 = 0x72a00000 | (hi16 << 5);
+        std.mem.writeInt(u32, buf[4..8], movk_insn, .little);
+        total_len = 8;
+    }
+    const ret_insn: u32 = 0xd65f03c0;
+    std.mem.writeInt(u32, buf[total_len..][0..4], ret_insn, .little);
+    total_len += 4;
+    return createStealthPatch(L, addr, buf[0..total_len], opts);
+}
+
+/// Kernel.retBool(addr, [val=true], [opts]) -> patchHandle | (nil, err)
+fn l_kpatch_ret_bool(L: ?*lua.lua_State) callconv(.c) c_int {
+    const addr = helpers.checkAddr(L, 1) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid memory address");
+        return 2;
+    };
+    var b = true;
+    var opts_idx: c_int = 3;
+    if (lua.lua_istable(L, 2)) {
+        opts_idx = 2;
+    } else if (!lua.lua_isnoneornil(L, 2)) {
+        b = lua.lua_toboolean(L, 2) != 0;
+    }
+    const opts = parseStealthPatchOpts(L, opts_idx) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid pid in opts");
+        return 2;
+    };
+    return stealthPatchRetInt(L, @intCast(addr), if (b) 1 else 0, opts);
+}
+
+/// Kernel.retInt(addr, val, [opts]) -> patchHandle | (nil, err)
+fn l_kpatch_ret_int(L: ?*lua.lua_State) callconv(.c) c_int {
+    const addr = helpers.checkAddr(L, 1) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid memory address");
+        return 2;
+    };
+    const v = lua.luaL_checkinteger(L, 2);
+    const uval: u32 = @bitCast(@as(i32, @truncate(v)));
+    const opts = parseStealthPatchOpts(L, 3) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid pid in opts");
+        return 2;
+    };
+    return stealthPatchRetInt(L, @intCast(addr), uval, opts);
+}
+
+const ScanRange = struct {
+    start: u64,
+    end: u64,
+};
+
+fn readProcMapsFileForPid(allocator: std.mem.Allocator, pid: i32) ![]u8 {
+    var path_buf: [64]u8 = @splat(0);
+    const path = if (pid <= 0)
+        try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/proc/self/maps", .{})
+    else
+        try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/proc/{d}/maps", .{pid});
+    path_buf[path.len] = 0;
+
+    const fd = bionic.open(@ptrCast(path_buf[0 .. path.len :0].ptr), bionic.O_RDONLY, @as(c_int, 0));
+    if (fd < 0) return error.FileNotFound;
+    defer _ = bionic.close(fd);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var tmp: [8192]u8 = undefined;
+    while (out.items.len < 32 * 1024 * 1024) {
+        const n_raw = bionic.read(fd, &tmp, tmp.len);
+        if (n_raw < 0) return error.ReadFailed;
+        if (n_raw == 0) break;
+        const n: usize = @intCast(n_raw);
+        try out.appendSlice(allocator, tmp[0..n]);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn isFatalKernelReadErr(msg_ptr: [*:0]const u8) bool {
+    const s = std.mem.sliceTo(msg_ptr, 0);
+    return std.mem.startsWith(u8, s, "Kernel ") or
+        std.mem.eql(u8, s, "ACCES") or
+        std.mem.eql(u8, s, "PERM") or
+        std.mem.eql(u8, s, "OPNOTSUPP") or
+        std.mem.eql(u8, s, "NOSYS") or
+        std.mem.eql(u8, s, "SRCH") or
+        std.mem.eql(u8, s, "INVAL") or
+        std.mem.eql(u8, s, "NODEV");
+}
+
+fn permsMatchFilter(perms: [4]u8, filter: []const u8) bool {
+    for (filter) |ch| {
+        if (std.mem.indexOfScalar(u8, &perms, ch) == null) return false;
+    }
+    return true;
+}
+
+/// Kernel.scanMem(pattern, [opts]) or Kernel.scanMem(moduleName, pattern, [opts]) -> addrs[] | (nil, err)
+fn l_scan_mem(L: ?*lua.lua_State) callconv(.c) c_int {
+    var mod_filter: ?[]const u8 = null;
+    var pat_slice: []const u8 = "";
+    var opts_idx: c_int = 2;
+
+    if (lua.lua_type(L, 1) == lua.LUA_TSTRING and lua.lua_type(L, 2) == lua.LUA_TSTRING) {
+        var mlen: usize = 0;
+        const mptr = lua.lua_tolstring(L, 1, &mlen);
+        if (mptr != null and mlen > 0) mod_filter = mptr[0..mlen];
+        var plen: usize = 0;
+        const pptr = lua.lua_tolstring(L, 2, &plen);
+        pat_slice = if (pptr != null and plen > 0) pptr[0..plen] else "";
+        opts_idx = 3;
+    } else {
+        var plen: usize = 0;
+        const pptr = lua.luaL_checklstring(L, 1, &plen);
+        pat_slice = if (pptr != null and plen > 0) pptr[0..plen] else "";
+        opts_idx = 2;
+    }
+
+    const pat = memory.scanner.parseIdaPattern(pat_slice) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid IDA pattern (1..128 bytes)");
+        return 2;
+    };
+
+    var target_pid: i32 = 0;
+    var limit: usize = 64;
+    var start_opt: ?u64 = null;
+    var end_opt: ?u64 = null;
+    var size_opt: ?u64 = null;
+    var perms_buf: [8]u8 = undefined;
+    var perms_filter: ?[]const u8 = null;
+
+    if (lua.lua_istable(L, opts_idx)) {
+        lua.lua_getfield(L, opts_idx, "pid");
+        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
+            const p = lua.lua_tointeger(L, -1);
+            if (p < 0 or p > std.math.maxInt(i32)) {
+                lua.lua_pop(L, 1);
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, "invalid pid");
+                return 2;
+            }
+            target_pid = @intCast(p);
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, opts_idx, "limit");
+        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
+            const lv = lua.lua_tointeger(L, -1);
+            if (lv <= 0) {
+                limit = 1;
+            } else if (lv > KERNEL_SCAN_MAX_LIMIT) {
+                limit = KERNEL_SCAN_MAX_LIMIT;
+            } else {
+                limit = @intCast(lv);
+            }
+        }
+        lua.lua_pop(L, 1);
+
+        if (mod_filter == null) {
+            lua.lua_getfield(L, opts_idx, "module");
+            if (lua.lua_type(L, -1) == lua.LUA_TSTRING) {
+                var mlen: usize = 0;
+                const mptr = lua.lua_tolstring(L, -1, &mlen);
+                if (mptr != null and mlen > 0) mod_filter = mptr[0..mlen];
+            }
+            lua.lua_pop(L, 1);
+        }
+
+        lua.lua_getfield(L, opts_idx, "start");
+        if (!lua.lua_isnil(L, -1)) {
+            start_opt = if (helpers.checkAddr(L, -1)) |a| @as(u64, a) else null;
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, opts_idx, "endAddr");
+        if (lua.lua_isnil(L, -1)) {
+            lua.lua_pop(L, 1);
+            lua.lua_getfield(L, opts_idx, "end");
+        }
+        if (!lua.lua_isnil(L, -1)) {
+            end_opt = if (helpers.checkAddr(L, -1)) |a| @as(u64, a) else null;
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, opts_idx, "size");
+        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
+            const sv = lua.lua_tonumber(L, -1);
+            if (std.math.isFinite(sv) and sv > 0) {
+                size_opt = @intFromFloat(sv);
+            }
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, opts_idx, "perms");
+        if (lua.lua_type(L, -1) == lua.LUA_TSTRING) {
+            var flen: usize = 0;
+            const fptr = lua.lua_tolstring(L, -1, &flen);
+            if (fptr != null and flen > 0 and flen <= perms_buf.len) {
+                @memcpy(perms_buf[0..flen], fptr[0..flen]);
+                perms_filter = perms_buf[0..flen];
+            }
+        }
+        lua.lua_pop(L, 1);
+    }
+
+    const alloc = std.heap.c_allocator;
+    var ranges: std.ArrayList(ScanRange) = .empty;
+    defer ranges.deinit(alloc);
+
+    if (start_opt) |s_addr| {
+        const e_addr = if (end_opt) |ev|
+            ev
+        else if (size_opt) |sz|
+            s_addr +| sz
+        else {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "scanMem with opts.start requires opts.endAddr/opts.end or opts.size");
+            return 2;
+        };
+        if (s_addr < 0x1000 or e_addr <= s_addr) {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "invalid scan range");
+            return 2;
+        }
+        ranges.append(alloc, .{ .start = s_addr, .end = e_addr }) catch {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "out of memory");
+            return 2;
+        };
+    } else {
+        const maps_text = readProcMapsFileForPid(alloc, target_pid) catch {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "failed to read /proc maps for scanMem");
+            return 2;
+        };
+        defer alloc.free(maps_text);
+
+        var line_it = std.mem.splitScalar(u8, maps_text, '\n');
+        while (line_it.next()) |line| {
+            const m = memory.maps.parseLine(line) orelse continue;
+            if (m.start < 0x1000 or m.end <= m.start) continue;
+            if (perms_filter) |pf| {
+                if (!permsMatchFilter(m.perms, pf)) continue;
+            }
+            if (mod_filter) |mf| {
+                if (std.mem.indexOf(u8, m.pathname(), mf) == null) continue;
+            }
+            ranges.append(alloc, .{ .start = @intCast(m.start), .end = @intCast(m.end) }) catch {
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, "out of memory");
+                return 2;
+            };
+        }
+    }
+
+    const chunk_cap: usize = 65536;
+    const chunk_buf = alloc.alloc(u8, chunk_cap) catch {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "out of memory");
+        return 2;
+    };
+    defer alloc.free(chunk_buf);
+
+    var hits: std.ArrayList(u64) = .empty;
+    defer hits.deinit(alloc);
+
+    const overlap: usize = pat.len - 1;
+    var fatal_err: ?[*:0]const u8 = null;
+
+    outer: for (ranges.items) |rng| {
+        if (rng.end - rng.start < pat.len) continue;
+        var cursor: u64 = rng.start;
+        while (cursor < rng.end and hits.items.len < limit) {
+            const avail_u64 = rng.end - cursor;
+            if (avail_u64 < pat.len) break;
+            const req_len: usize = @min(chunk_cap, @as(usize, @truncate(avail_u64)));
+            switch (kernelMemReadInto(target_pid, cursor, chunk_buf[0..req_len])) {
+                .ok => |got_raw| {
+                    const got = @min(got_raw, req_len);
+                    if (got >= pat.len) {
+                        var off: usize = 0;
+                        while (off + pat.len <= got and hits.items.len < limit) {
+                            const rel = memory.scanner.scanSliceWithPattern(chunk_buf[off..got], pat) orelse break;
+                            const hit_addr = cursor + @as(u64, off + rel);
+                            if (hits.items.len == 0 or hits.items[hits.items.len - 1] < hit_addr) {
+                                hits.append(alloc, hit_addr) catch {
+                                    fatal_err = "out of memory";
+                                    break :outer;
+                                };
+                            }
+                            off += rel + 1;
+                        }
+                    }
+                    if (got < pat.len) {
+                        const skip: u64 = @min(avail_u64, 4096);
+                        cursor += if (skip > 0) skip else 1;
+                    } else if (cursor + @as(u64, got) >= rng.end) {
+                        break;
+                    } else {
+                        cursor += @as(u64, got - overlap);
+                    }
+                },
+                .err => |msg| {
+                    if (isFatalKernelReadErr(msg)) {
+                        fatal_err = msg;
+                        break :outer;
+                    }
+                    const skip: u64 = @min(avail_u64, 4096);
+                    cursor += if (skip > 0) skip else 1;
+                },
+            }
+        }
+    }
+
+    if (fatal_err) |msg| {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, msg);
+        return 2;
+    }
+
+    lua.lua_createtable(L, @intCast(hits.items.len), 0);
+    const res_tbl = lua.lua_gettop(L);
+    for (hits.items, 0..) |hit, i| {
+        _ = helpers.pushPtr(L, @truncate(hit));
+        lua.lua_rawseti(L, res_tbl, @intCast(i + 1));
+    }
+    return 1;
+}
+
+/// Kernel.diag() -> table | (nil, err)
+fn l_diag(L: ?*lua.lua_State) callconv(.c) c_int {
+    var info: DiagInfo = .{};
+    switch (callBridgePrctlRaw(CMD_DIAG, 0, @intFromPtr(&info))) {
+        .ok => {},
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    }
+
+    lua.lua_createtable(L, 0, 15);
+    const tbl = lua.lua_gettop(L);
+
+    const ver = std.mem.sliceTo(&info.version, 0);
+    lua.lua_pushlstring(L, ver.ptr, ver.len);
+    lua.lua_setfield(L, tbl, "version");
+    lua.lua_pushinteger(L, @intCast(info.kpver));
+    lua.lua_setfield(L, tbl, "kpver");
+    lua.lua_pushinteger(L, @intCast(info.flags));
+    lua.lua_setfield(L, tbl, "flags");
+    lua.lua_pushinteger(L, @intCast(info.hwbp_mode));
+    lua.lua_setfield(L, tbl, "hwbpMode");
+    lua.lua_pushinteger(L, @intCast(info.brp_slots));
+    lua.lua_setfield(L, tbl, "brpSlots");
+    lua.lua_pushinteger(L, @intCast(info.wrp_slots));
+    lua.lua_setfield(L, tbl, "wrpSlots");
+    lua.lua_pushinteger(L, @intCast(info.ring_cap));
+    lua.lua_setfield(L, tbl, "ringCap");
+    lua.lua_pushnumber(L, @floatFromInt(info.mdscr_el1));
+    lua.lua_setfield(L, tbl, "mdscrEl1");
+    lua.lua_pushnumber(L, @floatFromInt(info.total_hits));
+    lua.lua_setfield(L, tbl, "totalHits");
+    lua.lua_pushinteger(L, @intCast(info.sessions));
+    lua.lua_setfield(L, tbl, "sessions");
+    lua.lua_pushinteger(L, @intCast(info.active_rules));
+    lua.lua_setfield(L, tbl, "activeRules");
+    lua.lua_pushinteger(L, @intCast(info.log_count));
+    lua.lua_setfield(L, tbl, "logCount");
+    lua.lua_pushinteger(L, @intCast(info.log_seq));
+    lua.lua_setfield(L, tbl, "logSeq");
+
+    lua.lua_createtable(L, 0, 9);
+    const htbl = lua.lua_gettop(L);
+    const hook_flags = [_]struct { name: [*:0]const u8, bit: u32 }{
+        .{ .name = "exitHook", .bit = DIAG_FLAG_EXIT_HOOK },
+        .{ .name = "bufOps", .bit = DIAG_FLAG_BUF_OPS },
+        .{ .name = "memOps", .bit = DIAG_FLAG_MEM_OPS },
+        .{ .name = "hwbpOps", .bit = DIAG_FLAG_HWBP_OPS },
+        .{ .name = "openat2", .bit = DIAG_FLAG_OPENAT2 },
+        .{ .name = "faccessat2", .bit = DIAG_FLAG_FACCESSAT2 },
+        .{ .name = "statx", .bit = DIAG_FLAG_STATX },
+        .{ .name = "inotify", .bit = DIAG_FLAG_INOTIFY },
+        .{ .name = "uname", .bit = DIAG_FLAG_UNAME },
+    };
+    for (hook_flags) |hf| {
+        lua.lua_pushboolean(L, if ((info.flags & hf.bit) != 0) 1 else 0);
+        lua.lua_setfield(L, htbl, hf.name);
+    }
+    lua.lua_setfield(L, tbl, "hooks");
+
+    const logs_slice = std.mem.sliceTo(&info.logs, 0);
+    lua.lua_createtable(L, @intCast(info.log_count), 0);
+    const ltbl = lua.lua_gettop(L);
+    var li: c_int = 1;
+    var it = std.mem.splitScalar(u8, logs_slice, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        lua.lua_pushlstring(L, line.ptr, line.len);
+        lua.lua_rawseti(L, ltbl, li);
+        li += 1;
+    }
+    lua.lua_setfield(L, tbl, "logs");
+
+    return 1;
 }
 
 fn parseHwModeStr(s: []const u8) ?u32 {
@@ -2710,7 +3736,7 @@ fn l_clear(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 pub fn luaopen_kernel(L: ?*lua.lua_State) callconv(.c) c_int {
-    lua.lua_createtable(L, 0, 26);
+    lua.lua_createtable(L, 0, 35);
     const t = lua.lua_gettop(L);
 
     const Reg = struct { name: [*:0]const u8, func: lua.lua_CFunction };
@@ -2719,6 +3745,7 @@ pub fn luaopen_kernel(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "getToken", .func = l_get_token },
         .{ .name = "isAvailable", .func = l_is_available },
         .{ .name = "ping", .func = l_ping },
+        .{ .name = "diag", .func = l_diag },
         .{ .name = "syscallNr", .func = l_syscall_nr },
         .{ .name = "syscallName", .func = l_syscall_name },
         .{ .name = "hidePath", .func = l_hide_path },
@@ -2727,6 +3754,9 @@ pub fn luaopen_kernel(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "unredirectPath", .func = l_unredirect_path },
         .{ .name = "hideMaps", .func = l_hide_maps },
         .{ .name = "unhideMaps", .func = l_unhide_maps },
+        .{ .name = "hideFd", .func = l_hide_fd },
+        .{ .name = "unhideFd", .func = l_unhide_fd },
+        .{ .name = "spoofUname", .func = l_spoof_uname },
         .{ .name = "hideTracerPid", .func = l_hide_tracer_pid },
         .{ .name = "blockPtrace", .func = l_block_ptrace },
         .{ .name = "blockSelfKill", .func = l_block_self_kill },
@@ -2737,6 +3767,12 @@ pub fn luaopen_kernel(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "ringStats", .func = l_ring_stats },
         .{ .name = "readMem", .func = l_read_mem },
         .{ .name = "writeMem", .func = l_write_mem },
+        .{ .name = "patchBytes", .func = l_kpatch_bytes },
+        .{ .name = "patchHex", .func = l_kpatch_hex },
+        .{ .name = "nop", .func = l_kpatch_nop },
+        .{ .name = "retBool", .func = l_kpatch_ret_bool },
+        .{ .name = "retInt", .func = l_kpatch_ret_int },
+        .{ .name = "scanMem", .func = l_scan_mem },
         .{ .name = "watchHw", .func = l_watch_hw },
         .{ .name = "listRules", .func = l_list_rules },
         .{ .name = "clear", .func = l_clear },

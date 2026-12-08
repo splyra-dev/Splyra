@@ -211,7 +211,9 @@ void splyra_before_do_exit(hook_fargs1_t *args, void *udata)
         __atomic_load_n(&g_active_policies, __ATOMIC_RELAXED) <= 0 &&
         __atomic_load_n(&g_active_tracked_fds, __ATOMIC_RELAXED) <= 0 &&
         __atomic_load_n(&g_active_sc_rules, __ATOMIC_RELAXED) <= 0 &&
-        __atomic_load_n(&g_active_hw_watches, __ATOMIC_RELAXED) <= 0) {
+        __atomic_load_n(&g_active_hw_watches, __ATOMIC_RELAXED) <= 0 &&
+        __atomic_load_n(&g_active_fd_hide_rules, __ATOMIC_RELAXED) <= 0 &&
+        __atomic_load_n(&g_active_uname_rules, __ATOMIC_RELAXED) <= 0) {
         return;
     }
 
@@ -269,6 +271,7 @@ void splyra_before_do_exit(hook_fargs1_t *args, void *udata)
     for (i = 0; i < MAX_SC_RULES; i++) {
         if (g_sc_rules[i].active && g_sc_rules[i].owner_tgid == tgid) {
             g_sc_rules[i].active = 0;
+            g_sc_rules[i].muted = 0;
             g_sc_rules[i].rule_id = 0;
             g_sc_rules[i].owner_tgid = 0;
             g_sc_rules[i].match_str[0] = '\0';
@@ -289,6 +292,23 @@ void splyra_before_do_exit(hook_fargs1_t *args, void *udata)
     for (i = 0; i < MAX_TRACKED_FDS; i++) {
         if (g_tracked_fds[i].active && g_tracked_fds[i].tgid == tgid) {
             g_tracked_fds[i].active = 0;
+            g_tracked_fds[i].orig_path[0] = '\0';
+        }
+    }
+    for (i = 0; i < MAX_FD_HIDE_RULES; i++) {
+        if (g_fd_hide_rules[i].active && g_fd_hide_rules[i].owner_tgid == tgid) {
+            g_fd_hide_rules[i].active = 0;
+            g_fd_hide_rules[i].owner_tgid = 0;
+            g_fd_hide_rules[i].pattern[0] = '\0';
+            removed++;
+        }
+    }
+    for (i = 0; i < MAX_UNAME_RULES; i++) {
+        if (g_uname_rules[i].active && g_uname_rules[i].owner_tgid == tgid) {
+            g_uname_rules[i].active = 0;
+            g_uname_rules[i].owner_tgid = 0;
+            g_uname_rules[i].mask = 0;
+            removed++;
         }
     }
     splyra_hwbp_detach_exit_locked(pid, tgid, 1, free_bps, &bp_cnt, &hw_removed);

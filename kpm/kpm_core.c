@@ -14,6 +14,8 @@ volatile int g_active_policies = 0;
 volatile int g_active_tracked_fds = 0;
 volatile int g_active_sc_rules = 0;
 volatile int g_active_hw_watches = 0;
+volatile int g_active_fd_hide_rules = 0;
+volatile int g_active_uname_rules = 0;
 volatile int g_dyn_hooked[MAX_DYN_SYSCALL_NR];
 
 struct splyra_session g_sessions[MAX_SESSIONS];
@@ -22,9 +24,13 @@ struct splyra_redirect g_redirects[MAX_REDIRECTS];
 struct splyra_maps_rule g_maps_rules[MAX_MAPS_RULES];
 struct splyra_policy g_policies[MAX_POLICIES];
 struct splyra_tracked_fd g_tracked_fds[MAX_TRACKED_FDS];
+struct splyra_fd_hide_rule g_fd_hide_rules[MAX_FD_HIDE_RULES];
+struct splyra_uname_rule g_uname_rules[MAX_UNAME_RULES];
 struct splyra_sc_rule g_sc_rules[MAX_SC_RULES];
 struct splyra_event_ring g_event_rings[MAX_EVENT_RINGS];
 struct splyra_hw_watch g_hw_watches[MAX_HW_WATCHES];
+char g_diag_lines[SPLYRA_DIAG_LOG_CAP][SPLYRA_DIAG_LINE_LEN];
+uint32_t g_diag_head = 0;
 uint64_t g_total_hits = 0;
 uint64_t g_fd_seq = 0;
 uint64_t g_ev_seq = 0;
@@ -56,6 +62,7 @@ int g_hooked_openat2 = 0;
 int g_hooked_faccessat2 = 0;
 int g_hooked_statx = 0;
 int g_hooked_inotify_add_watch = 0;
+int g_hooked_uname = 0;
 
 pid_t splyra_get_current_tgid(void)
 {
@@ -189,6 +196,25 @@ uint64_t splyra_generate_nonzero_token(void)
     return token;
 }
 
+void splyra_diag_log_locked(const char *msg)
+{
+    uint32_t idx;
+    if (!msg || msg[0] == '\0')
+        return;
+    idx = g_diag_head % SPLYRA_DIAG_LOG_CAP;
+    splyra_copy_str_safe(g_diag_lines[idx], msg, SPLYRA_DIAG_LINE_LEN);
+    g_diag_head++;
+}
+
+void splyra_diag_log(const char *msg)
+{
+    if (!msg || msg[0] == '\0')
+        return;
+    bridge_lock();
+    splyra_diag_log_locked(msg);
+    bridge_unlock();
+}
+
 void splyra_refresh_counts_locked(void)
 {
     int rules = 0;
@@ -198,6 +224,8 @@ void splyra_refresh_counts_locked(void)
     int fds = 0;
     int sc = 0;
     int hw = 0;
+    int fdh = 0;
+    int unm = 0;
     int i;
 
     for (i = 0; i < MAX_RULES; i++) {
@@ -228,6 +256,14 @@ void splyra_refresh_counts_locked(void)
         if (g_hw_watches[i].active)
             hw++;
     }
+    for (i = 0; i < MAX_FD_HIDE_RULES; i++) {
+        if (g_fd_hide_rules[i].active)
+            fdh++;
+    }
+    for (i = 0; i < MAX_UNAME_RULES; i++) {
+        if (g_uname_rules[i].active)
+            unm++;
+    }
 
     __atomic_store_n(&g_active_rules, rules, __ATOMIC_RELEASE);
     __atomic_store_n(&g_active_redirects, redirs, __ATOMIC_RELEASE);
@@ -236,6 +272,8 @@ void splyra_refresh_counts_locked(void)
     __atomic_store_n(&g_active_tracked_fds, fds, __ATOMIC_RELEASE);
     __atomic_store_n(&g_active_sc_rules, sc, __ATOMIC_RELEASE);
     __atomic_store_n(&g_active_hw_watches, hw, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_active_fd_hide_rules, fdh, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_active_uname_rules, unm, __ATOMIC_RELEASE);
 }
 
 uint64_t splyra_get_ktime_ns(void)
@@ -460,6 +498,25 @@ void splyra_clear_uid_rules_locked(
         if (g_tracked_fds[i].active && g_tracked_fds[i].uid == uid &&
             (all_tgids || g_tracked_fds[i].tgid == match_tgid)) {
             g_tracked_fds[i].active = 0;
+            g_tracked_fds[i].orig_path[0] = '\0';
+        }
+    }
+    for (i = 0; i < MAX_FD_HIDE_RULES; i++) {
+        if (g_fd_hide_rules[i].active && g_fd_hide_rules[i].uid == uid &&
+            (all_tgids || g_fd_hide_rules[i].owner_tgid == match_tgid)) {
+            g_fd_hide_rules[i].active = 0;
+            g_fd_hide_rules[i].owner_tgid = 0;
+            g_fd_hide_rules[i].pattern[0] = '\0';
+            removed++;
+        }
+    }
+    for (i = 0; i < MAX_UNAME_RULES; i++) {
+        if (g_uname_rules[i].active && g_uname_rules[i].uid == uid &&
+            (all_tgids || g_uname_rules[i].owner_tgid == match_tgid)) {
+            g_uname_rules[i].active = 0;
+            g_uname_rules[i].owner_tgid = 0;
+            g_uname_rules[i].mask = 0;
+            removed++;
         }
     }
     splyra_hwbp_detach_uid_locked(uid, match_tgid, all_tgids, free_bps, bp_cnt_out, &hw_removed);
@@ -556,6 +613,19 @@ void splyra_clear_all_state_locked(
     }
     for (i = 0; i < MAX_TRACKED_FDS; i++) {
         g_tracked_fds[i].active = 0;
+        g_tracked_fds[i].orig_path[0] = '\0';
+    }
+    for (i = 0; i < MAX_FD_HIDE_RULES; i++) {
+        g_fd_hide_rules[i].active = 0;
+        g_fd_hide_rules[i].owner_tgid = 0;
+        g_fd_hide_rules[i].pattern[0] = '\0';
+        g_fd_hide_rules[i].hits = 0;
+    }
+    for (i = 0; i < MAX_UNAME_RULES; i++) {
+        g_uname_rules[i].active = 0;
+        g_uname_rules[i].owner_tgid = 0;
+        g_uname_rules[i].mask = 0;
+        g_uname_rules[i].hits = 0;
     }
     splyra_hwbp_detach_all_locked(free_bps, bp_cnt_out);
     g_total_hits = 0;
@@ -594,6 +664,18 @@ int splyra_uid_has_maps_rules_locked(uid_t uid, pid_t tgid)
     for (i = 0; i < MAX_MAPS_RULES; i++) {
         if (g_maps_rules[i].active && g_maps_rules[i].uid == uid &&
             (g_maps_rules[i].owner_tgid == 0 || g_maps_rules[i].owner_tgid == tgid)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int splyra_uid_has_fd_hide_rules_locked(uid_t uid, pid_t tgid)
+{
+    int i;
+    for (i = 0; i < MAX_FD_HIDE_RULES; i++) {
+        if (g_fd_hide_rules[i].active && g_fd_hide_rules[i].uid == uid &&
+            (g_fd_hide_rules[i].owner_tgid == 0 || g_fd_hide_rules[i].owner_tgid == tgid)) {
             return 1;
         }
     }
@@ -668,6 +750,10 @@ static void unhook_all_syscalls(void)
     fp_unhook_syscalln(__NR_read, splyra_before_read, splyra_after_read);
     fp_unhook_syscalln(__NR_close, splyra_before_close, NULL);
     fp_unhook_syscalln(__NR_getdents64, splyra_before_getdents64, splyra_after_getdents64);
+    if (g_hooked_uname) {
+        fp_unhook_syscalln(__NR_uname, splyra_before_uname, splyra_after_uname);
+        g_hooked_uname = 0;
+    }
     if (g_hooked_inotify_add_watch) {
         fp_unhook_syscalln(__NR_inotify_add_watch, splyra_before_inotify_add_watch, NULL);
         g_hooked_inotify_add_watch = 0;
@@ -684,7 +770,7 @@ static void unhook_all_syscalls(void)
         fp_unhook_syscalln(__NR_openat2, splyra_before_openat2, splyra_after_openat2);
         g_hooked_openat2 = 0;
     }
-    fp_unhook_syscalln(__NR_readlinkat, splyra_before_readlinkat, NULL);
+    fp_unhook_syscalln(__NR_readlinkat, splyra_before_readlinkat, splyra_after_readlinkat);
     fp_unhook_syscalln(__NR_newfstatat, splyra_before_newfstatat, NULL);
     fp_unhook_syscalln(__NR_faccessat, splyra_before_faccessat, NULL);
     fp_unhook_syscalln(__NR_openat, splyra_before_openat, splyra_after_openat);
@@ -734,7 +820,7 @@ static long splyra_init(const char *args, const char *event, void *__user reserv
     err = fp_hook_syscalln(__NR_newfstatat, 4, splyra_before_newfstatat, NULL, NULL);
     if (err)
         goto fail_unhook_faccessat;
-    err = fp_hook_syscalln(__NR_readlinkat, 4, splyra_before_readlinkat, NULL, NULL);
+    err = fp_hook_syscalln(__NR_readlinkat, 4, splyra_before_readlinkat, splyra_after_readlinkat, NULL);
     if (err)
         goto fail_unhook_newfstatat;
     err = fp_hook_syscalln(__NR_getdents64, 3, splyra_before_getdents64, splyra_after_getdents64, NULL);
@@ -785,6 +871,11 @@ static long splyra_init(const char *args, const char *event, void *__user reserv
     else
         pr_warn("[splyra_bridge] optional hook __NR_inotify_add_watch skipped\n");
 
+    if (fp_hook_syscalln(__NR_uname, 1, splyra_before_uname, splyra_after_uname, NULL) == HOOK_NO_ERR)
+        g_hooked_uname = 1;
+    else
+        pr_warn("[splyra_bridge] optional hook __NR_uname skipped\n");
+
     if (g_task_pid_nr_ns && g_do_exit_addr) {
         if (hook_wrap1(g_do_exit_addr, splyra_before_do_exit, NULL, NULL) == HOOK_NO_ERR)
             g_exit_hook_installed = 1;
@@ -819,6 +910,16 @@ static long splyra_init(const char *args, const char *event, void *__user reserv
             (g_arch_copy_from_user && g_vmalloc && g_vfree) ? 1 : 0,
             (g_access_process_vm && g_vmalloc && g_vfree) ? 1 : 0,
             (g_hwbp_hook_mode != 0) ? 1 : 0, g_hwbp_hook_mode);
+    {
+        char init_diag[SPLYRA_DIAG_LINE_LEN];
+        snprintf(init_diag, sizeof(init_diag),
+                 "init v%s kp=0x%x exit=%d mem=%d hwbp=%d(%d) uname=%d statx=%d",
+                 SPLYRA_KPM_VER, kpver, g_exit_hook_installed,
+                 (g_access_process_vm && g_vmalloc && g_vfree) ? 1 : 0,
+                 (g_hwbp_hook_mode != 0) ? 1 : 0, g_hwbp_hook_mode,
+                 g_hooked_uname, g_hooked_statx);
+        splyra_diag_log(init_diag);
+    }
     return 0;
 
 fail_unhook_tgkill:
@@ -838,7 +939,7 @@ fail_unhook_close:
 fail_unhook_getdents64:
     fp_unhook_syscalln(__NR_getdents64, splyra_before_getdents64, splyra_after_getdents64);
 fail_unhook_readlinkat:
-    fp_unhook_syscalln(__NR_readlinkat, splyra_before_readlinkat, NULL);
+    fp_unhook_syscalln(__NR_readlinkat, splyra_before_readlinkat, splyra_after_readlinkat);
 fail_unhook_newfstatat:
     fp_unhook_syscalln(__NR_newfstatat, splyra_before_newfstatat, NULL);
 fail_unhook_faccessat:

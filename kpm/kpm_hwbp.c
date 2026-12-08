@@ -411,6 +411,7 @@ long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void _
 
     {
         uint64_t mdscr = 0, bvr0 = 0, bcr0 = 0, wvr0 = 0, wcr0 = 0;
+        char dmsg[SPLYRA_DIAG_LINE_LEN];
         asm volatile(
             "mrs %0, mdscr_el1\n\t"
             "mrs %1, dbgbvr0_el1\n\t"
@@ -425,6 +426,12 @@ long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void _
                 (unsigned long long)mdscr,
                 (unsigned long long)bvr0, (unsigned long long)bcr0,
                 (unsigned long long)wvr0, (unsigned long long)wcr0);
+        snprintf(dmsg, sizeof(dmsg), "hwbp+ id=%u mode=%d addr=0x%llx m=0x%llx b0=0x%llx/%llx w0=0x%llx/%llx",
+                 new_id, g_hwbp_hook_mode, (unsigned long long)req.addr,
+                 (unsigned long long)mdscr,
+                 (unsigned long long)bvr0, (unsigned long long)bcr0,
+                 (unsigned long long)wvr0, (unsigned long long)wcr0);
+        splyra_diag_log(dmsg);
     }
 
     return (long)new_id;
@@ -576,11 +583,15 @@ static int handle_hwbp_hit(void *bp, struct splyra_user_pt_regs *regs)
     bridge_unlock();
 
     if (log_hits <= 3) {
+        char dmsg[SPLYRA_DIAG_LINE_LEN];
         pr_info("[splyra_bridge] hwbp hit id=%u type=%u hits=%llu addr=0x%llx pc=0x%llx mode=%d\n",
                 log_rid, log_type, (unsigned long long)log_hits,
                 (unsigned long long)log_addr,
                 (unsigned long long)orig_pc,
                 g_hwbp_hook_mode);
+        snprintf(dmsg, sizeof(dmsg), "hwbp! id=%u hits=%llu pc=0x%llx",
+                 log_rid, (unsigned long long)log_hits, (unsigned long long)orig_pc);
+        splyra_diag_log(dmsg);
     }
     return 1;
 }

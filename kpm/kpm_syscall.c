@@ -105,13 +105,21 @@ int splyra_ensure_dyn_syscall_hooked(uint32_t nr)
 
     err = fp_hook_syscalln((int)nr, 6, splyra_before_generic_syscall, splyra_after_generic_syscall, (void *)(uintptr_t)nr);
     if (err != HOOK_NO_ERR) {
+        char dmsg[SPLYRA_DIAG_LINE_LEN];
         __atomic_store_n(&g_dyn_hooked[nr], 0, __ATOMIC_RELEASE);
         pr_warn("[splyra_bridge] dynamic hook nr=%u failed: %d\n", nr, err);
+        snprintf(dmsg, sizeof(dmsg), "dyn hook nr=%u FAIL %d", nr, err);
+        splyra_diag_log(dmsg);
         return -EOPNOTSUPP;
     }
 
     __atomic_store_n(&g_dyn_hooked[nr], 2, __ATOMIC_RELEASE);
     pr_info("[splyra_bridge] dynamic syscall hook installed nr=%u\n", nr);
+    {
+        char dmsg[SPLYRA_DIAG_LINE_LEN];
+        snprintf(dmsg, sizeof(dmsg), "dyn hook nr=%u ok", nr);
+        splyra_diag_log(dmsg);
+    }
     return 0;
 }
 

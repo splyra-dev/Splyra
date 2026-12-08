@@ -484,12 +484,14 @@ w:unhook()
 ```lua
 local Kernel = require("Kernel")
 -- 先判断 Kernel.isAvailable()（独立打包 APK 无 Token 时返回 false / 其余接口返回 nil, err，不会崩溃）
--- 多应用并发上限：16 UIDs / 8 rings (cap 512) / 64 hide / 32 redir / 32 maps / 64 sc / 16 hwbp
--- 时机：反检测与 Syscall 放 onNativeInit() 越早越好；readMem/writeMem/watchHw 放 Native.onLoad("libxxx.so", ...) 内
-Kernel.isAvailable() / Kernel.ping()
+-- 多应用并发上限：16 UIDs / 8 rings (cap 512) / 64 hide / 32 redir / 32 maps / 32 fdHide / 16 uname / 64 sc / 16 hwbp
+-- 时机：反检测与 Syscall 放 onNativeInit() 越早越好；readMem/writeMem/patch*/scanMem/watchHw 放 Native.onLoad("libxxx.so", ...) 内
+Kernel.isAvailable() / Kernel.ping() / Kernel.diag() -- diag 返回 brpSlots/wrpSlots/mdscrEl1/hooks/32条logs
 Kernel.hidePath("frida")                         -- openat/openat2/stat/statx/access/readlink/inotify/getdents64
-Kernel.redirectPath("/data/x", "/data/y")        -- 内核态路径重定向
+Kernel.redirectPath("/data/x", "/data/y")        -- 内核态路径重定向（联动 readlinkat("/proc/*/fd/*") 返回原路径）
 Kernel.hideMaps({ "frida", "lsposed" })          -- /proc/*/maps/smaps/mountinfo 实时过滤
+Kernel.hideFd("frida") / Kernel.unhideFd("frida") -- 隐藏 /proc/*/fd/<n> 目录项与 readlinkat 链接目标
+Kernel.spoofUname({ release = "5.15.74" })       -- __NR_uname 伪装 sysname/nodename/release/version/machine
 Kernel.hideTracerPid(true)                       -- 返回统一 HookHandle，支持 :enable() / Ui.HookSwitch
 Kernel.blockPtrace(true)                         -- PTRACE_TRACEME->0, ATTACH/SEIZE->-EPERM
 Kernel.blockSelfKill(true, { blockExitGroup = false })
@@ -499,6 +501,9 @@ Kernel.pollEvents(64)                            -- 必须省略/nil 或传入 1
 Kernel.ringStats()                               -- -> { dropped, pending, capacity=512 }
 Kernel.readMem(addr, len, [{ pid }])             -- 无痕内核内存读（支持 FOLL_FORCE）
 Kernel.writeMem(addr, data, [{ pid, force }])    -- 无痕内存写 + flush_icache（保持 r-xp）
+Kernel.patchBytes(addr, "\x1f\x20\x03\xd5")      -- 无痕 COW 原始二进制补丁（写 16 进制文本请用 patchHex(addr, "1F 20 03 D5")）
+Kernel.patchHex(addr, "1F 20 03 D5")             -- 无痕 COW 十六进制补丁（同样提供 nop/retBool/retInt）
+Kernel.scanMem("libfoo.so", "FD 7B ?? A9", { limit = 64 }) -- FOLL_FORCE 扫描（未指定 perms 时含 ---p 段）
 Kernel.watchHw(addr, { mode="x"|"w"|"r"|"rw", size=4, once=true, setRegs={x0=1,pc="lr"} }, cb)
 Kernel.listRules() / Kernel.clear([{ allUid = true }])
 ```

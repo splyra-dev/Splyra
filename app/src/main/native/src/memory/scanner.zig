@@ -5,13 +5,13 @@ const mem_io = @import("io.zig");
 
 const MAX_PATTERN_LEN: usize = 128;
 
-const ParsedPattern = struct {
+pub const ParsedPattern = struct {
     bytes: [MAX_PATTERN_LEN]u8 = undefined,
     mask: [MAX_PATTERN_LEN]bool = undefined,
     len: usize = 0,
 };
 
-fn parseIdaPattern(ida_pattern: []const u8) ?ParsedPattern {
+pub fn parseIdaPattern(ida_pattern: []const u8) ?ParsedPattern {
     var pat = ParsedPattern{};
     var it = std.mem.tokenizeScalar(u8, ida_pattern, ' ');
     while (it.next()) |tok| {
@@ -28,7 +28,7 @@ fn parseIdaPattern(ida_pattern: []const u8) ?ParsedPattern {
     return if (pat.len > 0) pat else null;
 }
 
-fn scanSliceWithPattern(haystack: []const u8, pat: ParsedPattern) ?usize {
+pub fn scanSliceWithPattern(haystack: []const u8, pat: ParsedPattern) ?usize {
     if (pat.len == 0 or haystack.len < pat.len) return null;
     const limit = haystack.len - pat.len;
     var i: usize = 0;

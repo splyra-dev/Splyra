@@ -271,6 +271,136 @@ function KernelHwWatchHandle:enable(enable) end
 ---@return boolean
 function KernelHwWatchHandle:isEnabled() end
 
+---@class SplyraKernelDiagHooks
+---@field exitHook boolean `do_exit` 进程退出自动清理 Hook 是否就绪
+---@field bufOps boolean `read`/`pread64`/`getdents64` 过滤 Hook 是否就绪
+---@field memOps boolean `access_process_vm` / `access_remote_vm` 跨进程无痕读写是否就绪
+---@field hwbpOps boolean `register_user_hw_breakpoint` 硬件断点 Hook 是否就绪
+---@field openat2 boolean `__NR_openat2` Hook 是否就绪
+---@field faccessat2 boolean `__NR_faccessat2` Hook 是否就绪
+---@field statx boolean `__NR_statx` Hook 是否就绪
+---@field inotify boolean `__NR_inotify_add_watch` Hook 是否就绪
+---@field uname boolean `__NR_uname` Hook 是否就绪
+
+---@class SplyraKernelDiagInfo
+---@field version string KPM 桥接版本号（如 `"0.7.0"`）
+---@field kpver integer KernelPatch 版本号
+---@field flags integer 诊断能力位掩码
+---@field hwbpMode integer 硬件断点内部模式
+---@field brpSlots integer ARM64 硬件执行断点槽位数（来自 `ID_AA64DFR0_EL1.BRPs + 1`）
+---@field wrpSlots integer ARM64 硬件观察点槽位数（来自 `ID_AA64DFR0_EL1.WRPs + 1`）
+---@field ringCap integer 内核事件 RingBuffer 单槽容量
+---@field mdscrEl1 integer 当前 CPU `MDSCR_EL1` 调试控制寄存器快照
+---@field totalHits integer 累计内核规则/断点命中次数
+---@field sessions integer 当前活跃 Session Token 数量
+---@field activeRules integer 当前活跃规则总数
+---@field logCount integer 诊断日志缓冲区当前条数（最多 32）
+---@field logSeq integer 累计诊断日志序号
+---@field hooks SplyraKernelDiagHooks 各子系统 Hook 状态表
+---@field logs string[] 内核环形诊断日志条目数组（最多 32 条）
+
+---@class SplyraKernelFdHideHandle
+---@field pattern string 被隐藏的文件描述符目标路径匹配子串
+---@field slot integer 内核规则槽位索引
+local KernelFdHideHandle = {}
+
+---@return boolean removed
+function KernelFdHideHandle:unhook() end
+
+---@return boolean removed
+function KernelFdHideHandle:remove() end
+
+---@return boolean
+function KernelFdHideHandle:isUnhooked() end
+
+---@param enable? boolean
+---@return boolean ok
+function KernelFdHideHandle:enable(enable) end
+
+---@return boolean
+function KernelFdHideHandle:isEnabled() end
+
+---@class SplyraKernelUnameOpts
+---@field sysname? string 伪装 `utsname.sysname`（最多 64 字节）
+---@field nodename? string 伪装 `utsname.nodename`（最多 64 字节）
+---@field release? string 伪装 `utsname.release`（最多 64 字节）
+---@field version? string 伪装 `utsname.version`（最多 64 字节）
+---@field machine? string 伪装 `utsname.machine`（最多 64 字节）
+
+---@class SplyraKernelUnameHandle
+---@field mask integer 已伪装字段位掩码
+---@field slot integer 内核 uname 规则槽位索引
+local KernelUnameHandle = {}
+
+---@return boolean removed
+function KernelUnameHandle:unhook() end
+
+---@return boolean removed
+function KernelUnameHandle:remove() end
+
+---@return boolean
+function KernelUnameHandle:isUnhooked() end
+
+---@param enable? boolean
+---@return boolean ok
+function KernelUnameHandle:enable(enable) end
+
+---@return boolean
+function KernelUnameHandle:isEnabled() end
+
+---@class SplyraKernelPatchOpts
+---@field pid? integer 目标 PID（默认为 0 表示当前进程）
+---@field force? boolean 是否启用 `FOLL_FORCE` COW 写入只读/可执行页（默认 true）
+---@field apply? boolean 创建句柄时是否立即写入补丁（默认 true）
+
+---@class SplyraKernelMemoryPatch
+---@field addr SplyraPtr 目标虚拟地址
+---@field size integer 补丁字节长度（1..64）
+---@field pid integer 目标 PID
+local KernelMemoryPatch = {}
+
+--- 通过内核态 COW 无痕写入应用此补丁
+---@return boolean ok, string|nil err
+function KernelMemoryPatch:modify() end
+
+--- 通过内核态 COW 无痕恢复备份的原始字节
+---@return boolean ok, string|nil err
+function KernelMemoryPatch:restore() end
+
+--- 返回补丁当前是否处于已应用状态
+---@return boolean
+function KernelMemoryPatch:isApplied() end
+
+--- 兼容 `Ui.HookSwitch`：传 `true`/不传参调用 `:modify()`，传 `false` 调用 `:restore()`
+---@param enable? boolean
+---@return boolean ok, string|nil err
+function KernelMemoryPatch:enable(enable) end
+
+--- 返回补丁当前是否处于启用状态
+---@return boolean
+function KernelMemoryPatch:isEnabled() end
+
+--- 若已应用则恢复原始字节，并将句柄标记为已卸载
+---@return boolean ok, string|nil err
+function KernelMemoryPatch:unhook() end
+
+--- KernelMemoryPatch:unhook() 的别名
+---@return boolean ok, string|nil err
+function KernelMemoryPatch:remove() end
+
+--- 返回该补丁句柄是否已被卸载
+---@return boolean
+function KernelMemoryPatch:isUnhooked() end
+
+---@class SplyraKernelScanOpts
+---@field module? string 按 `/proc/<pid>/maps` 路径子串过滤扫描映射模块
+---@field start? SplyraPtr|integer|string 显式起始虚拟地址（需配合 `endAddr`/`end` 或 `size`）
+---@field endAddr? SplyraPtr|integer|string 显式结束虚拟地址
+---@field size? integer 配合 `start` 使用的扫描字节长度
+---@field perms? string 按权限字符过滤（如 `"rx"`、`"r-xp"`）；默认不限权限，连同 `---p` 保护段一并扫描
+---@field pid? integer 目标 PID（默认 0 表示当前进程）
+---@field limit? integer 最大命中返回数量（默认 64，上限 1024）
+
 --- 基于 KernelPatch (`splyra_bridge.kpm`) 的受控内核级反检测、系统调用追踪与伪装接口
 ---@class SplyraKernel
 local Kernel = {}
@@ -292,6 +422,11 @@ function Kernel.isAvailable() end
 --- 向 `splyra_bridge.kpm` 发送 Ping 探测并返回内核模块版本信息
 ---@return string|nil info, string|nil err
 function Kernel.ping() end
+
+--- 查询 `splyra_bridge.kpm` 运行时诊断信息：硬件断点槽位数 (`ID_AA64DFR0_EL1`)、`MDSCR_EL1`、
+--- 各子系统 Hook 状态以及最近 32 条内核诊断环形日志 (`v0.7.0+`)
+---@return SplyraKernelDiagInfo|nil diag, string|nil err
+function Kernel.diag() end
 
 --- 将 ARM64 syscall 名称解析为系统调用号（支持常见系统调用）
 ---@param name string|integer
@@ -337,6 +472,23 @@ function Kernel.hideMaps(keywordOrList) end
 ---@param keyword string
 ---@return integer|nil count, string|nil err
 function Kernel.unhideMaps(keyword) end
+
+--- 隐藏匹配 `pattern` 的 `/proc/*/fd/<n>` 文件描述符与 `readlinkat("/proc/*/fd/<n>")` 符号链接（`v0.7.0+`）；
+--- 规则绑定当前进程并支持 `Splyra.reset()` / `do_exit` 自动清理
+---@param pattern string 文件路径包含子串（1..63 字节）
+---@return SplyraKernelFdHideHandle|nil handle, string|nil err
+function Kernel.hideFd(pattern) end
+
+--- 按匹配子串移除当前进程/UID 的 FD 隐藏规则，返回移除数量（`v0.7.0+`）
+---@param pattern string
+---@return integer|nil count, string|nil err
+function Kernel.unhideFd(pattern) end
+
+--- 在内核态伪装当前进程 `__NR_uname` 返回的 `utsname` 字段（`sysname`/`nodename`/`release`/`version`/`machine`）；
+--- 返回统一 `HookHandle`（`v0.7.0+`）
+---@param opts SplyraKernelUnameOpts
+---@return SplyraKernelUnameHandle|nil handle, string|nil err
+function Kernel.spoofUname(opts) end
 
 --- 拦截目标进程读取 `/proc/*/status` 并实时将非零 `TracerPid` 改写为 `0`
 ---@param enabled? boolean 默认为 true；传 false 关闭
@@ -397,6 +549,52 @@ function Kernel.readMem(addr, len, opts) end
 ---@param opts? SplyraKernelMemOpts
 ---@return integer|nil writtenBytes, string|nil err
 function Kernel.writeMem(addr, data, opts) end
+
+--- 基于 `Kernel.readMem` + `Kernel.writeMem` (`FOLL_FORCE` COW) 的无痕原始二进制字节补丁，不修改页权限 (`v0.7.0+`)；
+--- 注意：`bytes` 按**原始字节**原样写入（如 `"\x1f\x20\x03\xd5"`）；若传入 `"41424344"` 会写入 ASCII 字符串本身，十六进制文本请使用 `Kernel.patchHex`。
+--- 返回同时实现 `MemoryPatch` 与 `HookHandle` 接口的句柄并登记到 `Splyra.reset()`
+---@param addr SplyraPtr|integer|string 目标虚拟地址
+---@param bytes string|userdata 原始二进制补丁字节（Lua 原始字节串、Java `byte[]` 或 `ByteBuffer`，1..64 字节）
+---@param opts? SplyraKernelPatchOpts
+---@return SplyraKernelMemoryPatch|nil patch, string|nil err
+function Kernel.patchBytes(addr, bytes, opts) end
+
+--- 基于内核态 COW 无痕写入 IDA 十六进制字节串（如 `"1F 20 03 D5"`），不修改 `/proc/maps` 权限 (`v0.7.0+`)
+---@param addr SplyraPtr|integer|string 目标虚拟地址
+---@param hexStr string 十六进制字节串（1..64 字节）
+---@param opts? SplyraKernelPatchOpts
+---@return SplyraKernelMemoryPatch|nil patch, string|nil err
+function Kernel.patchHex(addr, hexStr, opts) end
+
+--- 通过内核态 COW 无痕将连续 `count` 条 ARM64 指令替换为 `NOP` (`0xD503201F`，默认 1 条，最多 16 条，`v0.7.0+`)
+---@param addr SplyraPtr|integer|string 目标指令地址
+---@param countOrOpts? integer|SplyraKernelPatchOpts
+---@param opts? SplyraKernelPatchOpts
+---@return SplyraKernelMemoryPatch|nil patch, string|nil err
+function Kernel.nop(addr, countOrOpts, opts) end
+
+--- 通过内核态 COW 无痕篡改 ARM64 函数首部使其直接返回布尔值 (`MOV W0, #0/#1; RET`，`v0.7.0+`)
+---@param addr SplyraPtr|integer|string 目标函数地址
+---@param valOrOpts? boolean|SplyraKernelPatchOpts 默认 true
+---@param opts? SplyraKernelPatchOpts
+---@return SplyraKernelMemoryPatch|nil patch, string|nil err
+function Kernel.retBool(addr, valOrOpts, opts) end
+
+--- 通过内核态 COW 无痕篡改 ARM64 函数首部使其直接返回 32 位整数 (`MOVZ/MOVK W0; RET`，`v0.7.0+`)
+---@param addr SplyraPtr|integer|string 目标函数地址
+---@param val integer 32 位有符号/无符号整数返回值
+---@param opts? SplyraKernelPatchOpts
+---@return SplyraKernelMemoryPatch|nil patch, string|nil err
+function Kernel.retInt(addr, val, opts) end
+
+--- 通过内核 `FOLL_FORCE` (`Kernel.readMem`) 扫描 IDA 通配符特征码（支持 `??`/`?`，最多 128 字节，`v0.7.0+`）；
+--- 支持扫描 `---p` 受保护映射段而不触发 SIGSEGV，也支持 `{ pid = ... }` 跨进程扫描
+---@overload fun(pattern: string, opts?: SplyraKernelScanOpts): SplyraPtr[]|nil, string|nil
+---@param moduleName string `/proc/<pid>/maps` 模块路径关键字
+---@param pattern string IDA 通配符特征码（如 `"FD 7B ?? A9 FD 03 00 91"`）
+---@param opts? SplyraKernelScanOpts
+---@return SplyraPtr[]|nil addrs, string|nil err
+function Kernel.scanMem(moduleName, pattern, opts) end
 
 --- 注册 ARM64 硬件执行断点或数据读写观察点（基于 `perf_event` + `perf_event_output_forward` / `perf_bp_event`，零改 `.text` 字节规避 CRC 校验，并自动完成单步重装）。
 --- 部分定制/OEM 内核可能不向 perf 上报硬件断点异常，使用前建议先通过 `Kernel.pollEvents()` 自测目标设备是否支持触发。

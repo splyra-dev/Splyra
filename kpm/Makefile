@@ -6,7 +6,8 @@ KP_DIR  ?= $(HOME)/Public/kpm/KernelPatch
 INC_DIRS := . include patch/include linux/include linux/arch/arm64/include linux/tools/arch/arm64/include
 INC_FLAGS := $(foreach d,$(INC_DIRS),-I$(KP_DIR)/kernel/$(d))
 
-KPM_CFLAGS := -nostdinc -ffreestanding -O2 \
+KPM_CFLAGS := -nostdinc -ffreestanding -fno-builtin -O2 \
+              -mgeneral-regs-only -ffixed-x18 \
               -Wall -Wextra -mno-outline-atomics \
               -fno-pic -fno-PIC -fno-pie -fno-stack-protector \
               -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions

@@ -21,3 +21,4 @@
 - [x] Phase 3：通用 Syscall 规则引擎与无锁 RingBuffer 异步事件流（`Kernel.traceSyscall` / `Kernel.hookSyscall`，支持追踪内联 `svc #0`）
 - [x] Phase 4：无痕页表/MM 内存读写（`Kernel.readMem` / `Kernel.writeMem`）与 ARM64 硬件断点（`Kernel.watchHw`，零改 `.text` 字节规避 CRC 校验）
 - [x] Phase 4.5（v0.6.1）：关键修复与契约对齐（`traceSyscall` `pc`/`lr`/`sp` 与 `ev.regs` 视图、RingBuffer 扩容 512 / `str` 256B 保留尾部、`watchHw` 多寄存器 `setRegs` 含 `pc="lr"` 与映射地址探针、`statx`/`inotify_add_watch`/`mountinfo` 补齐、进程级 `Kernel.clear()` 隔离、全 `Kernel` 句柄对齐 `HookHandle`）
+- [x] Phase 5A（v0.7.0）：实战反检测与无痕修改能力补齐（`Kernel.diag()` 硬件槽位与 32 条诊断环形日志、`Kernel.hideFd` 与 `redirectPath` 联动 `readlinkat("/proc/*/fd/*")` 原始路径还原、`Kernel.spoofUname`、基于 `FOLL_FORCE` COW 的 `Kernel.patchBytes`/`patchHex`/`nop`/`retBool`/`retInt`、`Kernel.scanMem` 支持 `---p` 保护段扫描）

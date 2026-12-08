@@ -292,8 +292,8 @@ Ui.InspectorButton("拾取控件")
 
 设备通过 APatch 加载 `splyra_bridge.kpm` 且 Splyra 开启 Root 模式时，可通过 `require("Kernel")` 在 Linux 内核系统调用层拦截或伪装加固应用的内联 `svc #0` 调用：
 
-- **时机与搭配**：反检测与 Syscall 规则建议放脚本顶层或 `onNativeInit()` 越早生效；`readMem` / `writeMem` / `watchHw` 需放在 `Native.onLoad("libxxx.so", ...)` 拿到符号地址后调用；可与 `Native` / `Java` / `Ui.HookSwitch` 无缝配合。
-- **并发与上限**：支持多应用同时运行（最多 **16** 个 UID 会话、**8** 个并发事件环 × 512 条、`64` hide、`32` redirect、`32` maps、`64` syscall 规则、`16` hwbp 槽位）。
+- **时机与搭配**：反检测（`hidePath`/`hideMaps`/`hideFd`/`spoofUname`/`redirectPath`）与 Syscall 规则建议放脚本顶层或 `onNativeInit()` 越早生效；`readMem` / `writeMem` / `patch*` / `nop` / `retBool` / `retInt` / `scanMem` / `watchHw` 需放在 `Native.onLoad("libxxx.so", ...)` 拿到地址后调用；全部句柄均兼容 `Ui.HookSwitch` 与 `Splyra.reset()` 自动清理。
+- **并发与上限**：支持多应用同时运行（最多 **16** 个 UID 会话、**8** 个并发事件环 × 512 条、`64` hide、`32` redir、`32` maps、`32` fdHide、`16` uname、`64` syscall 规则、`16` hwbp 槽位）。
 - **独立打包降级**：Standalone APK 默认不注入 Token，`Kernel.isAvailable()` 返回 `false`、其余接口返回 `nil, err`（不抛异常）；务必先判断 `if Kernel.isAvailable() then`，切勿直接 `assert`。
 
 ```lua
@@ -306,6 +306,8 @@ function onNativeInit()
     -- 1) 反检测与反反调试组合（越早注册越好，默认随进程退出 / Splyra.reset() 自动回收，均返回 HookHandle）
     Kernel.hidePath("frida")
     Kernel.hideMaps({ "frida", "lsposed", "libsplyra" })
+    Kernel.hideFd("frida")
+    Kernel.spoofUname({ release = "5.15.74-android14" })
     Kernel.hideTracerPid(true)
     Kernel.blockPtrace(true)
     Kernel.blockSelfKill(true)
@@ -316,15 +318,17 @@ function onNativeInit()
     end, { matchArg = 0, matchVal = -100 })
     Kernel.hookSyscall("openat", { match = "su", skip = true, ret = -2 })
 
-    -- 3) 轮询与 RingBuffer 状态监控
+    -- 3) 诊断信息与 RingBuffer 状态监控
+    local d = Kernel.diag()         -- { brpSlots, wrpSlots, mdscrEl1, hooks, logs }
     local st = Kernel.ringStats()   -- { dropped, pending, capacity = 512 }
 
-    -- 4) 无痕页表内存读写（COW 写 .text 保持 r-xp）与 ARM64 硬件断点（需等 .so 加载完成）
+    -- 4) 无痕页表 COW 热补丁 / 特征码扫描 / ARM64 硬件断点（需等 .so 加载完成）
     Native.onLoad("libtarget.so", function(mod)
+        local hits = Kernel.scanMem("libtarget.so", "FD 7B ?? A9 FD 03 00 91")
         local fn = mod:symbol("check_sig")
         if not fn then return end
         local raw = Kernel.readMem(fn, 16)
-        Kernel.writeMem(fn, "\x20\x00\x80\x52\xc0\x03\x5f\xd6")
+        local p = Kernel.retBool(fn, true) -- 无痕 COW 改 .text 且 /proc/maps 保持 r-xp，可 :restore() / :enable()
         local hw = Kernel.watchHw(fn, { mode = "x", once = true, setRegs = { x0 = 1, pc = "lr" } }, function(ev)
             Log.i("[HWBP]", tostring(ev.pc), "lr=", tostring(ev.lr), "x0=", ev.regs.x0)
         end)
