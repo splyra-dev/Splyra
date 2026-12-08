@@ -22,3 +22,9 @@
 - [x] Phase 4：无痕页表/MM 内存读写（`Kernel.readMem` / `Kernel.writeMem`）与 ARM64 硬件断点（`Kernel.watchHw`，零改 `.text` 字节规避 CRC 校验）
 - [x] Phase 4.5（v0.6.1）：关键修复与契约对齐（`traceSyscall` `pc`/`lr`/`sp` 与 `ev.regs` 视图、RingBuffer 扩容 512 / `str` 256B 保留尾部、`watchHw` 多寄存器 `setRegs` 含 `pc="lr"` 与映射地址探针、`statx`/`inotify_add_watch`/`mountinfo` 补齐、进程级 `Kernel.clear()` 隔离、全 `Kernel` 句柄对齐 `HookHandle`）
 - [x] Phase 5A（v0.7.0）：实战反检测与无痕修改能力补齐（`Kernel.diag()` 硬件槽位与 32 条诊断环形日志、`Kernel.hideFd` 与 `redirectPath` 联动 `readlinkat("/proc/*/fd/*")` 原始路径还原、`Kernel.spoofUname`、基于 `FOLL_FORCE` COW 的 `Kernel.patchBytes`/`patchHex`/`nop`/`retBool`/`retInt`、`Kernel.scanMem` 支持 `---p` 保护段扫描）
+- [ ] Phase 5B（Batch 3 规划）：Kernel 与 Dart/Blutter 进阶能力
+  - [x] Lua `Kernel.*` 规则全 UID 作用域（`{ scope = "uid" }` / `{ allUid = true }`）
+  - [ ] 内核态系统属性伪装（`Kernel.spoofProps` / `ro.*` `__system_property_*` 或属性映射拦截）
+  - [ ] 内核态网络/Socket 监控与重定向（`Kernel.traceNet` / `Kernel.redirectConnect`：`socket`/`connect`/`sendto`/`recvfrom`）
+  - [ ] `Kernel.watchHw` 动态线程发现与新线程自动同步挂载（扩展至线程克隆路径）
+  - [ ] `Blutter` / Dart AOT 上层 Lua 辅助模块封装（对象池 PP / 压缩指针 `HEAP_BASE` / Dart 栈 `x15` 解析）

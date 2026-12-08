@@ -9,6 +9,8 @@
 ---@class SplyraKernelRuleHandle
 ---@field pattern string 当前生效的隐藏路径子串规则
 ---@field slot integer 内核规则表槽位索引
+---@field scope? '"process"'|'"uid"' 规则作用域
+---@field allUid? boolean 是否对同 UID 全部进程生效
 local KernelRuleHandle = {}
 
 --- 从内核规则表卸载此规则
@@ -36,6 +38,8 @@ function KernelRuleHandle:isEnabled() end
 ---@field from string 原始路径匹配子串
 ---@field to string 重定向目标路径
 ---@field slot integer 内核重定向表槽位索引
+---@field scope? '"process"'|'"uid"' 规则作用域
+---@field allUid? boolean 是否对同 UID 全部进程生效
 local KernelRedirectHandle = {}
 
 --- 卸载此路径重定向规则
@@ -63,6 +67,8 @@ function KernelRedirectHandle:isEnabled() end
 ---@field keyword? string 单条规则时生效的关键字
 ---@field keywords? string[] 批量规则时生效的关键字数组
 ---@field slot? integer 单条规则槽位索引
+---@field scope? '"process"'|'"uid"' 规则作用域
+---@field allUid? boolean 是否对同 UID 全部进程生效
 local KernelMapsHandle = {}
 
 --- 卸载对应的 `/proc/*/maps` 过滤关键字（单条或整批）
@@ -89,6 +95,8 @@ function KernelMapsHandle:isEnabled() end
 ---@class SplyraKernelTraceHandle
 ---@field ruleIds integer[] 已注册的内核规则 ID 列表
 ---@field nrs integer[] 监听的 ARM64 syscall 编号列表
+---@field scope? '"process"'|'"uid"' 规则作用域
+---@field allUid? boolean 是否对同 UID 全部进程生效
 local KernelTraceHandle = {}
 
 --- 停止监听并清理对应的内核 syscall 规则与 Lua 回调
@@ -116,6 +124,8 @@ function KernelTraceHandle:isEnabled() end
 ---@field ruleId integer 已注册的内核规则 ID
 ---@field nr integer ARM64 syscall 编号
 ---@field name? string syscall 名称（若在内置映射表中）
+---@field scope? '"process"'|'"uid"' 规则作用域
+---@field allUid? boolean 是否对同 UID 全部进程生效
 local KernelHookHandle = {}
 
 --- 卸载此声明式 syscall hook 规则与回调
@@ -140,6 +150,8 @@ function KernelHookHandle:enable(enable) end
 function KernelHookHandle:isEnabled() end
 
 ---@class SplyraKernelPolicyHandle
+---@field scope? '"process"'|'"uid"' 规则作用域
+---@field allUid? boolean 是否对同 UID 全部进程生效
 local KernelPolicyHandle = {}
 
 --- 永久关闭并解绑此反调试策略
@@ -169,7 +181,11 @@ function KernelPolicyHandle:isEnabled() end
 ---@field blockSelfKill boolean 是否拦截针对自身的致命信号 `kill`/`tkill`/`tgkill` 及非零 `exit_group`
 ---@field blockExitGroup boolean 是否无条件拦截 `exit_group`
 
----@class SplyraKernelSelfKillOpts
+---@class SplyraKernelScopeOpts
+---@field scope? '"process"'|'"uid"' 规则作用域：默认 `"process"` 仅限当前 TGID；传 `"uid"` 时对同 UID 全部进程（含子 Shell/WebView）生效
+---@field allUid? boolean `{ allUid = true }` 等价于 `scope = "uid"`
+
+---@class SplyraKernelSelfKillOpts : SplyraKernelScopeOpts
 ---@field blockExitGroup? boolean 若为 true 则同时拦截 `exit_group(0)`；默认仅拦非零退出码与致命信号
 
 ---@class SplyraKernelEventRegs
@@ -207,7 +223,7 @@ function KernelPolicyHandle:isEnabled() end
 ---@field sp? SplyraPtr 命中时的用户态栈指针（`sp`）
 ---@field hits? integer `hwbp` 累计命中次数
 
----@class SplyraKernelTraceOpts
+---@class SplyraKernelTraceOpts : SplyraKernelScopeOpts
 ---@field match? string 字符串子串匹配过滤（需配字符串型 syscall 或显式 `strArg`）
 ---@field strArg? integer 指定读取/匹配第几个参数（0..5，-1 关闭；路径类系统调用默认自动选中）
 ---@field matchArg? integer 精确数值比较第几个参数（0..5）
@@ -302,6 +318,8 @@ function KernelHwWatchHandle:isEnabled() end
 ---@class SplyraKernelFdHideHandle
 ---@field pattern string 被隐藏的文件描述符目标路径匹配子串
 ---@field slot integer 内核规则槽位索引
+---@field scope? '"process"'|'"uid"' 规则作用域
+---@field allUid? boolean 是否对同 UID 全部进程生效
 local KernelFdHideHandle = {}
 
 ---@return boolean removed
@@ -320,7 +338,7 @@ function KernelFdHideHandle:enable(enable) end
 ---@return boolean
 function KernelFdHideHandle:isEnabled() end
 
----@class SplyraKernelUnameOpts
+---@class SplyraKernelUnameOpts : SplyraKernelScopeOpts
 ---@field sysname? string 伪装 `utsname.sysname`（最多 64 字节）
 ---@field nodename? string 伪装 `utsname.nodename`（最多 64 字节）
 ---@field release? string 伪装 `utsname.release`（最多 64 字节）
@@ -330,6 +348,8 @@ function KernelFdHideHandle:isEnabled() end
 ---@class SplyraKernelUnameHandle
 ---@field mask integer 已伪装字段位掩码
 ---@field slot integer 内核 uname 规则槽位索引
+---@field scope? '"process"'|'"uid"' 规则作用域
+---@field allUid? boolean 是否对同 UID 全部进程生效
 local KernelUnameHandle = {}
 
 ---@return boolean removed
@@ -439,11 +459,12 @@ function Kernel.syscallNr(name) end
 function Kernel.syscallName(nr) end
 
 --- 在内核 Syscall 层 (`openat`/`openat2`/`faccessat`/`faccessat2`/`newfstatat`/`readlinkat`/`getdents64`)
---- 为当前进程/UID 隐藏路径或目录项；从宿主目标进程添加的规则绑定当前 TGID，进程退出或重启时由内核 `do_exit` 自动回收；
+--- 为当前进程/UID 隐藏路径或目录项；默认绑定当前 TGID，传 `{ scope = "uid" }` 或 `{ allUid = true }` 可对同 UID 全部进程生效；
 --- 返回句柄同时会登记到 `Splyra.reset()` 自动清理队列
 ---@param pattern string 要隐藏的路径/文件名匹配子串（1..63 字节）
+---@param opts? SplyraKernelScopeOpts
 ---@return SplyraKernelRuleHandle|nil handle, string|nil err
-function Kernel.hidePath(pattern) end
+function Kernel.hidePath(pattern, opts) end
 
 --- 按匹配子串移除当前进程/UID 的内核路径隐藏规则，返回移除数量
 ---@param pattern string
@@ -454,8 +475,9 @@ function Kernel.unhidePath(pattern) end
 --- 在内核态将用户态路径参数重写为 `toPath`；句柄会自动登记到 `Splyra.reset()`
 ---@param fromPattern string 原始路径包含子串（1..63 字节，不含 Tab）
 ---@param toPath string 重定向后的目标路径（1..191 字节）
+---@param opts? SplyraKernelScopeOpts
 ---@return SplyraKernelRedirectHandle|nil handle, string|nil err
-function Kernel.redirectPath(fromPattern, toPath) end
+function Kernel.redirectPath(fromPattern, toPath, opts) end
 
 --- 按 `fromPattern` 移除内核路径重定向规则，返回移除数量
 ---@param fromPattern string
@@ -465,8 +487,9 @@ function Kernel.unredirectPath(fromPattern) end
 --- 过滤目标进程读取 `/proc/self/maps`（及 `/proc/<tgid>/maps`、`smaps`）时包含指定关键字的行；
 --- 支持传入单个关键字字符串或关键字字符串数组；句柄会自动登记到 `Splyra.reset()`
 ---@param keywordOrList string|string[] 关键字或关键字数组（每项 1..63 字节）
+---@param opts? SplyraKernelScopeOpts
 ---@return SplyraKernelMapsHandle|nil handle, string|nil err
-function Kernel.hideMaps(keywordOrList) end
+function Kernel.hideMaps(keywordOrList, opts) end
 
 --- 移除一条 `/proc/*/maps` 过滤关键字，返回移除数量
 ---@param keyword string
@@ -474,34 +497,37 @@ function Kernel.hideMaps(keywordOrList) end
 function Kernel.unhideMaps(keyword) end
 
 --- 隐藏匹配 `pattern` 的 `/proc/*/fd/<n>` 文件描述符与 `readlinkat("/proc/*/fd/<n>")` 符号链接（`v0.7.0+`）；
---- 规则绑定当前进程并支持 `Splyra.reset()` / `do_exit` 自动清理
+--- 默认绑定当前 TGID（支持 `{ scope = "uid" }` 全 UID 生效），支持 `Splyra.reset()` / `do_exit` 自动清理
 ---@param pattern string 文件路径包含子串（1..63 字节）
+---@param opts? SplyraKernelScopeOpts
 ---@return SplyraKernelFdHideHandle|nil handle, string|nil err
-function Kernel.hideFd(pattern) end
+function Kernel.hideFd(pattern, opts) end
 
 --- 按匹配子串移除当前进程/UID 的 FD 隐藏规则，返回移除数量（`v0.7.0+`）
 ---@param pattern string
 ---@return integer|nil count, string|nil err
 function Kernel.unhideFd(pattern) end
 
---- 在内核态伪装当前进程 `__NR_uname` 返回的 `utsname` 字段（`sysname`/`nodename`/`release`/`version`/`machine`）；
---- 返回统一 `HookHandle`（`v0.7.0+`）
+--- 在内核态伪装当前进程/UID `__NR_uname` 返回的 `utsname` 字段（`sysname`/`nodename`/`release`/`version`/`machine`）；
+--- 支持 `{ scope = "uid" }` 或 `{ allUid = true }` 对同 UID 子进程/Shell 生效，返回统一 `HookHandle`（`v0.7.0+`）
 ---@param opts SplyraKernelUnameOpts
 ---@return SplyraKernelUnameHandle|nil handle, string|nil err
 function Kernel.spoofUname(opts) end
 
 --- 拦截目标进程读取 `/proc/*/status` 并实时将非零 `TracerPid` 改写为 `0`
----@param enabled? boolean 默认为 true；传 false 关闭
+---@param enabled? boolean|SplyraKernelScopeOpts 默认为 true；可直接传 opts 表或 `(enabled, opts)`
+---@param opts? SplyraKernelScopeOpts
 ---@return SplyraKernelPolicyHandle|nil handle, string|nil err
-function Kernel.hideTracerPid(enabled) end
+function Kernel.hideTracerPid(enabled, opts) end
 
 --- 拦截目标进程内的 `ptrace` 反调试调用（`PTRACE_TRACEME` 伪装成功，`PTRACE_ATTACH`/`PTRACE_SEIZE` 返回 `-EPERM`）
----@param enabled? boolean 默认为 true；传 false 关闭
+---@param enabled? boolean|SplyraKernelScopeOpts 默认为 true；可直接传 opts 表或 `(enabled, opts)`
+---@param opts? SplyraKernelScopeOpts
 ---@return SplyraKernelPolicyHandle|nil handle, string|nil err
-function Kernel.blockPtrace(enabled) end
+function Kernel.blockPtrace(enabled, opts) end
 
 --- 拦截目标进程针对自身的致命信号（`kill`/`tkill`/`tgkill`）以及非零 `exit_group` 自杀退出
----@param enabled? boolean 默认为 true；传 false 关闭
+---@param enabled? boolean|SplyraKernelSelfKillOpts 默认为 true；可直接传 opts 表或 `(enabled, opts)`
 ---@param opts? SplyraKernelSelfKillOpts
 ---@return SplyraKernelPolicyHandle|nil handle, string|nil err
 function Kernel.blockSelfKill(enabled, opts) end

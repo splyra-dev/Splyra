@@ -293,6 +293,7 @@ Ui.InspectorButton("拾取控件")
 设备通过 APatch 加载 `splyra_bridge.kpm` 且 Splyra 开启 Root 模式时，可通过 `require("Kernel")` 在 Linux 内核系统调用层拦截或伪装加固应用的内联 `svc #0` 调用：
 
 - **时机与搭配**：反检测（`hidePath`/`hideMaps`/`hideFd`/`spoofUname`/`redirectPath`）与 Syscall 规则建议放脚本顶层或 `onNativeInit()` 越早生效；`readMem` / `writeMem` / `patch*` / `nop` / `retBool` / `retInt` / `scanMem` / `watchHw` 需放在 `Native.onLoad("libxxx.so", ...)` 拿到地址后调用；全部句柄均兼容 `Ui.HookSwitch` 与 `Splyra.reset()` 自动清理。
+- **进程 / UID 双作用域**：默认 `scope = "process"` 仅绑定当前 TGID（随进程退出 / `Splyra.reset()` 自动清理）；多进程应用（WebView / 独立风控进程）或 Termux 子 Shell 场景可传 `{ scope = "uid" }`（或 `{ allUid = true }`）一键对同 UID 全部进程生效；清理单条用 `h:unhook()`，全局清空用 `Kernel.clear({ allUid = true })`。
 - **并发与上限**：支持多应用同时运行（最多 **16** 个 UID 会话、**8** 个并发事件环 × 512 条、`64` hide、`32` redir、`32` maps、`32` fdHide、`16` uname、`64` syscall 规则、`16` hwbp 槽位）。
 - **独立打包降级**：Standalone APK 默认不注入 Token，`Kernel.isAvailable()` 返回 `false`、其余接口返回 `nil, err`（不抛异常）；务必先判断 `if Kernel.isAvailable() then`，切勿直接 `assert`。
 
@@ -307,7 +308,7 @@ function onNativeInit()
     Kernel.hidePath("frida")
     Kernel.hideMaps({ "frida", "lsposed", "libsplyra" })
     Kernel.hideFd("frida")
-    Kernel.spoofUname({ release = "5.15.74-android14" })
+    Kernel.spoofUname({ release = "5.15.74-android14", scope = "uid" }) -- scope="uid" 可跨子进程生效
     Kernel.hideTracerPid(true)
     Kernel.blockPtrace(true)
     Kernel.blockSelfKill(true)
@@ -594,6 +595,7 @@ end
 | `mountMode("window")` 导致崩溃 | 早期版本重复挂载缺陷 | 升级到最新版；现在会自动剥离并回退 `"decor"` |
 | `Kernel.isAvailable()` 返回 `false` | 设备未加载 `splyra_bridge.kpm`、Splyra 未开启 Root 模式，或 Token 未完成自动下发 | 在 APatch 加载对应 KPM、Splyra 设置页开启 Root，并重推或 `scripts resume` 重新签发 Token；或用 `Kernel.setToken(...)` 手动注入 |
 | `Kernel.pollEvents()` 报错或返回 `nil, err` | 传入非整数或超出 `1..64` 范围的 `maxCount` | 省略 / 传 `nil`（默认 64），或传入 `1..64` 的正整数；用 `Kernel.ringStats()` 看积压与丢包 |
+| `Kernel.*` 规则在 Termux 子进程 / 多进程 App 中不生效 | 规则默认 `scope = "process"` 仅匹配注册时的 TGID | 传 `{ scope = "uid" }` 或 `{ allUid = true }` 对同 UID 全进程生效；清理用 `h:unhook()` 或 `Kernel.clear({ allUid = true })` |
 | Logcat 里日志被截断 | logcat 单条约 940 B 上限 | 用 `./splyra logs show -p <pkg>` 看完整原文 |
 
 ## 参考

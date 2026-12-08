@@ -491,7 +491,7 @@ Kernel.hidePath("frida")                         -- openat/openat2/stat/statx/ac
 Kernel.redirectPath("/data/x", "/data/y")        -- 内核态路径重定向（联动 readlinkat("/proc/*/fd/*") 返回原路径）
 Kernel.hideMaps({ "frida", "lsposed" })          -- /proc/*/maps/smaps/mountinfo 实时过滤
 Kernel.hideFd("frida") / Kernel.unhideFd("frida") -- 隐藏 /proc/*/fd/<n> 目录项与 readlinkat 链接目标
-Kernel.spoofUname({ release = "5.15.74" })       -- __NR_uname 伪装 sysname/nodename/release/version/machine
+Kernel.spoofUname({ release = "5.15.74", scope = "uid" }) -- __NR_uname 伪装（scope="uid" 可作用于子 Shell/多进程）
 Kernel.hideTracerPid(true)                       -- 返回统一 HookHandle，支持 :enable() / Ui.HookSwitch
 Kernel.blockPtrace(true)                         -- PTRACE_TRACEME->0, ATTACH/SEIZE->-EPERM
 Kernel.blockSelfKill(true, { blockExitGroup = false })

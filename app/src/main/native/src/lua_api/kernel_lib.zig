@@ -43,6 +43,7 @@ const CMD_ADMIN_GRANT: usize = 0x101;
 const CMD_ADMIN_REVOKE: usize = 0x102;
 const CMD_ADMIN_CLEAR_ALL: usize = 0x103;
 
+const RULE_PERSIST_UID: usize = 1;
 const POLICY_ENABLE_BIT: usize = 0x100;
 const POLICY_HIDE_TRACER_PID: usize = 1 << 0;
 const POLICY_BLOCK_PTRACE: usize = 1 << 1;
@@ -52,6 +53,7 @@ const POLICY_BLOCK_EXIT_GRP: usize = 1 << 3;
 const SC_FLAG_TRACE: u32 = 1 << 0;
 const SC_FLAG_SKIP: u32 = 1 << 1;
 const SC_FLAG_SET_RET: u32 = 1 << 2;
+const SC_FLAG_PERSIST_UID: u32 = 1 << 3;
 const SC_FLAG_MATCH_STR: u32 = 1 << 4;
 const SC_FLAG_MATCH_ARG: u32 = 1 << 5;
 
@@ -850,6 +852,46 @@ fn readStringFieldZ(
     return copyBoundedZ(slice, max_len, buf, false);
 }
 
+fn parseUidScopeOpt(L: ?*lua.lua_State, idx: c_int) bool {
+    if (!lua.lua_istable(L, idx)) return false;
+
+    lua.lua_getfield(L, idx, "scope");
+    if (lua.lua_type(L, -1) == lua.LUA_TSTRING) {
+        var slen: usize = 0;
+        const sptr = lua.lua_tolstring(L, -1, &slen);
+        const sslice = if (sptr != null and slen > 0) sptr[0..slen] else "";
+        if (std.ascii.eqlIgnoreCase(sslice, "uid")) {
+            lua.lua_pop(L, 1);
+            return true;
+        }
+    }
+    lua.lua_pop(L, 1);
+
+    const bool_keys = [_][*:0]const u8{ "allUid", "uidScope", "persistUid" };
+    for (bool_keys) |k| {
+        lua.lua_getfield(L, idx, k);
+        const hit = !lua.lua_isnil(L, -1) and (lua.lua_toboolean(L, -1) != 0);
+        lua.lua_pop(L, 1);
+        if (hit) return true;
+    }
+    return false;
+}
+
+fn readHandlePersistFlag(L: ?*lua.lua_State, tbl_idx: c_int) usize {
+    lua.lua_getfield(L, tbl_idx, "_persist_uid");
+    const persist = lua.lua_toboolean(L, -1) != 0;
+    lua.lua_pop(L, 1);
+    return if (persist) RULE_PERSIST_UID else 0;
+}
+
+fn setHandleScopeFields(L: ?*lua.lua_State, tbl_idx: c_int, persist_uid: bool) void {
+    lua.lua_pushboolean(L, if (persist_uid) 1 else 0);
+    lua.lua_setfield(L, tbl_idx, "_persist_uid");
+    const scope_str: []const u8 = if (persist_uid) "uid" else "process";
+    lua.lua_pushlstring(L, scope_str.ptr, scope_str.len);
+    lua.lua_setfield(L, tbl_idx, "scope");
+}
+
 fn pushRuleHandleCommon(
     L: ?*lua.lua_State,
     primary_key: [*:0]const u8,
@@ -857,11 +899,12 @@ fn pushRuleHandleCommon(
     secondary_key: ?[*:0]const u8,
     secondary_val: []const u8,
     slot: usize,
+    persist_uid: bool,
     unhook_fn: lua.lua_CFunction,
     enable_fn: lua.lua_CFunction,
     session_kind: [*:0]const u8,
 ) c_int {
-    lua.lua_createtable(L, 0, 10);
+    lua.lua_createtable(L, 0, 12);
     const h = lua.lua_gettop(L);
     lua.lua_pushlstring(L, primary_val.ptr, primary_val.len);
     lua.lua_setfield(L, h, primary_key);
@@ -871,6 +914,7 @@ fn pushRuleHandleCommon(
     }
     lua.lua_pushinteger(L, @intCast(slot));
     lua.lua_setfield(L, h, "slot");
+    setHandleScopeFields(L, h, persist_uid);
     lua.lua_pushboolean(L, 0);
     lua.lua_setfield(L, h, "_unhooked");
     lua.lua_pushboolean(L, 1);
@@ -1001,7 +1045,8 @@ fn PatternRuleOps(comptime add_cmd: usize, comptime del_cmd: usize) type {
                 return 1;
             };
             const cmd = if (want) add_cmd else del_cmd;
-            switch (callBridgePrctl(cmd, pat_z, null)) {
+            const out_arg: usize = if (want) readHandlePersistFlag(L, 1) else 0;
+            switch (callBridgePrctlRaw(cmd, @intFromPtr(pat_z), out_arg)) {
                 .ok => {
                     lua.lua_pushboolean(L, if (want) 1 else 0);
                     lua.lua_setfield(L, 1, "_enabled");
@@ -1035,7 +1080,9 @@ fn patternRuleAdd(
         return 2;
     };
     const pat_slice = std.mem.span(pat_z);
-    switch (callBridgePrctl(add_cmd, pat_z, null)) {
+    const persist_uid = parseUidScopeOpt(L, 2);
+    const persist_flag: usize = if (persist_uid) RULE_PERSIST_UID else 0;
+    switch (callBridgePrctlRaw(add_cmd, @intFromPtr(pat_z), persist_flag)) {
         .ok => |slot| return pushRuleHandleCommon(
             L,
             "pattern",
@@ -1043,6 +1090,7 @@ fn patternRuleAdd(
             null,
             "",
             slot,
+            persist_uid,
             unhook_fn,
             enable_fn,
             session_kind,
@@ -1177,7 +1225,8 @@ fn l_uname_enable(L: ?*lua.lua_State) callconv(.c) c_int {
     }
     var req: UnameReq = .{};
     @memcpy(std.mem.asBytes(&req), rptr[0..@sizeOf(UnameReq)]);
-    switch (callBridgePrctlRaw(CMD_UNAME_SET, @intFromPtr(&req), 0)) {
+    const persist_flag = readHandlePersistFlag(L, 1);
+    switch (callBridgePrctlRaw(CMD_UNAME_SET, @intFromPtr(&req), persist_flag)) {
         .ok => {
             lua.lua_pushboolean(L, 1);
             lua.lua_setfield(L, 1, "_enabled");
@@ -1220,15 +1269,18 @@ fn l_spoof_uname(L: ?*lua.lua_State) callconv(.c) c_int {
         return 2;
     }
 
-    switch (callBridgePrctlRaw(CMD_UNAME_SET, @intFromPtr(&req), 0)) {
+    const persist_uid = parseUidScopeOpt(L, 1);
+    const persist_flag: usize = if (persist_uid) RULE_PERSIST_UID else 0;
+    switch (callBridgePrctlRaw(CMD_UNAME_SET, @intFromPtr(&req), persist_flag)) {
         .ok => |slot| {
-            lua.lua_createtable(L, 0, 9);
+            lua.lua_createtable(L, 0, 11);
             const h = lua.lua_gettop(L);
             const req_bytes = std.mem.asBytes(&req);
             lua.lua_pushlstring(L, req_bytes.ptr, req_bytes.len);
             lua.lua_setfield(L, h, "_req_bytes");
             lua.lua_pushinteger(L, @intCast(slot));
             lua.lua_setfield(L, h, "slot");
+            setHandleScopeFields(L, h, persist_uid);
             lua.lua_pushboolean(L, 0);
             lua.lua_setfield(L, h, "_unhooked");
             lua.lua_pushboolean(L, 1);
@@ -1321,7 +1373,8 @@ fn l_redirect_rule_enable(L: ?*lua.lua_State) callconv(.c) c_int {
     @memcpy(combined[from_slice.len + 1 ..][0..to_slice.len], to_slice);
     combined[from_slice.len + 1 + to_slice.len] = 0;
     const combined_z: [*:0]const u8 = @ptrCast(&combined);
-    switch (callBridgePrctl(CMD_REDIRECT_ADD, combined_z, null)) {
+    const persist_flag = readHandlePersistFlag(L, 1);
+    switch (callBridgePrctlRaw(CMD_REDIRECT_ADD, @intFromPtr(combined_z), persist_flag)) {
         .ok => {
             lua.lua_pushboolean(L, 1);
             lua.lua_setfield(L, 1, "_enabled");
@@ -1364,8 +1417,10 @@ fn l_redirect_path(L: ?*lua.lua_State) callconv(.c) c_int {
     @memcpy(combined[from_slice.len + 1 ..][0..to_slice.len], to_slice);
     combined[from_slice.len + 1 + to_slice.len] = 0;
     const combined_z: [*:0]const u8 = @ptrCast(&combined);
+    const persist_uid = parseUidScopeOpt(L, 3);
+    const persist_flag: usize = if (persist_uid) RULE_PERSIST_UID else 0;
 
-    switch (callBridgePrctl(CMD_REDIRECT_ADD, combined_z, null)) {
+    switch (callBridgePrctlRaw(CMD_REDIRECT_ADD, @intFromPtr(combined_z), persist_flag)) {
         .ok => |slot| return pushRuleHandleCommon(
             L,
             "from",
@@ -1373,6 +1428,7 @@ fn l_redirect_path(L: ?*lua.lua_State) callconv(.c) c_int {
             "to",
             to_slice,
             slot,
+            persist_uid,
             l_redirect_rule_unhook,
             l_redirect_rule_enable,
             "kernel_redirect",
@@ -1479,6 +1535,9 @@ fn l_maps_rule_enable(L: ?*lua.lua_State) callconv(.c) c_int {
     };
     const cmd = if (want) CMD_MAPS_ADD else CMD_MAPS_DEL;
     const undo_cmd = if (want) CMD_MAPS_DEL else CMD_MAPS_ADD;
+    const persist_flag = readHandlePersistFlag(L, 1);
+    const cmd_out: usize = if (want) persist_flag else 0;
+    const undo_out: usize = if (want) 0 else persist_flag;
 
     lua.lua_getfield(L, 1, "keywords");
     if (lua.lua_type(L, -1) == lua.LUA_TTABLE) {
@@ -1493,7 +1552,7 @@ fn l_maps_rule_enable(L: ?*lua.lua_State) callconv(.c) c_int {
                 const kslice = if (kptr != null and klen > 0) kptr[0..klen] else "";
                 var kw_buf: [MAX_PATTERN_LEN + 1]u8 = undefined;
                 if (copyBoundedZ(kslice, MAX_PATTERN_LEN, &kw_buf, false)) |kw_z| {
-                    switch (callBridgePrctl(cmd, kw_z, null)) {
+                    switch (callBridgePrctlRaw(cmd, @intFromPtr(kw_z), cmd_out)) {
                         .ok => {},
                         .err => |msg| {
                             var r: c_int = 1;
@@ -1504,7 +1563,7 @@ fn l_maps_rule_enable(L: ?*lua.lua_State) callconv(.c) c_int {
                                 const rkslice = if (rkptr != null and rklen > 0) rkptr[0..rklen] else "";
                                 var rb: [MAX_PATTERN_LEN + 1]u8 = undefined;
                                 if (copyBoundedZ(rkslice, MAX_PATTERN_LEN, &rb, false)) |rz| {
-                                    _ = callBridgePrctl(undo_cmd, rz, null);
+                                    _ = callBridgePrctlRaw(undo_cmd, @intFromPtr(rz), undo_out);
                                 }
                                 lua.lua_pop(L, 1);
                             }
@@ -1531,7 +1590,7 @@ fn l_maps_rule_enable(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_pushboolean(L, 0);
         return 1;
     };
-    switch (callBridgePrctl(cmd, kw_z, null)) {
+    switch (callBridgePrctlRaw(cmd, @intFromPtr(kw_z), cmd_out)) {
         .ok => {
             lua.lua_pushboolean(L, if (want) 1 else 0);
             lua.lua_setfield(L, 1, "_enabled");
@@ -1548,6 +1607,9 @@ fn l_maps_rule_enable(L: ?*lua.lua_State) callconv(.c) c_int {
 
 /// Kernel.hideMaps(keywordOrList) -> MapsHandle | (nil, err)
 fn l_hide_maps(L: ?*lua.lua_State) callconv(.c) c_int {
+    const persist_uid = parseUidScopeOpt(L, 2);
+    const persist_flag: usize = if (persist_uid) RULE_PERSIST_UID else 0;
+
     if (lua.lua_type(L, 1) == lua.LUA_TSTRING) {
         var kw_buf: [MAX_PATTERN_LEN + 1]u8 = undefined;
         const kw_z = checkPatternBuf(L, 1, &kw_buf) orelse {
@@ -1556,7 +1618,7 @@ fn l_hide_maps(L: ?*lua.lua_State) callconv(.c) c_int {
             return 2;
         };
         const kw_slice = std.mem.span(kw_z);
-        switch (callBridgePrctl(CMD_MAPS_ADD, kw_z, null)) {
+        switch (callBridgePrctlRaw(CMD_MAPS_ADD, @intFromPtr(kw_z), persist_flag)) {
             .ok => |slot| return pushRuleHandleCommon(
                 L,
                 "keyword",
@@ -1564,6 +1626,7 @@ fn l_hide_maps(L: ?*lua.lua_State) callconv(.c) c_int {
                 null,
                 "",
                 slot,
+                persist_uid,
                 l_maps_rule_unhook,
                 l_maps_rule_enable,
                 "kernel_maps",
@@ -1584,7 +1647,7 @@ fn l_hide_maps(L: ?*lua.lua_State) callconv(.c) c_int {
             return 2;
         }
 
-        lua.lua_createtable(L, 0, 5);
+        lua.lua_createtable(L, 0, 7);
         const h = lua.lua_gettop(L);
         lua.lua_createtable(L, @intCast(count), 0);
         const kws_tbl = lua.lua_gettop(L);
@@ -1608,7 +1671,7 @@ fn l_hide_maps(L: ?*lua.lua_State) callconv(.c) c_int {
                 lua.lua_pushstring(L, "keyword must be 1..63 non-NUL bytes");
                 return 2;
             };
-            switch (callBridgePrctl(CMD_MAPS_ADD, kw_z, null)) {
+            switch (callBridgePrctlRaw(CMD_MAPS_ADD, @intFromPtr(kw_z), persist_flag)) {
                 .ok => {
                     lua.lua_rawseti(L, kws_tbl, idx);
                 },
@@ -1634,6 +1697,7 @@ fn l_hide_maps(L: ?*lua.lua_State) callconv(.c) c_int {
         }
 
         lua.lua_setfield(L, h, "keywords");
+        setHandleScopeFields(L, h, persist_uid);
         lua.lua_pushboolean(L, 0);
         lua.lua_setfield(L, h, "_unhooked");
         lua.lua_pushboolean(L, 1);
@@ -1700,7 +1764,8 @@ fn l_policy_unhook(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_pushboolean(L, 0);
         return 1;
     }
-    switch (callBridgePrctlRaw(CMD_POLICY_SET, bits, 0)) {
+    const persist_flag = readHandlePersistFlag(L, 1);
+    switch (callBridgePrctlRaw(CMD_POLICY_SET, bits, persist_flag)) {
         .ok => {
             markHandleUnhooked(L);
             lua.lua_pushboolean(L, 1);
@@ -1732,7 +1797,7 @@ fn l_policy_enable(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_pushboolean(L, 0);
         return 1;
     }
-    const opt: usize = if (want) POLICY_ENABLE_BIT else 0;
+    const opt: usize = readHandlePersistFlag(L, 1) | (if (want) POLICY_ENABLE_BIT else 0);
     switch (callBridgePrctlRaw(CMD_POLICY_SET, bits, opt)) {
         .ok => {
             lua.lua_pushboolean(L, if (want) 1 else 0);
@@ -1753,14 +1818,16 @@ fn pushPolicyHandle(
     enable_bits: usize,
     disable_bits: usize,
     enabled: bool,
+    persist_uid: bool,
     label: []const u8,
 ) c_int {
-    lua.lua_createtable(L, 0, 9);
+    lua.lua_createtable(L, 0, 11);
     const h = lua.lua_gettop(L);
     lua.lua_pushinteger(L, @intCast(enable_bits));
     lua.lua_setfield(L, h, "_bits");
     lua.lua_pushinteger(L, @intCast(disable_bits));
     lua.lua_setfield(L, h, "_disable_bits");
+    setHandleScopeFields(L, h, persist_uid);
     lua.lua_pushboolean(L, 0);
     lua.lua_setfield(L, h, "_unhooked");
     lua.lua_pushboolean(L, if (enabled) 1 else 0);
@@ -1780,10 +1847,18 @@ fn pushPolicyHandle(
 }
 
 fn setSinglePolicy(L: ?*lua.lua_State, bits: usize, label: []const u8) c_int {
-    const enabled = if (lua.lua_isnoneornil(L, 1)) true else (lua.lua_toboolean(L, 1) != 0);
-    const opt: usize = if (enabled) POLICY_ENABLE_BIT else 0;
+    var enabled = true;
+    var opts_idx: c_int = 2;
+    if (lua.lua_istable(L, 1)) {
+        opts_idx = 1;
+    } else if (!lua.lua_isnoneornil(L, 1)) {
+        enabled = lua.lua_toboolean(L, 1) != 0;
+    }
+    const persist_uid = parseUidScopeOpt(L, opts_idx);
+    const persist_flag: usize = if (persist_uid) RULE_PERSIST_UID else 0;
+    const opt: usize = persist_flag | (if (enabled) POLICY_ENABLE_BIT else 0);
     switch (callBridgePrctlRaw(CMD_POLICY_SET, bits, opt)) {
-        .ok => return pushPolicyHandle(L, bits, bits, enabled, label),
+        .ok => return pushPolicyHandle(L, bits, bits, enabled, persist_uid, label),
         .err => |msg| {
             lua.lua_pushnil(L);
             lua.lua_pushstring(L, msg);
@@ -1792,27 +1867,35 @@ fn setSinglePolicy(L: ?*lua.lua_State, bits: usize, label: []const u8) c_int {
     }
 }
 
-/// Kernel.hideTracerPid([enabled]) -> PolicyHandle | (nil, err)
+/// Kernel.hideTracerPid([enabled], [opts]) -> PolicyHandle | (nil, err)
 fn l_hide_tracer_pid(L: ?*lua.lua_State) callconv(.c) c_int {
     return setSinglePolicy(L, POLICY_HIDE_TRACER_PID, "hideTracerPid");
 }
 
-/// Kernel.blockPtrace([enabled]) -> PolicyHandle | (nil, err)
+/// Kernel.blockPtrace([enabled], [opts]) -> PolicyHandle | (nil, err)
 fn l_block_ptrace(L: ?*lua.lua_State) callconv(.c) c_int {
     return setSinglePolicy(L, POLICY_BLOCK_PTRACE, "blockPtrace");
 }
 
 /// Kernel.blockSelfKill([enabled], [opts]) -> PolicyHandle | (nil, err)
 fn l_block_self_kill(L: ?*lua.lua_State) callconv(.c) c_int {
-    const enabled = if (lua.lua_isnoneornil(L, 1)) true else (lua.lua_toboolean(L, 1) != 0);
+    var enabled = true;
+    var opts_idx: c_int = 2;
+    if (lua.lua_istable(L, 1)) {
+        opts_idx = 1;
+    } else if (!lua.lua_isnoneornil(L, 1)) {
+        enabled = lua.lua_toboolean(L, 1) != 0;
+    }
     var block_exit_grp: ?bool = null;
-    if (lua.lua_type(L, 2) == lua.LUA_TTABLE) {
-        lua.lua_getfield(L, 2, "blockExitGroup");
+    if (lua.lua_type(L, opts_idx) == lua.LUA_TTABLE) {
+        lua.lua_getfield(L, opts_idx, "blockExitGroup");
         if (!lua.lua_isnil(L, -1)) {
             block_exit_grp = lua.lua_toboolean(L, -1) != 0;
         }
         lua.lua_pop(L, 1);
     }
+    const persist_uid = parseUidScopeOpt(L, opts_idx);
+    const persist_flag: usize = if (persist_uid) RULE_PERSIST_UID else 0;
 
     var enable_bits: usize = POLICY_BLOCK_SELF_KILL;
     if (block_exit_grp == true) {
@@ -1821,8 +1904,8 @@ fn l_block_self_kill(L: ?*lua.lua_State) callconv(.c) c_int {
     const disable_bits: usize = POLICY_BLOCK_SELF_KILL | POLICY_BLOCK_EXIT_GRP;
 
     if (!enabled) {
-        switch (callBridgePrctlRaw(CMD_POLICY_SET, disable_bits, 0)) {
-            .ok => return pushPolicyHandle(L, enable_bits, disable_bits, false, "blockSelfKill"),
+        switch (callBridgePrctlRaw(CMD_POLICY_SET, disable_bits, persist_flag)) {
+            .ok => return pushPolicyHandle(L, enable_bits, disable_bits, false, persist_uid, "blockSelfKill"),
             .err => |msg| {
                 lua.lua_pushnil(L);
                 lua.lua_pushstring(L, msg);
@@ -1831,12 +1914,12 @@ fn l_block_self_kill(L: ?*lua.lua_State) callconv(.c) c_int {
         }
     }
 
-    switch (callBridgePrctlRaw(CMD_POLICY_SET, enable_bits, POLICY_ENABLE_BIT)) {
+    switch (callBridgePrctlRaw(CMD_POLICY_SET, enable_bits, persist_flag | POLICY_ENABLE_BIT)) {
         .ok => {
             if (block_exit_grp == false) {
-                _ = callBridgePrctlRaw(CMD_POLICY_SET, POLICY_BLOCK_EXIT_GRP, 0);
+                _ = callBridgePrctlRaw(CMD_POLICY_SET, POLICY_BLOCK_EXIT_GRP, persist_flag);
             }
-            return pushPolicyHandle(L, enable_bits, disable_bits, true, "blockSelfKill");
+            return pushPolicyHandle(L, enable_bits, disable_bits, true, persist_uid, "blockSelfKill");
         },
         .err => |msg| {
             lua.lua_pushnil(L);
@@ -1943,6 +2026,10 @@ fn parseFilterOpts(L: ?*lua.lua_State, opts_idx: c_int, req: *ScRuleReq) ?[*:0]c
         req.match_arg_val = @bitCast(@as(i64, @intFromFloat(mval_num)));
     } else {
         lua.lua_pop(L, 1);
+    }
+
+    if (parseUidScopeOpt(L, opts_idx)) {
+        req.flags |= SC_FLAG_PERSIST_UID;
     }
 
     return null;
@@ -2178,8 +2265,9 @@ fn l_trace_syscall(L: ?*lua.lua_State) callconv(.c) c_int {
         }
     }
 
-    lua.lua_createtable(L, 0, 6);
+    lua.lua_createtable(L, 0, 8);
     const h = lua.lua_gettop(L);
+    setHandleScopeFields(L, h, opts_idx != 0 and parseUidScopeOpt(L, opts_idx));
 
     lua.lua_createtable(L, @intCast(added), 0);
     for (rule_ids[0..added], 0..) |rid, idx| {
@@ -2308,8 +2396,9 @@ fn l_hook_syscall(L: ?*lua.lua_State) callconv(.c) c_int {
             }
             lua.lua_pop(L, 1);
 
-            lua.lua_createtable(L, 0, 7);
+            lua.lua_createtable(L, 0, 9);
             const h = lua.lua_gettop(L);
+            setHandleScopeFields(L, h, (req.flags & SC_FLAG_PERSIST_UID) != 0);
             lua.lua_pushinteger(L, @intCast(rid));
             lua.lua_setfield(L, h, "ruleId");
             lua.lua_pushinteger(L, @intCast(parsed.nr));

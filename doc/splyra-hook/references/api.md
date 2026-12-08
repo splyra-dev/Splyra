@@ -1219,24 +1219,26 @@ end
 | `Kernel.listRules()` | 查看当前进程/UID 的全部活跃隐藏/重定向/Maps/FD/Uname/策略/Syscall 规则与命中次数 | `string \| nil, err` |
 | `Kernel.clear([opts])` | 清空当前进程在内核态与本地的全部规则、策略与回调引用；传 `{ allUid = true }` 时一并清空同 UID 其它进程与 UID 持久规则 | `integer \| nil, err` |
 
+- **进程与 UID 双作用域（多进程 / Termux 子 Shell）**：从目标进程注册的规则默认绑定当前 `TGID`（`scope = "process"`），进程退出或 `Kernel.clear()` 时自动回收。若目标是多进程应用（WebView / 独立安全检测进程）或需要在 Termux 中同时作用于 `bash` / `uname` 等子进程，可在规则接口传入 `{ scope = "uid" }`（或 `{ allUid = true }`），使规则对该 UID 全部进程生效；卸载时调用 `h:unhook()` 或 `Kernel.clear({ allUid = true })` 即可。
+
 ### 12.2 文件路径伪装、Maps 过滤与反反调试策略
 
-所有路径、Maps、FD/Uname 伪装与反调试策略 API 均返回统一 `HookHandle`（支持 `:enable([bool])`、`:isEnabled()`、`:unhook()`、`:isUnhooked()`，可直接传给 `Ui.HookSwitch` 一键开关）：
+所有路径、Maps、FD/Uname 伪装与反调试策略 API 均返回统一 `HookHandle`（支持 `:enable([bool])`、`:isEnabled()`、`:unhook()`、`:isUnhooked()`，可直接传给 `Ui.HookSwitch` 一键开关；多数均支持可选 `{ scope = "uid" }` / `{ allUid = true }`）：
 
 | API | 说明 | 返回值 |
 | :--- | :--- | :--- |
-| `Kernel.hidePath(pattern)` | 在内核 Syscall 层（`openat`/`openat2`/`faccessat`/`faccessat2`/`newfstatat`/`statx`/`readlinkat`/`inotify_add_watch`/`getdents64`）隐藏路径与目录枚举项 | `handle \| nil, err` |
+| `Kernel.hidePath(pattern, [opts])` | 在内核 Syscall 层（`openat`/`openat2`/`faccessat`/`faccessat2`/`newfstatat`/`statx`/`readlinkat`/`inotify_add_watch`/`getdents64`）隐藏路径与目录枚举项；`opts = { scope = "uid" }` 可全 UID 生效 | `handle \| nil, err` |
 | `Kernel.unhidePath(pattern)` | 按子串移除路径隐藏规则，返回移除数量 | `integer \| nil, err` |
-| `Kernel.redirectPath(fromPattern, toPath)` | 命中 `fromPattern` 时在内核态将路径参数替换为 `toPath`（涵盖 `statx` / `inotify_add_watch`），且自动记录原始路径以便 `readlinkat("/proc/*/fd/<fd>")` 返回真实来源路径而非伪造目标路径（`v0.7.0+`） | `handle \| nil, err` |
+| `Kernel.redirectPath(fromPattern, toPath, [opts])` | 命中 `fromPattern` 时在内核态将路径参数替换为 `toPath`（涵盖 `statx` / `inotify_add_watch`），且自动记录原始路径以便 `readlinkat("/proc/*/fd/<fd>")` 返回真实来源路径而非伪造目标路径（`v0.7.0+`） | `handle \| nil, err` |
 | `Kernel.unredirectPath(fromPattern)` | 按 `fromPattern` 移除路径重定向规则，返回移除数量 | `integer \| nil, err` |
-| `Kernel.hideMaps(keywordOrList)` | 实时剔除目标读取 `/proc/self/maps`（含 `smaps`、`mountinfo`、`mounts` 及 `/proc/<tgid>/maps`）中匹配关键字的行；支持单字符串或数组，可与 `openat` 通用 Syscall 规则安全共存 | `handle \| nil, err` |
+| `Kernel.hideMaps(keywordOrList, [opts])` | 实时剔除目标读取 `/proc/self/maps`（含 `smaps`、`mountinfo`、`mounts` 及 `/proc/<tgid>/maps`）中匹配关键字的行；支持单字符串或数组，可与 `openat` 通用 Syscall 规则安全共存 | `handle \| nil, err` |
 | `Kernel.unhideMaps(keyword)` | 移除指定 `maps` 过滤关键字 | `integer \| nil, err` |
-| `Kernel.hideFd(pattern)` | 隐藏目标路径匹配 `pattern` 的 `/proc/*/fd/<n>` 目录项与 `readlinkat("/proc/*/fd/<n>")` 符号链接（返回 `-ENOENT`，`v0.7.0+`） | `handle \| nil, err` |
+| `Kernel.hideFd(pattern, [opts])` | 隐藏目标路径匹配 `pattern` 的 `/proc/*/fd/<n>` 目录项与 `readlinkat("/proc/*/fd/<n>")` 符号链接（返回 `-ENOENT`，`v0.7.0+`） | `handle \| nil, err` |
 | `Kernel.unhideFd(pattern)` | 按匹配子串移除 FD 隐藏规则，返回移除数量（`v0.7.0+`） | `integer \| nil, err` |
-| `Kernel.spoofUname(opts)` | 拦截 `__NR_uname` 并篡改 `utsname` 字段：`opts = { sysname, nodename, release, version, machine }`（每项最多 64 字节，`v0.7.0+`） | `handle \| nil, err` |
-| `Kernel.hideTracerPid([enabled])` | 实时将读取 `/proc/*/status` 返回的 `TracerPid` 改写为 `0`（默认 `true`），可与 `openat` 通用 Syscall 规则共存 | `handle \| nil, err` |
-| `Kernel.blockPtrace([enabled])` | 拦截内联/直调 `ptrace` 反调试探测（`PTRACE_TRACEME` 伪装返回 `0`，`ATTACH`/`SEIZE` 返回 `-EPERM`） | `handle \| nil, err` |
-| `Kernel.blockSelfKill([enabled], [opts])` | 拦截针对自身的致命信号（`kill`/`tkill`/`tgkill`）及非零 `exit_group`；`opts = { blockExitGroup = true }` 可一并拦 `exit_group(0)` | `handle \| nil, err` |
+| `Kernel.spoofUname(opts)` | 拦截 `__NR_uname` 并篡改 `utsname` 字段：`opts = { sysname, nodename, release, version, machine, scope? }`（每项最多 64 字节；传 `scope = "uid"` 可同步作用于同 UID 子进程，`v0.7.0+`） | `handle \| nil, err` |
+| `Kernel.hideTracerPid([enabled], [opts])` | 实时将读取 `/proc/*/status` 返回的 `TracerPid` 改写为 `0`（默认 `true`），支持 `{ scope = "uid" }`，可与 `openat` 通用 Syscall 规则共存 | `handle \| nil, err` |
+| `Kernel.blockPtrace([enabled], [opts])` | 拦截内联/直调 `ptrace` 反调试探测（`PTRACE_TRACEME` 伪装返回 `0`，`ATTACH`/`SEIZE` 返回 `-EPERM`），支持 `{ scope = "uid" }` | `handle \| nil, err` |
+| `Kernel.blockSelfKill([enabled], [opts])` | 拦截针对自身的致命信号（`kill`/`tkill`/`tgkill`）及非零 `exit_group`；`opts = { blockExitGroup = true, scope = "uid" }` | `handle \| nil, err` |
 | `Kernel.getPolicies()` | 返回 `{ hideTracerPid, blockPtrace, blockSelfKill, blockExitGroup }` 当前生效策略位图 | `table \| nil, err` |
 
 ### 12.3 通用 Syscall 追踪/拦截引擎与 RingBuffer 监控
@@ -1244,8 +1246,8 @@ end
 | API | 说明 | 返回值 |
 | :--- | :--- | :--- |
 | `Kernel.syscallNr(name)` / `Kernel.syscallName(nr)` | 常用 ARM64 系统调用名与编号互转 | `integer \| nil` / `string \| nil` |
-| `Kernel.traceSyscall(nrOrNames, [cb], [opts])` | 异步 RingBuffer 追踪指定或一组 Syscall（直接捕获内联 `svc #0`）；支持同号挂载多条独立过滤/追踪规则；`opts = { match, strArg, matchArg, matchVal }` | `handle \| nil, err` |
-| `Kernel.hookSyscall(nrOrName, opts)` | 通用声明式 Syscall 拦截/篡改；`opts = { match, strArg, matchArg, matchVal, skip, ret, setRet, trace, onMatch }`；支持 `AT_FDCWD = -100` 等有符号 32 位负值 `matchVal` 匹配 | `handle \| nil, err` |
+| `Kernel.traceSyscall(nrOrNames, [cb], [opts])` | 异步 RingBuffer 追踪指定或一组 Syscall（直接捕获内联 `svc #0`）；支持同号挂载多条独立过滤/追踪规则；`opts = { match, strArg, matchArg, matchVal, scope? }` | `handle \| nil, err` |
+| `Kernel.hookSyscall(nrOrName, opts)` | 通用声明式 Syscall 拦截/篡改；`opts = { match, strArg, matchArg, matchVal, skip, ret, setRet, trace, onMatch, scope? }`；支持 `AT_FDCWD = -100` 等有符号 32 位负值 `matchVal` 匹配 | `handle \| nil, err` |
 | `Kernel.pollEvents([maxCount])` | 非阻塞拉取当前进程 RingBuffer 事件数组。省略或传 `nil` 默认拉取最多 `64` 条；传参必须为 `1..64` 的有限整数，非法/越界返回 `nil, err` | `Event[] \| nil, err` |
 | `Kernel.ringStats()` | 查询当前进程与 UID 持久事件 RingBuffer 的状态 `{ dropped, pending, capacity }`（容量固定 `512`） | `table \| nil, err` |
 
