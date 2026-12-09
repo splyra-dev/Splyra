@@ -606,5 +606,6 @@ void splyra_before_perf_overflow(hook_fargs3_t *args, void *udata)
 void splyra_before_perf_bp_event(hook_fargs2_t *args, void *udata)
 {
     (void)udata;
-    (void)handle_hwbp_hit((void *)args->arg0, (struct splyra_user_pt_regs *)args->arg1);
+    if (handle_hwbp_hit((void *)args->arg0, (struct splyra_user_pt_regs *)args->arg1))
+        args->skip_origin = 1;
 }

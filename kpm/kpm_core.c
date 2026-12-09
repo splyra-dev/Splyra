@@ -884,22 +884,22 @@ static long splyra_init(const char *args, const char *event, void *__user reserv
     }
 
     if (g_register_user_hw_breakpoint && g_unregister_hw_breakpoint) {
-        void *cand = (void *)kallsyms_lookup_name("perf_event_output_forward");
-        if (cand && hook_wrap3(cand, splyra_before_perf_overflow, NULL, NULL) == HOOK_NO_ERR) {
+        void *cand = (void *)kallsyms_lookup_name("perf_bp_event");
+        if (cand && hook_wrap2(cand, splyra_before_perf_bp_event, NULL, NULL) == HOOK_NO_ERR) {
             g_hwbp_hook_addr = cand;
-            g_hwbp_hook_mode = 1;
+            g_hwbp_hook_mode = 3;
         } else {
-            cand = (void *)kallsyms_lookup_name("perf_event_output");
+            cand = (void *)kallsyms_lookup_name("perf_event_output_forward");
             if (cand && hook_wrap3(cand, splyra_before_perf_overflow, NULL, NULL) == HOOK_NO_ERR) {
                 g_hwbp_hook_addr = cand;
-                g_hwbp_hook_mode = 2;
+                g_hwbp_hook_mode = 1;
             } else {
-                cand = (void *)kallsyms_lookup_name("perf_bp_event");
-                if (cand && hook_wrap2(cand, splyra_before_perf_bp_event, NULL, NULL) == HOOK_NO_ERR) {
+                cand = (void *)kallsyms_lookup_name("perf_event_output");
+                if (cand && hook_wrap3(cand, splyra_before_perf_overflow, NULL, NULL) == HOOK_NO_ERR) {
                     g_hwbp_hook_addr = cand;
-                    g_hwbp_hook_mode = 3;
+                    g_hwbp_hook_mode = 2;
                 } else {
-                    pr_warn("[splyra_bridge] hook perf overflow/bp failed, hwbp disabled\n");
+                    pr_warn("[splyra_bridge] hook perf bp/overflow failed, hwbp disabled\n");
                 }
             }
         }

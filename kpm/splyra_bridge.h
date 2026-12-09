@@ -98,7 +98,7 @@ extern struct task_struct_offset task_struct_offset;
 #define __NR_faccessat2 439
 #endif
 
-#define SPLYRA_KPM_VER "0.7.0"
+#define SPLYRA_KPM_VER "0.7.1"
 
 #define SPLYRA_PRCTL_MAGIC         0x53504C59UL
 #define SPLYRA_CMD_PING            1UL
