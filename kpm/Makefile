@@ -1,31 +1,33 @@
-NDK_BIN ?= $(if $(ANDROID_NDK_HOME),$(ANDROID_NDK_HOME)/toolchains/llvm/prebuilt/linux-x86_64/bin,$(shell ls -d $(HOME)/Android/Sdk/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin 2>/dev/null | sort -V | tail -n 1))
-CC      := $(NDK_BIN)/aarch64-linux-android34-clang
-LD      := $(NDK_BIN)/ld.lld
-KP_DIR  ?= $(HOME)/Public/kpm/KernelPatch
+PYTHON ?= $(shell command -v python3 2>/dev/null || command -v python 2>/dev/null || echo python3)
 
-INC_DIRS := . include patch/include linux/include linux/arch/arm64/include linux/tools/arch/arm64/include
-INC_FLAGS := $(foreach d,$(INC_DIRS),-I$(KP_DIR)/kernel/$(d))
+BUILD_ARGS := \
+	$(if $(KP_DIR),--kp-dir "$(KP_DIR)") \
+	$(if $(NDK_BIN),--ndk-bin "$(NDK_BIN)") \
+	$(if $(ANDROID_NDK_HOME),--ndk "$(ANDROID_NDK_HOME)") \
+	$(if $(API_LEVEL),--api "$(API_LEVEL)")
 
-KPM_CFLAGS := -nostdinc -ffreestanding -fno-builtin -O2 \
-              -mgeneral-regs-only -ffixed-x18 \
-              -Wall -Wextra -mno-outline-atomics \
-              -fno-pic -fno-PIC -fno-pie -fno-stack-protector \
-              -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions
+all:
+	@$(PYTHON) build.py $(BUILD_ARGS) all
 
-KPM_OBJS := kpm_core.o kpm_fs.o kpm_antidebug.o kpm_syscall.o kpm_mem.o kpm_hwbp.o kpm_ctrl.o
+kpm:
+	@$(PYTHON) build.py $(BUILD_ARGS) kpm
 
-all: splyra_bridge.kpm poc_client
+splyra_bridge.kpm:
+	@$(PYTHON) build.py $(BUILD_ARGS) splyra_bridge.kpm
 
-%.o: %.c splyra_bridge.h
-	$(CC) $(KPM_CFLAGS) $(INC_FLAGS) -c $< -o $@
+poc_client:
+	@$(PYTHON) build.py $(BUILD_ARGS) poc_client
 
-splyra_bridge.kpm: $(KPM_OBJS) kpm.lds
-	$(LD) -r -T kpm.lds -o $@ $(KPM_OBJS)
+check:
+	@$(PYTHON) build.py $(BUILD_ARGS) check
 
-poc_client: poc_client.c
-	$(CC) -O2 -Wall -Wextra -pie $< -o $@
+fetch-kp:
+	@$(PYTHON) build.py $(BUILD_ARGS) fetch-kp
 
 clean:
-	rm -f $(KPM_OBJS) splyra_bridge.o splyra_bridge.kpm poc_client
+	@$(PYTHON) build.py clean
 
-.PHONY: all clean
+clean-cache:
+	@$(PYTHON) build.py clean-cache
+
+.PHONY: all kpm splyra_bridge.kpm poc_client check fetch-kp clean clean-cache

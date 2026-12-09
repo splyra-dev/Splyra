@@ -35,3 +35,4 @@ keystore.properties
 /kpm/*.kpm
 /kpm/poc_client
 /kpm/release/
+/kpm/.cache/
