@@ -648,6 +648,24 @@ class SplyraCliTests(unittest.TestCase):
             self.assertFalse(ok)
             m.assert_not_called()
 
+    def test_tmp_mode_requires_package_or_dest(self):
+        self.assertIsNone(splyra.default_remote_path(None))
+        self.assertEqual(
+            splyra.default_remote_path("com.example.demo"),
+            "/data/local/tmp/splyra_com.example.demo.lua",
+        )
+        with tempfile.TemporaryDirectory() as tmpd:
+            s_path = os.path.join(tmpd, "hook.lua")
+            with open(s_path, "w", encoding="utf-8") as f:
+                f.write("print('x')\n")
+            with patch.object(splyra, "adb_cmd") as adb_mock:
+                ok = splyra.cmd_push(argparse.Namespace(
+                    script=s_path, package=None, luac=False,
+                    force=False, media=False, tmp=True, dest=None,
+                ))
+            self.assertFalse(ok)
+            adb_mock.assert_not_called()
+
     def test_clear_media_pkg_dir_removes_empty_dir_and_nomedia(self):
         """清理后 .nomedia 与空目录应一并消失，但非空目录不得被误删。"""
         calls = []

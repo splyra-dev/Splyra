@@ -33,9 +33,6 @@ DEFAULT_GITHUB_REPO = "splyra-dev/Splyra"
 MODULE_PKG = "com.kulipai.splyra"
 RECEIVER = f"{MODULE_PKG}/.cli.CliReceiver"
 CLI_PROVIDER_URI = f"content://{MODULE_PKG}.cli/remote"
-DEFAULT_REMOTE_LUA = "/data/local/tmp/a.lua"
-DEFAULT_REMOTE_LUAC = "/data/local/tmp/a.luac"
-DEFAULT_REMOTE_SLY = "/data/local/tmp/a.sly"
 DEFAULT_LOG_TAGS = ["Splyra"]
 DEFAULT_REPL_PORT = 27042
 LUAJIT_BC_MAGIC = b"\x1bLJ"
@@ -90,10 +87,10 @@ def is_bytecode_script(path, raw_bytes=None):
 
 
 def default_remote_path(pkg=None, is_luac=False):
+    if not pkg:
+        return None
     ext = "luac" if is_luac else "lua"
-    return f"/data/local/tmp/splyra_{pkg}.{ext}" if pkg else (
-        DEFAULT_REMOTE_LUAC if is_luac else DEFAULT_REMOTE_LUA
-    )
+    return f"/data/local/tmp/splyra_{pkg}.{ext}"
 
 
 def remote_script_name(pkg=None, is_luac=False):
@@ -1146,6 +1143,9 @@ def cmd_push(args):
     if force_media and not pkg:
         log_error("--media 模式必须指定目标应用包名 (-p)")
         return False
+    if force_tmp and not pkg and not custom_dest:
+        log_error("--tmp 模式必须指定目标应用包名 (-p) 或 --dest 路径")
+        return False
 
     dst = custom_dest or default_remote_path(pkg, is_luac=is_luac)
 
@@ -1184,7 +1184,8 @@ def cmd_push(args):
             if pkg:
                 log_warn(f"RemoteFile 推送不可用 ({msg_rf})，自动回退到 Android/media")
             else:
-                log_warn(f"RemoteFile 推送不可用 ({msg_rf})，自动回退到 /data/local/tmp")
+                log_error(f"RemoteFile 推送不可用 ({msg_rf})；未指定目标包名 (-p) 时无法回退到 /data/local/tmp")
+                return False
 
         # Tier 2: Android/media/<pkg>/.splyra/ （免 Root 自动回退或显式 --media）
         if not custom_dest and not force_tmp and pkg:
@@ -1206,6 +1207,9 @@ def cmd_push(args):
             log_warn(f"Android/media 推送失败 ({res_m})，继续回退到 /data/local/tmp")
 
         # Tier 3: /data/local/tmp/ 或显式 --dest
+        if not dst:
+            log_error("未指定目标应用包名 (-p) 或 --dest 路径，无法推送到 /data/local/tmp")
+            return False
         log_info(f"推送脚本: {src} -> {dst}")
         out, err = adb_cmd("push", push_src, dst)
         if out is None:
@@ -1215,8 +1219,8 @@ def cmd_push(args):
         if chmod_err:
             log_warn(f"chmod 777 警告: {chmod_err}")
         if not custom_dest:
-            stale = default_remote_path(pkg, is_luac=not is_luac)
-            extra_tmp = [stale] if stale != dst else []
+            stale = default_remote_path(pkg, is_luac=not is_luac) if pkg else None
+            extra_tmp = [stale] if (stale and stale != dst) else []
             if pkg:
                 extra_tmp.extend([
                     f"/data/local/tmp/splyra_code_{pkg}.sly",
@@ -2609,6 +2613,9 @@ def push_project(args, project_dir=None):
     if force_media and not pkg:
         log_error("--media 模式需要指定目标应用包名 (-p 或 splyra.json package)")
         return False
+    if force_tmp and not pkg:
+        log_error("--tmp 模式必须指定目标应用包名 (-p 或 splyra.json package)")
+        return False
 
     want_luac = bool(getattr(args, "luac", False) or manifest.get("luac", False))
     explicit_arch = getattr(args, "arch", None)
@@ -2658,7 +2665,8 @@ def push_project(args, project_dir=None):
         if pkg:
             log_warn(f"RemoteFile 不可用 ({msg_code})，自动回退到 Android/media")
         else:
-            log_warn(f"RemoteFile 不可用 ({msg_code})，自动回退到 /data/local/tmp")
+            log_error(f"RemoteFile 不可用 ({msg_code})；未指定目标包名 (-p) 时无法回退到 /data/local/tmp")
+            return False
 
     # Tier 2: Android/media/<pkg>/.splyra/
     if not force_tmp and pkg:
@@ -2688,8 +2696,11 @@ def push_project(args, project_dir=None):
         log_warn(f"Android/media 推送失败 ({res_m})，继续回退到 /data/local/tmp")
 
     # Tier 3: /data/local/tmp/
-    tmp_code = f"/data/local/tmp/splyra_code_{pkg}.sly" if pkg else DEFAULT_REMOTE_SLY
-    tmp_res = f"/data/local/tmp/splyra_res_{pkg}.sly" if pkg else "/data/local/tmp/a_res.sly"
+    if not pkg:
+        log_error("未指定目标包名 (-p) 时无法回退到 /data/local/tmp")
+        return False
+    tmp_code = f"/data/local/tmp/splyra_code_{pkg}.sly"
+    tmp_res = f"/data/local/tmp/splyra_res_{pkg}.sly"
     tf = tempfile.NamedTemporaryFile(prefix="splyra_tmp_sly_", delete=False)
     try:
         tf.write(code_bytes)
@@ -4285,9 +4296,6 @@ def cmd_doctor(args):
                 f"/data/local/tmp/splyra_res_{pkg}.sly",
                 default_remote_path(pkg, is_luac=True),
                 default_remote_path(pkg, is_luac=False),
-                DEFAULT_REMOTE_SLY,
-                DEFAULT_REMOTE_LUAC,
-                DEFAULT_REMOTE_LUA,
             ):
                 ls_out, _ = adb_shell_argv("ls", "-l", cand, check=False)
                 if ls_out and "No such file" not in ls_out:
@@ -5168,7 +5176,7 @@ def main():
     parser.add_argument("--json", action="store_true", help="以结构化 JSON 格式输出（适用于 eval / info / doctor / logs / update / uninstall）")
     parser.add_argument("--timeout", type=float, default=60.0, help="eval 请求读取响应超时时间（秒，默认: 60）")
     parser.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help=f"REPL 本地转发端口 (默认: {DEFAULT_REPL_PORT})")
-    parser.add_argument("--dest", help=f"强制推送到设备具体路径 (默认优先使用 LSPosed RemoteFile；无包名回退路径为 {DEFAULT_REMOTE_LUA})")
+    parser.add_argument("--dest", help="强制推送到设备具体路径 (默认优先使用 LSPosed RemoteFile)")
     parser.add_argument("--media", action="store_true", help="优先/强制使用 /sdcard/Android/media/<pkg>/.splyra/ 通道（免 Root）")
     parser.add_argument("--tmp", action="store_true", help="强制使用 /data/local/tmp 推送而非 RemoteFile / Android/media")
     parser.add_argument("--no-log", action="store_true", help="启动后不自动追踪日志")

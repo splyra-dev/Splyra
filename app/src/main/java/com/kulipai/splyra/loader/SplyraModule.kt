@@ -34,9 +34,6 @@ class SplyraModule : XposedModule() {
         private const val TAG = "Splyra"
         private const val FLAG_ENABLE_REPL = 1
 
-        private const val DEBUG_LUA_PATH = "/data/local/tmp/a.lua"
-        private const val DEBUG_LUAC_PATH = "/data/local/tmp/a.luac"
-
         private fun readFirstExistingWithPath(vararg paths: String): Pair<String, ByteArray>? {
             for (path in paths) {
                 if (File(path).exists()) {
@@ -325,15 +322,6 @@ class SplyraModule : XposedModule() {
         return true
     }
 
-    private fun tryStartLocalBundle(label: String, codePath: String, resPath: String, processName: String): Boolean {
-        val codeFd = openLocalFd(codePath)
-        if (codeFd < 0) return false
-        val resFd = openLocalFd(resPath)
-        Log.i(TAG, "Loaded bundle ($label:$codePath)")
-        nativeStartEngineBundle(codeFd, resFd, processName)
-        return true
-    }
-
     private fun tryStartEmbeddedStandalone(processName: String): Boolean {
         val apkPath = try {
             moduleApplicationInfo.sourceDir
@@ -542,16 +530,6 @@ class SplyraModule : XposedModule() {
                 resolved = readRemoteScript("splyra_default.luac", "splyra_default.lua")?.let { (n, b) ->
                     "RemoteFile:$n" to b
                 }
-            }
-            if (resolved == null) {
-                if (tryStartLocalBundle("Tmp", "/data/local/tmp/a.sly", "/data/local/tmp/a_res.sly", param.processName)) {
-                    engineStarted = true
-                    return
-                }
-                resolved = readFirstExistingWithPath(
-                    DEBUG_LUAC_PATH,
-                    DEBUG_LUA_PATH,
-                )
             }
 
             val scriptBytes = if (resolved != null) {
