@@ -63,6 +63,34 @@ class SplyraCliTests(unittest.TestCase):
                     splyra.resolve_package(bad)
                 self.assertNotEqual(ctx.exception.code, 0)
 
+    def test_sandbox_eval_uses_host_broadcast_not_target_repl(self):
+        calls = []
+
+        def fake_adb(*args, **kwargs):
+            calls.append(args)
+            return 'Broadcast completed: result=0, data="B64:NQ=="', ""
+
+        namespace = argparse.Namespace(
+            sandbox_command="eval", code="return 2 + 3", file=None,
+            timeout=10.0, json=True,
+        )
+        with patch.object(splyra, "ensure_device"), patch.object(splyra, "adb_shell_argv", side_effect=fake_adb), redirect_stdout(io.StringIO()) as output:
+            splyra.cmd_sandbox(namespace)
+        payload = json.loads(output.getvalue())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["result"], "5")
+        self.assertIn("com.kulipai.splyra.ACTION_SANDBOX", calls[0])
+        self.assertNotIn("forward", calls[0])
+
+    def test_sandbox_eval_rejects_missing_file(self):
+        namespace = argparse.Namespace(
+            sandbox_command="eval", code=None, file="/missing/sandbox.lua",
+            timeout=10.0, json=False,
+        )
+        with patch.object(splyra, "abort_cli", side_effect=SystemExit(1)):
+            with self.assertRaises(SystemExit):
+                splyra.cmd_sandbox(namespace)
+
     def test_full_pkg_bypasses_adb_lookup(self):
         with patch.object(splyra, "get_scope_packages", side_effect=AssertionError("should not query")), \
              patch.object(splyra, "get_installed_packages", side_effect=AssertionError("should not query")):

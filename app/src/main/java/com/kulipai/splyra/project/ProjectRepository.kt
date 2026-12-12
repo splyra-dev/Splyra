@@ -801,12 +801,31 @@ object ProjectRepository {
             Log.i("[sandbox]", "mode=", Splyra.runtimeMode(), "abi=", Sys.abi(), "pid=", Sys.pid())
             Log.i("[sandbox]", "asset=", tostring(Bundle.read("assets/config.json")))
 
+            local Emu = require("Emu")
+            local available, reason = Emu.isAvailable()
+            if available then
+                local ok, err = pcall(function()
+                    local uc = Emu.new("arm64", { heapSize = 4096, stackSize = 4096 })
+                    local data = uc:alloc(8)
+                    assert(uc:write(data, "EMU12345"))
+                    assert(uc:read(data, 8) == "EMU12345")
+                    local code, stop = "0x40000000", "0x40000008"
+                    assert(uc:map(code, 4096, 7))
+                    assert(uc:write(code, string.char(0x40, 0x05, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6)))
+                    assert(uc:setReg(30, stop))
+                    assert(uc:run(code, stop, 1000, 16))
+                    assert(tostring(uc:reg(0)) == "0x2a")
+                    uc:close()
+                end)
+                assert(ok, err)
+                Log.i("[sandbox]", "EMU_SMOKE_PASS: memory and ARM64 execution; x0=0x2a")
+            else
+                Log.w("[sandbox]", "EMU_SMOKE_SKIP:", reason or "plugin unavailable")
+            end
+
             for _, p in ipairs(Splyra.plugins()) do
                 Log.i("[plugin]", p.module, "avail=", tostring(p.available), "loaded=", tostring(p.loaded), "ver=", p.version)
             end
-
-            local Emu = require("Emu")
-            Log.i("[sandbox]", "Emu.isAvailable() =", tostring(Emu.isAvailable()))
 
             if Kernel.isAvailable() then
                 Log.i("[sandbox]", "Kernel bridge:", Kernel.ping())

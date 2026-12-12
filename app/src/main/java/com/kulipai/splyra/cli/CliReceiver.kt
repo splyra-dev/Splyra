@@ -7,6 +7,9 @@ import android.util.Base64
 import android.util.Log
 import com.kulipai.splyra.app.App
 import com.kulipai.splyra.project.DeploymentRepository
+import com.kulipai.splyra.runtime.HostSandboxRunner
+import com.kulipai.splyra.runtime.HostSandboxNative
+import com.kulipai.splyra.runtime.PluginManager
 import com.topjohnwu.superuser.Shell
 import io.github.libxposed.service.HotReloadResult
 import io.github.libxposed.service.XposedService
@@ -17,9 +20,10 @@ import java.io.FileOutputStream
 import android.system.Os
 import android.system.OsConstants
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.runBlocking
 
 class CliReceiver : BroadcastReceiver() {
 
@@ -29,6 +33,7 @@ class CliReceiver : BroadcastReceiver() {
         const val ACTION_RELOAD = "com.kulipai.splyra.ACTION_RELOAD"
         const val ACTION_SCOPE = "com.kulipai.splyra.ACTION_SCOPE"
         const val ACTION_SCRIPT = "com.kulipai.splyra.ACTION_SCRIPT"
+        const val ACTION_SANDBOX = "com.kulipai.splyra.ACTION_SANDBOX"
         private val VALID_REMOTE_NAME = Regex("[A-Za-z0-9._-]+")
 
         private fun isValidRemoteName(name: String?): Boolean {
@@ -42,6 +47,10 @@ class CliReceiver : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == ACTION_SANDBOX) {
+            handleSandboxAction(context, intent)
+            return
+        }
         // 等待 Service 绑定 (如果当前进程刚冷启动)
         var waitMs = 0
         while (App.mService == null && waitMs < 2000) {
@@ -192,6 +201,74 @@ class CliReceiver : BroadcastReceiver() {
                 setResultData("Unknown action: ${intent.action}")
             }
         }
+    }
+
+    private fun handleSandboxAction(context: Context, intent: Intent) {
+        val pending = goAsync()
+        val operation = intent.getStringExtra("op")
+        val source = intent.getStringExtra("code") ?: ""
+        if (operation == "eval" && source.isBlank()) {
+            pending.resultCode = 1
+            pending.resultData = "B64:" + Base64.encodeToString("ERROR: Empty Lua source".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            pending.finish()
+            return
+        }
+        if (operation == "eval" && source.toByteArray(Charsets.UTF_8).size > 24 * 1024) {
+            pending.resultCode = 1
+            pending.resultData = "B64:" + Base64.encodeToString("ERROR: Lua source exceeds the 24 KiB broadcast limit".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            pending.finish()
+            return
+        }
+        val waiter = CountDownLatch(1)
+        val responseCode = java.util.concurrent.atomic.AtomicInteger(1)
+        val responseText = java.util.concurrent.atomic.AtomicReference("Sandbox operation failed")
+        Thread {
+            try {
+                val ok = when (operation) {
+                    "eval" -> runBlocking { HostSandboxRunner.eval(context.applicationContext, source) }
+                    "reset" -> {
+                        runBlocking { HostSandboxRunner.reset(context.applicationContext) }
+                        true
+                    }
+                    "status" -> {
+                        check(PluginManager.ensureSandboxReady(context.applicationContext)) { "Host Sandbox initialization failed" }
+                        val plugins = HostSandboxNative.nativeListPluginsJson()
+                        responseCode.set(0)
+                        responseText.set("B64:" + Base64.encodeToString(plugins.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+                        return@Thread
+                    }
+                    else -> error("Unknown sandbox operation: $operation")
+                }
+                val result = HostSandboxRunner.state.value
+                responseCode.set(if (ok) 0 else 1)
+                val output = if (ok) {
+                    if (operation == "reset") "Sandbox reset" else result.lines.lastOrNull { it.tag == "=" }?.msg.orEmpty().ifBlank { "OK" }
+                } else {
+                    result.lastError.ifBlank { "Sandbox operation failed" }
+                }
+                responseText.set("B64:" + Base64.encodeToString(output.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+            } catch (t: Throwable) {
+                responseCode.set(1)
+                val error = "ERROR: ${t.message ?: t.javaClass.simpleName}"
+                responseText.set("B64:" + Base64.encodeToString(error.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+            } finally {
+                waiter.countDown()
+            }
+        }.apply { name = "SplyraSandboxCli"; isDaemon = true }.start()
+        val completed = try {
+            waiter.await(55, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!completed) {
+            pending.resultCode = 2
+            pending.resultData = "B64:" + Base64.encodeToString("ERROR: Sandbox operation timed out".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        } else {
+            pending.resultCode = responseCode.get()
+            pending.resultData = responseText.get()
+        }
+        pending.finish()
     }
 
     private fun handleScriptAction(receiverContext: Context, service: XposedService, intent: Intent) {

@@ -2894,6 +2894,58 @@ def read_script_payload(fpath, compile_luac=False, arch="64", pkg=None, explicit
     return raw.decode("utf-8")
 
 
+def cmd_sandbox(args):
+    """Execute Lua inside the app-hosted Host Sandbox runtime."""
+    operation = args.sandbox_command
+    if operation == "eval":
+        if args.file:
+            if not os.path.isfile(args.file):
+                abort_cli(f"Sandbox Lua file not found: {args.file}")
+            try:
+                with open(args.file, "r", encoding="utf-8") as source_file:
+                    code = source_file.read()
+            except (OSError, UnicodeError) as exc:
+                abort_cli(f"Cannot read Sandbox Lua file: {exc}")
+        else:
+            code = args.code
+        if code is None or code == "":
+            abort_cli("Provide Lua code or --file")
+    else:
+        code = ""
+
+    ensure_device()
+    if operation == "eval" and len(code.encode("utf-8")) > 24 * 1024:
+        abort_cli("Sandbox eval code exceeds the 24 KiB Android broadcast limit; use a smaller script or a future file-transfer path")
+    extras = ["--receiver-foreground", "-a", "com.kulipai.splyra.ACTION_SANDBOX",
+              "-n", RECEIVER, "--es", "op", operation]
+    if code:
+        extras.extend(["--es", "code", code])
+    out, err = adb_shell_argv("am", "broadcast", *extras, check=False, timeout=args.timeout + 5)
+    raw = "\n".join(part for part in (out, err) if part).strip()
+    match = re.search(r'data="((?:[^"\\]|\\.)*)"', raw, re.DOTALL)
+    response = match.group(1) if match else raw
+    response = response.replace('\\n', '\n').replace('\\"', '"').replace('\\\\', '\\')
+    if response.startswith("B64:"):
+        try:
+            response = base64.b64decode(response[4:], validate=True).decode("utf-8")
+        except (ValueError, UnicodeError):
+            abort_cli("Invalid Sandbox IPC response encoding")
+    if operation == "status" and match:
+        try:
+            response = json.loads(response)
+        except json.JSONDecodeError:
+            pass
+    result_match = re.search(r"result=(\d+)", raw)
+    ok = result_match is not None and result_match.group(1) == "0"
+    if getattr(args, "json", False):
+        emit_json({"ok": ok, "operation": operation, "result": response,
+                   "error": None if ok else response}, exit_code=0 if ok else 1)
+    elif ok:
+        print(response)
+    else:
+        abort_cli(response or "Sandbox IPC failed")
+
+
 def cmd_eval(args):
     """单次向目标进程发送一段 Lua 代码或本地文件立即执行"""
     port = args.port
@@ -5156,6 +5208,9 @@ def main():
   splyra reload [pkg]           触发 API 102 模块热重载（仅适用于更新模块 APK 后）
   splyra eval -p 0x9 -f a.lua   不重启 App 向运行中目标注入执行新 Lua 脚本
   splyra eval -p 0x9 "return 1 + 1"  按进程 IPC 套接字向目标发送一行 Lua 代码执行
+  splyra sandbox eval -f emu_smoke.lua  在宿主 Host Sandbox 中执行 Lua（可调用 Emu 插件）
+  splyra sandbox status          初始化宿主沙箱并列出插件加载状态
+  splyra sandbox reset           软重置宿主沙箱 Lua state
   splyra repl -p 0x9            进入按包隔离的交互式 Lua 终端 (@splyra_ipc_<pkg>)
   splyra logs list [-p 0x9]     查看/管理持久化在手机端的历史会话日志文件 (show/pull/clean)
   splyra info                   查看框架信息、API 版本、作用域与运行中进程
@@ -5346,6 +5401,20 @@ def main():
     p_eval.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 格式输出")
     p_eval.add_argument("--port", type=int, default=DEFAULT_REPL_PORT, help="REPL 本地转发端口")
 
+    p_sandbox = subparsers.add_parser("sandbox", help="在 Splyra 宿主 Host Sandbox 中执行 Lua")
+    sandbox_sub = p_sandbox.add_subparsers(dest="sandbox_command", required=True)
+    p_sandbox_eval = sandbox_sub.add_parser("eval", help="执行 Host Sandbox Lua 代码或文件")
+    p_sandbox_eval.add_argument("code", nargs="?", help="Lua code")
+    p_sandbox_eval.add_argument("-f", "--file", help="本地 Lua 脚本文件")
+    p_sandbox_eval.add_argument("--timeout", type=float, default=60.0, help="IPC 超时秒数")
+    p_sandbox_eval.add_argument("--json", action="store_true", help="输出 JSON")
+    p_sandbox_status = sandbox_sub.add_parser("status", help="初始化 Sandbox 并列出插件状态")
+    p_sandbox_status.add_argument("--timeout", type=float, default=15.0, help="IPC 超时秒数")
+    p_sandbox_status.add_argument("--json", action="store_true", help="输出 JSON")
+    p_sandbox_reset = sandbox_sub.add_parser("reset", help="软重置 Host Sandbox Lua state")
+    p_sandbox_reset.add_argument("--timeout", type=float, default=15.0, help="IPC 超时秒数")
+    p_sandbox_reset.add_argument("--json", action="store_true", help="输出 JSON")
+
     p_repl = subparsers.add_parser("repl", help="进入类似 Frida 的交互式 Lua 终端")
     p_repl.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名或片段 (自动匹配并拉起)")
     p_repl.add_argument("-s", "-l", "--script", "--lua", default=argparse.SUPPRESS, help="进入 REPL 前先推送 Lua/.luac 脚本")
@@ -5402,7 +5471,7 @@ def main():
         cmd_uninstall(args)
         return
 
-    if args.subcommand in ("info", "reload", "scope", "push", "scripts", "log", "logs", "run", "eval", "repl", "watch") or args.top_eval or args.package or args.script or getattr(args, "project", None):
+    if args.subcommand in ("info", "reload", "scope", "push", "scripts", "log", "logs", "run", "eval", "repl", "watch", "sandbox") or args.top_eval or args.package or args.script or getattr(args, "project", None):
         ensure_device()
 
     if args.subcommand == "info":
@@ -5425,6 +5494,8 @@ def main():
         cmd_run(args)
     elif args.subcommand == "eval":
         cmd_eval(args)
+    elif args.subcommand == "sandbox":
+        cmd_sandbox(args)
     elif args.subcommand == "repl":
         cmd_repl(args)
     elif args.subcommand == "watch":
