@@ -69,7 +69,6 @@ Splyra/
 │                   # builtins, log, sys, native, il2cpp, java, ui, dex,
 │                   # json, crypto, protobuf, fs, bundle, kernel, helpers, memory_lib
 ├── stub/                                     # 独立模块最小宿主壳 APK (保持极简)
-├── kpm/                                      # 当前内嵌的 splyra_bridge.kpm 源码与 kpm/build.py（待迁出 splyra-kpm）
 ├── splyra / splyra.bat                       # Python CLI（打包、推送、REPL、eval、watch、build、update）
 ├── lua-stubs/                                # EmmyLua / LuaLS 类型存根（MIT，需与实现同步）
 ├── doc/
@@ -319,9 +318,7 @@ cd app/src/main/native && zig build && zig build test
 python3 tests/test_splyra_cli.py -q
 diff -u doc/api.md doc/splyra-hook/references/api.md
 
-# 4. KPM 构建、禁用符号/NEON 审计与跨平台构建器单测
-python3 kpm/build.py clean all
-python3 tests/test_kpm_build.py -v
+# 4. KPM 已迁至独立仓库 splyra-dev/splyra-kpm；在该仓库按其 README 执行构建与测试
 ```
 
 ---
@@ -331,7 +328,7 @@ python3 tests/test_kpm_build.py -v
 ### 6.1 分支与提交策略
 - **分支命名**：`<type>/<short-kebab-topic>`，例如 `feat/plugin-host-abi`、`feat/syscall-seccomp`、`fix/kpm-watchhw-61`、`build/kpm-cross-platform`。
 - **原子提交原则**：一个逻辑变更对应一个 commit；无关文件不得混入（如插件仓改造与主仓文档调整各自清晰分离）。**严禁**对已推送主分支执行 `git push --force`。
-- **严禁入库文件**：构建产物（`*.apk`、`*.o`、`*.kpm`、`*.so` 临时产物、`kpm/.cache/`、`build/`）、签名文件（`*.jks`、`*.keystore`、`keystore.properties`）、IDE/系统临时文件（`.DS_Store`、`debug.lua`）。
+- **严禁入库文件**：构建产物（`*.apk`、`*.o`、`*.kpm`、`*.so` 临时产物、`build/`）、签名文件（`*.jks`、`*.keystore`、`keystore.properties`）、IDE/系统临时文件（`.DS_Store`、`debug.lua`）。
 
 ### 6.2 Conventional Commits 规范
 格式：`<type>(<scope>): <imperative concise summary>`（英文小写祈使句，建议 72 字符以内，必要时正文用列表说明设计原因与验证范围）。
@@ -351,8 +348,7 @@ python3 tests/test_kpm_build.py -v
 - `cli-vX.Y.Z` → Python CLI 与 Windows `.exe`
 - `stubs-vX.Y.Z` → `lua-stubs` 补全包
 - `skill-vX.Y.Z` → `splyra-hook` AI Skill zip
-- `kpm-vX.Y.Z` → KPM（拆出 `splyra-kpm` 后各自使用 `vX.Y.Z`）
-- 各独立插件仓（`splyra-kpm`、`splyra-emu`、`splyra-ebpf`、`splyra-trace`）统一使用语义化版本 `vX.Y.Z`，每个 Release 必须附带 `SHA256SUMS.txt` 与对应 `splyra_plugin.h` ABI 版本声明（如 `plugin-abi-v1`）。
+- 独立仓（`splyra-kpm`、`splyra-emu`、`splyra-ebpf`、`splyra-trace`）各自使用语义化版本 `vX.Y.Z`；KPM Release 附带 `SHA256SUMS.txt` 与 `SPLYRA_KPM_ABI_VER`，插件 Release 附带 `splyra_plugin.h` ABI 版本声明（如 `plugin-abi-v1`）。
 
 ### 6.4 开源协议边界（务必遵守）
 - **GPL-3.0 + `LICENSE-EXCEPTION.md`**：Splyra 核心引擎（`app/`、`:stub`）采用 GPL-3.0；用户脚本（`.lua`/`.luac`/`.sly`）及使用未修改官方 `:stub` 打出的独立模块 APK 享有第 7 条例外。

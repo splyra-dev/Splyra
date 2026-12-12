@@ -768,7 +768,7 @@ fun SettingsScreen(
                                                     context.startActivity(
                                                         Intent(
                                                             Intent.ACTION_VIEW,
-                                                            Uri.parse("https://github.com/splyra-dev/Splyra/releases"),
+                                                            Uri.parse("https://github.com/splyra-dev/splyra-kpm/releases"),
                                                         ),
                                                     )
                                                 }

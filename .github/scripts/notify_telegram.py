@@ -19,7 +19,6 @@ KIND_META = {
     "cli": ("⌨️", "Splyra CLI 工具发布"),
     "skill": ("🤖", "Splyra AI Skill 发布"),
     "stubs": ("🧩", "Splyra LuaLS 语法存根发布"),
-    "kpm": ("🛡️", "Splyra Kernel Bridge (KPM) 发布"),
 }
 
 MAX_CAPTION_LEN = 1024
@@ -56,8 +55,6 @@ def same_prefix_glob(tag: str) -> str:
         return "skill-v*"
     if tag.startswith("stubs-v"):
         return "stubs-v*"
-    if tag.startswith("kpm-v"):
-        return "kpm-v*"
     return "v[0-9]*"
 
 

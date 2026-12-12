@@ -16,7 +16,7 @@
 - [ ] 完善独立模块 Stub APK 与 CLI 多 ABI 检测/打包分发逻辑
 
 ## 4. KernelPatch / KPM 内核能力集成
-- [x] Phase 1：建立零 SuperKey 控制面与数据面闭环：`splyra_bridge.kpm` v0.2.0（Root 独占 `prctl` 管理指令 + `do_exit` 退出自动回收）、`libsu` (`core` + `service`) `KpmRootService`、RemoteFile `splyra_kp_token_<pkg>` 免手输自动下发注入、设置页 KPM 状态卡片及 `kpm-v*` GitHub Actions 自动构建发布与 Telegram 推送
+- [x] Phase 1：建立零 SuperKey 控制面与数据面闭环：`splyra_bridge.kpm` v0.2.0（Root 独占 `prctl` 管理指令 + `do_exit` 退出自动回收）、`libsu` (`core` + `service`) `KpmRootService`、RemoteFile `splyra_kp_token_<pkg>` 免手输自动下发注入、设置页 KPM 状态卡片及 `splyra-kpm` 独立仓库自动构建发布与 Telegram 推送
 - [x] Phase 2：补齐高频反检测与环境伪装封装（`openat2`/`faccessat2`/`readlinkat`/`getdents64` 目录隐身、路径重定向、`/proc/self/maps` 与 `status` `TracerPid` 实时过滤、`blockPtrace` / `blockSelfKill`）
 - [x] Phase 3：通用 Syscall 规则引擎与无锁 RingBuffer 异步事件流（`Kernel.traceSyscall` / `Kernel.hookSyscall`，支持追踪内联 `svc #0`）
 - [x] Phase 4：无痕页表/MM 内存读写（`Kernel.readMem` / `Kernel.writeMem`）与 ARM64 硬件断点（`Kernel.watchHw`，零改 `.text` 字节规避 CRC 校验）

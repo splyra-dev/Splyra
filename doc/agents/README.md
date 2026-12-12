@@ -29,7 +29,7 @@ flowchart LR
 ### 推荐执行节奏（先基建，后并发，避免返工）
 1. **Wave 1（立即启动）**
    - **`00-plugin-abi-and-sandbox.md`**（在主仓冻结 `splyra_plugin.h`、实现 `dlopen` 插件注册与 `:app` 宿主实验室窗口）
-   - **`02-splyra-kpm.md`**（把现有已跑通的 `kpm/` 独立成 `splyra-kpm` 仓库，**与主仓 `splyra_plugin.h` 解耦，可与 Wave 1 并行启动！**）
+   - **`02-splyra-kpm.md`**（在独立 `splyra-kpm` 仓库迭代内核驱动与 Batch 3 能力，**与主仓 `splyra_plugin.h` 解耦，可与 Wave 1 并行启动！**）
 2. **Wave 2（`splyra_plugin.h` v1 冻结后，完全并行开 3~4 个独立窗口）**
    - **`01-syscall-seccomp.md`**（主仓纯 Zig ~20KB，独立分支开发）
    - **`03-splyra-emu.md`**（`splyra-emu` 独立仓，免 Root 即可运行）
@@ -44,7 +44,7 @@ flowchart LR
 |---|---|---|---|---|
 | [00-plugin-abi-and-sandbox.md](00-plugin-abi-and-sandbox.md) | `Splyra`（主仓） | `splyra_plugin.h`、懒加载插件加载器、`:app` Host Sandbox 窗口 | P0 | Wave 1 |
 | [01-syscall-seccomp.md](01-syscall-seccomp.md) | `Splyra`（主仓） | `require("Syscall")`（`seccomp-bpf`+`SIGSYS`）、`Native.watchWrite/Read` 智能路由 | P1 | Wave 2 |
-| [02-splyra-kpm.md](02-splyra-kpm.md) | `splyra-kpm` | 独立内核仓抽离、`splyra_bridge_abi.h`、Batch 3（`spoofProps`/`traceNet`/多线程 HWBP） | P0 | Wave 1 |
+| [02-splyra-kpm.md](02-splyra-kpm.md) | `splyra-kpm` | 独立仓内核能力迭代、`splyra_kpm_abi.h`、Batch 3（`spoofProps`/`traceNet`/多线程 HWBP） | P0 | Wave 1 |
 | [03-splyra-emu.md](03-splyra-emu.md) | `splyra-emu` | `libsplyra_emu.so`（Unicorn ARM64 ELF 加载 + `stubImport`）、`require("Emu")` | P1 | Wave 2 |
 | [04-splyra-ebpf.md](04-splyra-ebpf.md) | `splyra-ebpf` | 通用 CO-RE `.o` 探针 + `libbpf`、`libsplyra_ebpf.so`、`require("Ebpf")` | P2 | Wave 2 |
 | [05-splyra-trace.md](05-splyra-trace.md) | `splyra-trace` | QBDI ARM64 追踪引擎、`libsplyra_trace.so`、`require("Trace")`（支持 Tenet 导出） | P2 | Wave 2 |
