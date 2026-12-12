@@ -6,6 +6,17 @@ import com.kulipai.splyra.R
 
 import java.io.File
 
+enum class ProjectMode(val id: String) {
+    INJECT("inject"),
+    SANDBOX("sandbox"),
+    ;
+
+    companion object {
+        fun fromRaw(raw: String?): ProjectMode =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: INJECT
+    }
+}
+
 data class SplyraProject(
     val id: String,
     val dir: File,
@@ -17,6 +28,7 @@ data class SplyraProject(
     val lastModified: Long,
     val fileCount: Int,
     val logEnabled: Boolean = true,
+    val mode: ProjectMode = ProjectMode.INJECT,
 )
 
 enum class ProjectTemplate(
@@ -28,6 +40,7 @@ enum class ProjectTemplate(
     UI("ui", R.string.template_ui_title, R.string.template_ui_summary),
     DEX("dex", R.string.template_dex_title, R.string.template_dex_summary),
     IL2CPP("il2cpp", R.string.template_il2cpp_title, R.string.template_il2cpp_summary),
+    SANDBOX("sandbox", R.string.template_sandbox_title, R.string.template_sandbox_summary),
     ;
 
     fun title(context: Context): String = context.getString(titleRes)

@@ -492,14 +492,14 @@ test "bundle_lib requires nested modules and reads Bundle assets" {
     const res_zip = try bundle.buildTestStoreZip(alloc, &.{
         .{ .name = "assets/hello.txt", .data = "hello sly" },
         .{ .name = "dex/plugin.dex", .data = "dex\n039\x00" },
-        .{ .name = "libs/" ++ sys_lib.currentAbi() ++ "/libdemo.so", .data = "\x7fELFdemo" },
+        .{ .name = "libs/" ++ comptime sys_lib.currentAbi() ++ "/libdemo.so", .data = "\x7fELFdemo" },
     });
     defer alloc.free(res_zip);
 
     try std.testing.expect(bundle.mountBytes(code_zip, res_zip));
     defer bundle.unmountAll();
 
-    try std.testing.expectEqualStrings("libs/" ++ sys_lib.currentAbi() ++ "/libdemo.so", bundle.findSoEntry("demo").?.name);
+    try std.testing.expectEqualStrings("libs/" ++ comptime sys_lib.currentAbi() ++ "/libdemo.so", bundle.findSoEntry("demo").?.name);
     try std.testing.expectEqualStrings("dex/plugin.dex", bundle.findDexEntry("plugin").?.name);
 
     const L = lua.luaL_newstate() orelse return error.LuaInitFailed;

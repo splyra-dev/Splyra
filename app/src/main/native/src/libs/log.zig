@@ -360,6 +360,71 @@ pub fn copyRingSince(alloc: std.mem.Allocator, since_seq: u64) RingBatch {
     };
 }
 
+fn appendJsonStr(out: *std.ArrayList(u8), a: std.mem.Allocator, s: []const u8) !void {
+    try out.append(a, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(a, "\\\""),
+            '\\' => try out.appendSlice(a, "\\\\"),
+            '\n' => try out.appendSlice(a, "\\n"),
+            '\r' => try out.appendSlice(a, "\\r"),
+            '\t' => try out.appendSlice(a, "\\t"),
+            else => {
+                if (ch < 0x20) {
+                    var b: [6]u8 = undefined;
+                    const esc = std.fmt.bufPrint(&b, "\\u{x:0>4}", .{ch}) catch "\\u0020";
+                    try out.appendSlice(a, esc);
+                } else {
+                    try out.append(a, ch);
+                }
+            },
+        }
+    }
+    try out.append(a, '"');
+}
+
+pub fn copyRingJsonSince(alloc: std.mem.Allocator, since_seq: u64) []u8 {
+    var out: std.ArrayList(u8) = .empty;
+
+    g_ring_lock.lock();
+    const latest = g_ring_seq;
+    var hdr_buf: [64]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&hdr_buf, "{{\"lastSeq\":{d},\"lines\":[", .{latest}) catch "{\"lastSeq\":0,\"lines\":[";
+    out.appendSlice(alloc, hdr) catch {
+        g_ring_lock.unlock();
+        return out.toOwnedSlice(alloc) catch &.{};
+    };
+
+    if (latest > since_seq) {
+        const start_seq = if (latest > RING_CAP and since_seq < latest - RING_CAP)
+            latest - RING_CAP + 1
+        else
+            since_seq + 1;
+        var s = start_seq;
+        var first = true;
+        while (s <= latest) : (s += 1) {
+            const idx: usize = @intCast((s - 1) % RING_CAP);
+            const slot = &g_ring_slots[idx];
+            if (slot.seq == s and slot.len > 0) {
+                if (!first) out.append(alloc, ',') catch break;
+                first = false;
+                var row_hdr: [96]u8 = undefined;
+                const lvl = prioChar(slot.prio);
+                const rh = std.fmt.bufPrint(&row_hdr, "{{\"seq\":{d},\"level\":\"{c}\",\"tag\":", .{ s, lvl }) catch break;
+                out.appendSlice(alloc, rh) catch break;
+                appendJsonStr(&out, alloc, slot.tag_buf[0..slot.tag_len]) catch break;
+                out.appendSlice(alloc, ",\"msg\":") catch break;
+                appendJsonStr(&out, alloc, slot.buf[0..slot.len]) catch break;
+                out.append(alloc, '}') catch break;
+            }
+        }
+    }
+    g_ring_lock.unlock();
+
+    out.appendSlice(alloc, "]}") catch {};
+    return out.toOwnedSlice(alloc) catch &.{};
+}
+
 const SanitizedMsg = struct {
     slice: []const u8,
     owned: ?[]u8,

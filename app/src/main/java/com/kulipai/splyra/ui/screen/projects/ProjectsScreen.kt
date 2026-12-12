@@ -54,6 +54,7 @@ import com.kulipai.splyra.R
 import com.kulipai.splyra.logs.LogRepository
 import com.kulipai.splyra.project.DeployedScriptItem
 import com.kulipai.splyra.project.DeploymentRepository
+import com.kulipai.splyra.project.ProjectMode
 import com.kulipai.splyra.project.ProjectRepository
 import com.kulipai.splyra.project.ProjectTemplate
 import com.kulipai.splyra.project.SplyraProject
@@ -1285,6 +1286,22 @@ private fun ProjectItemCard(
                             )
                         }
                     }
+                    if (project.mode == ProjectMode.SANDBOX) {
+                        Box(
+                            modifier = Modifier
+                                .clip(Capsule())
+                                .background(colors.primaryContainer)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.projects_sandbox_badge),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onPrimaryContainer,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                     if (!project.logEnabled) {
                         Box(
                             modifier = Modifier
@@ -1306,6 +1323,8 @@ private fun ProjectItemCard(
                 Text(
                     text = if (project.targetPackage.isNotEmpty()) {
                         "${stringResource(R.string.projects_item_target)}: ${project.targetPackage}"
+                    } else if (project.mode == ProjectMode.SANDBOX) {
+                        stringResource(R.string.projects_sandbox_target)
                     } else {
                         stringResource(R.string.projects_no_target_pkg)
                     },
@@ -1383,7 +1402,13 @@ private fun CreateProjectDialog(
             TextField(
                 value = targetPkg,
                 onValueChange = { targetPkg = it },
-                label = stringResource(R.string.projects_field_package),
+                label = stringResource(
+                    if (template == ProjectTemplate.SANDBOX) {
+                        R.string.projects_field_package_optional
+                    } else {
+                        R.string.projects_field_package
+                    },
+                ),
                 modifier = Modifier.fillMaxWidth(),
             )
             if (scopedPackages.isNotEmpty()) {
@@ -1427,7 +1452,14 @@ private fun CreateProjectDialog(
                     val selected = t == template
                     TextButton(
                         text = t.title(context),
-                        onClick = { template = t },
+                        onClick = {
+                            if (t == ProjectTemplate.SANDBOX && targetPkg == scopedPackages.firstOrNull().orEmpty()) {
+                                targetPkg = ""
+                            } else if (t != ProjectTemplate.SANDBOX && targetPkg.isBlank()) {
+                                targetPkg = scopedPackages.firstOrNull().orEmpty()
+                            }
+                            template = t
+                        },
                         colors = if (selected) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors(),
                         minHeight = 34.dp,
                         insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),

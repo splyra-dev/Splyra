@@ -56,6 +56,7 @@
   - [11.7 `Bundle` 模块 (`require("Bundle")`) 与多文件 `.sly` 项目](#117-bundle-模块-requirebundle-与多文件-sly-项目)
   - [11.8 独立模块 APK 打包 (`./splyra build`)](#118-独立模块-apk-打包-splyra-build)
   - [11.9 `Protobuf` 模块 (`require("Protobuf")`)](#119-protobuf-模块-requireprotobuf)
+  - [11.10 原生插件 C ABI v1 与宿主实验室 (`Host Sandbox`)](#1110-原生插件-c-abi-v1-与宿主实验室-host-sandbox)
 - [12. Kernel 模块 (`require("Kernel")`)](#12-kernel-模块-requirekernel)
   - [12.1 授权握手、生命周期隔离与适用前置](#121-授权握手生命周期隔离与适用前置)
   - [12.2 文件路径伪装、Maps 过滤与反反调试策略](#122-文件路径伪装maps-过滤与反反调试策略)
@@ -214,7 +215,10 @@ print(s)
 - `Splyra.hooks() -> table[]`：列出所有活跃条目（`{ id, kind, target, enabled }`）
 - `Splyra.unhookAll() -> integer`：永久摘除所有活跃 Hook 并返回数量
 - `Splyra.onReset(fn)`：注册自定义清理函数（在下次 `Soft Reset` 时优先执行）
-- `Splyra.reset() -> { hooks, patches, overlays, onLoads }`：执行一次 **Soft Reset**（取消挂起 `Sys.async`、`Native` `onLoad` 监听、全部活跃 Hook、已应用 `MemoryPatch`、打开中的 `Ui.Overlay`、用户模块缓存与生命周期回调）
+- `Splyra.reset() -> { hooks, patches, overlays, onLoads }`：执行一次 **Soft Reset**（取消挂起 `Sys.async`、`Native` `onLoad` 监听、全部活跃 Hook、已应用 `MemoryPatch`、打开中的 `Ui.Overlay`、用户模块缓存与生命周期回调，并按注册逆序触发外部插件 `register_reset_cb`）
+- `Splyra.runtimeMode() -> "inject" | "sandbox"`：返回当前运行时模式（注入目标进程为 `"inject"`，宿主本地实验室为 `"sandbox"`）
+- `Splyra.plugins() -> SplyraPluginInfo[]`：列出预置及已加载的原生插件信息（`moduleName`, `pluginId`, `version`, `abiVersion`, `loaded`, `available`, `installed`, `source`, `path`, `error`）
+- `Splyra.loadPlugin(modName, [explicitPath]) -> table`：按模块名（如 `"Emu"` / `"Dummy"`）或显式 `.so` 路径懒加载原生 C ABI 插件；未安装或加载失败时返回安全降级桩表（`mod.isAvailable() == false`）
 - `Splyra.reloadScript(code, [chunkName])` / `Splyra.reloadProject(filesTbl, [entry])`：`splyra watch` 底层调用的增量热重载原语
 
 ---
@@ -1207,6 +1211,22 @@ if Protobuf.isProtobuf(plain) then
     print(Protobuf.format(plain))
     local fields = Protobuf.decodeRaw(plain, { asMap = true })
     print("field #2 utf8:", fields[2] and fields[2].utf8)
+end
+```
+
+### 11.10 原生插件 C ABI v1 与宿主实验室 (`Host Sandbox`)
+
+为了让重型扩展能力（`Emu` / `Ebpf` / `Trace` 等）在独立仓库编译并按需接入而**不重复链接 LuaJIT**，Splyra 提供稳定 C99 ABI（`splyra_plugin.h`，`SPLYRA_PLUGIN_ABI_VERSION = 1`）：
+
+- **懒加载与安全降级**：引擎在 `package.preload` 注册常见插件（`"Emu"`、`"Ebpf"`、`"Trace"`），首次 `require("<Name>")` 时按「用户导入目录 (`files/plugins/<abi>/libsplyra_<mod>.so`) → 包内捆绑 `.sly` libs → App `nativeLibraryDir`」顺序 `dlopen(..., RTLD_LOCAL | RTLD_NOW)` 并调用 `splyra_plugin_init(L, host, mod_name)`。若未安装 `.so`，返回一个降级桩表（`isAvailable()` 返回 `false`，任意方法调用返回 `nil, "plugin '<name>' not installed"`），绝不抛出崩溃。
+- **插件生命周期与句柄集成**：插件通过 `SplyraHostApi` 共享宿主 `lua_*`、`log_msg`、`lock_lua/unlock_lua`、`push_ptr/try_read_ptr`、`try_read_bytes/free_bytes`、`register_reset_cb` 与 `register_handle`，在 `Splyra.reset()` 时自动逆序触发插件重置回调。
+- **Host Sandbox（宿主本地实验室）**：在项目 `splyra.json` 中配置 `"mode": "sandbox"`（或在「新建项目」选择「本地实验室 / Host Sandbox」模板，或在编辑器右上菜单选择「本地沙箱运行」），即可直接在 Splyra 宿主进程内执行 Lua 脚本与 REPL 表达式（`runtimeMode() == "sandbox"`）。该模式**不依赖 LSPosed 或目标应用进程**，开放 `Sys`/`Log`/`Json`/`Crypto`/`Fs`/`Protobuf`/`Bundle`/`Kernel` 与原生插件模块，并自动向当前宿主 UID 签发 KPM Token（若 Root + `splyra_bridge.kpm` 可用）。
+
+```lua
+local Emu = require("Emu")
+print("mode=", Splyra.runtimeMode(), "emu=", Emu.isAvailable())
+for _, p in ipairs(Splyra.plugins()) do
+    print(p.moduleName, p.installed, p.version, p.source)
 end
 ```
 

@@ -552,4 +552,39 @@
     <string name="build_apk_install_fail">Failed to open installer: %1$s</string>
     <string name="build_apk_saved">APK saved</string>
     <string name="build_apk_save_failed">Save failed: %1$s</string>
+
+    <!-- Host Sandbox & Native Plugins -->
+    <string name="template_sandbox_title">Host Sandbox</string>
+    <string name="template_sandbox_summary">Local Splyra lab mode (no target app required; tests Emu / Ebpf / Kernel)</string>
+    <string name="projects_sandbox_badge">Sandbox</string>
+    <string name="projects_sandbox_target">Local Host Sandbox (no target app required)</string>
+    <string name="projects_field_package_optional">Target package (optional for Sandbox)</string>
+    <string name="editor_run_sandbox">Run in Host Sandbox</string>
+    <string name="editor_sandbox_console">Sandbox Console</string>
+    <string name="editor_sandbox_run">Run</string>
+    <string name="editor_sandbox_reset">Reset</string>
+    <string name="editor_sandbox_clear">Clear</string>
+    <string name="editor_sandbox_close">Close</string>
+    <string name="editor_sandbox_running">Running…</string>
+    <string name="editor_sandbox_empty">No output yet. Tap Run or enter Lua code below.</string>
+    <string name="editor_sandbox_eval_hint">Lua REPL expression…</string>
+    <string name="editor_sandbox_eval_send">Eval</string>
+    <string name="editor_sandbox_run_ok">Sandbox script finished</string>
+    <string name="editor_sandbox_run_fail">Sandbox error: %1$s</string>
+    <string name="editor_sandbox_reset_ok">Sandbox runtime reset</string>
+    <string name="settings_plugins_title">Native Plugins</string>
+    <string name="settings_plugins_summary">%1$d installed · ABI v1 (Emu / Ebpf / Trace)</string>
+    <string name="settings_plugins_dialog_title">Native Plugins (ABI v1)</string>
+    <string name="settings_plugins_dialog_summary">Plugins load lazily on require() without bundling LuaJIT. Import arm64 .so plugins into app storage.</string>
+    <string name="settings_plugins_import">Import .so</string>
+    <string name="settings_plugins_refresh">Refresh</string>
+    <string name="settings_plugins_empty">No plugins detected</string>
+    <string name="settings_plugins_installed">Installed</string>
+    <string name="settings_plugins_not_installed">Not installed</string>
+    <string name="settings_plugins_loaded">Loaded</string>
+    <string name="settings_plugins_remove">Remove</string>
+    <string name="settings_plugins_import_ok">Plugin imported: %1$s</string>
+    <string name="settings_plugins_import_fail">Plugin import failed: %1$s</string>
+    <string name="settings_plugins_removed">Plugin removed: %1$s</string>
+    <string name="settings_plugins_remove_fail">Failed to remove plugin</string>
 </resources>

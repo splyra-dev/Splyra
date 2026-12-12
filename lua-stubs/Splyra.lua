@@ -16,8 +16,35 @@
 ---@field overlays integer
 ---@field onLoads integer
 
+---@class SplyraPluginInfo
+---@field moduleName string
+---@field pluginId string
+---@field version string
+---@field description string
+---@field abiVersion integer
+---@field loaded boolean
+---@field available boolean
+---@field installed boolean
+---@field source string
+---@field path string
+---@field error string
+
 ---@class SplyraRuntime
 Splyra = {}
+
+--- 返回当前运行时模式：`"inject"`（目标进程注入）或 `"sandbox"`（宿主本地实验室）
+---@return "inject"|"sandbox"
+function Splyra.runtimeMode() end
+
+--- 列出已知/已加载的原生 C ABI 插件状态（含 `"Emu"`, `"Ebpf"`, `"Trace"` 及用户显式加载的插件）
+---@return SplyraPluginInfo[]
+function Splyra.plugins() end
+
+--- 显式加载原生插件（默认在 `require("<Name>")` 时自动懒加载，缺失时返回 `isAvailable()==false` 桩表）
+---@param modName string
+---@param explicitPath? string
+---@return table
+function Splyra.loadPlugin(modName, explicitPath) end
 
 --- 列出当前会话中所有活跃的跨层 Hook 与 MemoryPatch
 ---@return SplyraSessionEntry[]

@@ -552,4 +552,39 @@
     <string name="build_apk_install_fail">拉起系统安装器失败：%1$s</string>
     <string name="build_apk_saved">APK 已保存</string>
     <string name="build_apk_save_failed">保存失败：%1$s</string>
+
+    <!-- 宿主沙箱与原生插件 -->
+    <string name="template_sandbox_title">本地实验室</string>
+    <string name="template_sandbox_summary">本地宿主沙箱模式（无需目标应用，直接测试 Emu / Ebpf / Kernel）</string>
+    <string name="projects_sandbox_badge">沙箱</string>
+    <string name="projects_sandbox_target">本地宿主沙箱（无需目标应用）</string>
+    <string name="projects_field_package_optional">目标包名（沙箱模式可留空）</string>
+    <string name="editor_run_sandbox">本地沙箱运行</string>
+    <string name="editor_sandbox_console">沙箱控制台</string>
+    <string name="editor_sandbox_run">运行</string>
+    <string name="editor_sandbox_reset">重置</string>
+    <string name="editor_sandbox_clear">清空</string>
+    <string name="editor_sandbox_close">关闭</string>
+    <string name="editor_sandbox_running">运行中…</string>
+    <string name="editor_sandbox_empty">暂无输出，点击运行或在下方输入 Lua 代码。</string>
+    <string name="editor_sandbox_eval_hint">输入 Lua 表达式…</string>
+    <string name="editor_sandbox_eval_send">执行</string>
+    <string name="editor_sandbox_run_ok">沙箱脚本执行完成</string>
+    <string name="editor_sandbox_run_fail">沙箱执行失败：%1$s</string>
+    <string name="editor_sandbox_reset_ok">沙箱运行时已重置</string>
+    <string name="settings_plugins_title">原生插件</string>
+    <string name="settings_plugins_summary">已安装 %1$d 个 · ABI v1（Emu / Ebpf / Trace）</string>
+    <string name="settings_plugins_dialog_title">原生插件管理（ABI v1）</string>
+    <string name="settings_plugins_dialog_summary">插件在 require() 时懒加载且不重复链接 LuaJIT，可导入本地 .so 插件。</string>
+    <string name="settings_plugins_import">导入 .so</string>
+    <string name="settings_plugins_refresh">刷新</string>
+    <string name="settings_plugins_empty">未检测到插件</string>
+    <string name="settings_plugins_installed">已安装</string>
+    <string name="settings_plugins_not_installed">未安装</string>
+    <string name="settings_plugins_loaded">已加载</string>
+    <string name="settings_plugins_remove">移除</string>
+    <string name="settings_plugins_import_ok">插件已导入：%1$s</string>
+    <string name="settings_plugins_import_fail">插件导入失败：%1$s</string>
+    <string name="settings_plugins_removed">插件已移除：%1$s</string>
+    <string name="settings_plugins_remove_fail">移除插件失败</string>
 </resources>

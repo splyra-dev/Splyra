@@ -65,6 +65,10 @@ pub fn registerIntoTable(L: ?*lua.lua_State, t: c_int) void {
 }
 
 // ==================== Ptr Userdata 与链式方法 ====================
+pub fn initPtrMetatable(L: ?*lua.lua_State) void {
+    ensurePtrMetatable(L);
+}
+
 fn ensurePtrMetatable(L: ?*lua.lua_State) void {
     if (lua.luaL_newmetatable(L, helpers.PTR_MT_NAME) != 0) {
         const mt = lua.lua_gettop(L);

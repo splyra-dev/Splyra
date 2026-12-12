@@ -1,4 +1,5 @@
 // ==================== 动态链接 (libdl) ====================
+pub const RTLD_LOCAL: c_int = 0x00000;
 pub const RTLD_NOLOAD: c_int = 0x00004;
 pub const RTLD_LAZY: c_int = 0x00001;
 pub const RTLD_NOW: c_int = if (@sizeOf(usize) == 8) 0x00002 else 0x00000;
@@ -9,6 +10,7 @@ else
 
 pub extern fn dlopen(filename: ?[*:0]const u8, flag: c_int) callconv(.c) ?*anyopaque;
 pub extern fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) callconv(.c) ?*anyopaque;
+pub extern fn dlclose(handle: ?*anyopaque) callconv(.c) c_int;
 pub extern fn dlerror() callconv(.c) ?[*:0]const u8;
 
 // ==================== POSIX 线程 (Bionic libc.so) ====================

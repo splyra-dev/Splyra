@@ -253,6 +253,7 @@ val buildZigNative = tasks.register<Exec>("buildZigNative") {
     inputs.file("src/main/native/build.zig.zon")
     inputs.file("src/main/native/splyra.map")
     inputs.dir("src/main/native/deps/LuaJIT/libs")
+    inputs.dir("src/main/native/include")
     inputs.dir("src/main/native/src")
 
     // 【核心：声明输出目录】如果输入没变且 jniLibs 存在，Gradle 自动跳过 (UP-TO-DATE)

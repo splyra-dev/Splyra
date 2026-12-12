@@ -57,6 +57,7 @@ object ProjectRepository {
         val entry = json?.optString("entry", "")?.takeIf { it.isNotBlank() } ?: "src/main.lua"
         val description = json?.optString("description", "")?.trim().orEmpty()
         val logEnabled = json?.optBoolean("logEnabled", true) ?: true
+        val mode = ProjectMode.fromRaw(json?.optString("mode", ""))
 
         var latestMod = dir.lastModified()
         var fileCount = 0
@@ -78,6 +79,7 @@ object ProjectRepository {
             lastModified = latestMod,
             fileCount = fileCount,
             logEnabled = logEnabled,
+            mode = mode,
         )
     }
 
@@ -108,16 +110,20 @@ object ProjectRepository {
             File(projectDir, sub).mkdirs()
         }
 
+        val mode = if (template == ProjectTemplate.SANDBOX) ProjectMode.SANDBOX else ProjectMode.INJECT
         val manifest = JSONObject().apply {
             put("name", cleanName)
             put("version", "1.0.0")
-            put("package", cleanPkg)
+            put("mode", mode.id)
+            put("package", if (mode == ProjectMode.SANDBOX) "" else cleanPkg)
             put("entry", "src/main.lua")
             put("luac", false)
             put("logEnabled", true)
-            put("description", description.trim().ifEmpty { "Splyra Xposed Module ($cleanName)" })
+            put("description", description.trim().ifEmpty {
+                if (mode == ProjectMode.SANDBOX) "Splyra Host Sandbox Lab ($cleanName)" else "Splyra Xposed Module ($cleanName)"
+            })
             put("author", "")
-            put("scope", JSONArray().apply { if (cleanPkg.isNotEmpty()) put(cleanPkg) })
+            put("scope", JSONArray().apply { if (mode != ProjectMode.SANDBOX && cleanPkg.isNotEmpty()) put(cleanPkg) })
         }
 
         File(projectDir, "splyra.json").writeText(manifest.toString(2) + "\n", Charsets.UTF_8)
@@ -274,6 +280,27 @@ object ProjectRepository {
             targetDir.deleteRecursively()
             throw t
         }
+    }
+
+    data class SandboxPackedBundle(
+        val codeBytes: ByteArray,
+        val resBytes: ByteArray?,
+        val entryName: String,
+    )
+
+    fun packProjectForSandbox(context: Context, project: SplyraProject): Result<SandboxPackedBundle> = runCatching {
+        val refreshed = findProject(context, project.id) ?: project
+        val (codeEntries, resEntries) = collectRuntimeBundles(refreshed.dir)
+        require(codeEntries.any { (name, _) -> name.endsWith(".lua") || name.endsWith(".luac") }) {
+            context.getString(R.string.push_no_scripts)
+        }
+        val codeBytes = buildZipStoredBytes(codeEntries)
+        val resBytes = if (resEntries.isNotEmpty()) buildZipStoredBytes(resEntries) else null
+        SandboxPackedBundle(
+            codeBytes = codeBytes,
+            resBytes = resBytes,
+            entryName = refreshed.entry,
+        )
     }
 
     fun pushProjectToTarget(
@@ -760,6 +787,29 @@ object ProjectRepository {
                     local assemblies = Il2Cpp.assemblies() or {}
                     Log.i("[il2cpp-mod]", "runtime ready, assemblies=", #assemblies)
                 end)
+            end
+        """.trimIndent() + "\n"
+
+        ProjectTemplate.SANDBOX -> """
+            local Log = require("Log")
+            local Sys = require("Sys")
+            local Bundle = require("Bundle")
+            local Kernel = require("Kernel")
+            local Helper = require("utils.helper")
+
+            Helper.greet("sandbox")
+            Log.i("[sandbox]", "mode=", Splyra.runtimeMode(), "abi=", Sys.abi(), "pid=", Sys.pid())
+            Log.i("[sandbox]", "asset=", tostring(Bundle.read("assets/config.json")))
+
+            for _, p in ipairs(Splyra.plugins()) do
+                Log.i("[plugin]", p.module, "avail=", tostring(p.available), "loaded=", tostring(p.loaded), "ver=", p.version)
+            end
+
+            local Emu = require("Emu")
+            Log.i("[sandbox]", "Emu.isAvailable() =", tostring(Emu.isAvailable()))
+
+            if Kernel.isAvailable() then
+                Log.i("[sandbox]", "Kernel bridge:", Kernel.ping())
             end
         """.trimIndent() + "\n"
 

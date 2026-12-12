@@ -422,6 +422,9 @@ Sys.lastError()                 -- 启动期脚本报错
 ```lua
 dump(value)                     -- 美化打印（循环引用安全）
 print(...)                      -- 输出到 Splyra tag + REPL 缓冲
+Splyra.runtimeMode()            -- "inject" | "sandbox"（宿主本地实验室模式）
+Splyra.plugins()                -- 列出原生插件状态 (Emu / Ebpf / Trace / 自定义 .so)
+Splyra.loadPlugin(name, [path]) -- 显式加载 C ABI v1 插件；缺失时返回 isAvailable()==false 桩表
 ```
 
 ## 脚本骨架

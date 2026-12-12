@@ -6,6 +6,7 @@ const bionic = @import("head/bionic.zig");
 const log = @import("libs/log.zig");
 
 const lua_engine = @import("runtime/lua_engine.zig");
+const plugin_loader = @import("runtime/plugin_loader.zig");
 const module_registry = @import("runtime/module_registry.zig");
 const hook_manager = @import("runtime/hook_manager.zig");
 const bundle = @import("runtime/bundle.zig");
@@ -23,6 +24,7 @@ const protobuf_lib = @import("lua_api/protobuf_lib.zig");
 const fs_lib = @import("lua_api/fs_lib.zig");
 const bundle_lib = @import("lua_api/bundle_lib.zig");
 const kernel_lib = @import("lua_api/kernel_lib.zig");
+const memory_lib = @import("lua_api/memory_lib.zig");
 const repl_server = @import("repl/server.zig");
 const memory = @import("memory/mod.zig");
 
@@ -65,6 +67,8 @@ fn initEngineLocked(
     fs_lib.register(L);
     bundle_lib.register(L);
     kernel_lib.register(L);
+    plugin_loader.setRuntimeMode(plugin_loader.RUNTIME_INJECT);
+    plugin_loader.register(L);
     if (enable_repl) {
         repl_server.start();
     }
@@ -701,6 +705,337 @@ fn kpmNativeAdminClearAll(
     return if (kernel_lib.adminClearAll()) 1 else 0;
 }
 
+// ==================== 3.6 Host Sandbox & Plugin Manager JNI 入口 ====================
+fn newOwnedJsonJString(env: [*c]jni.JNIEnv, json_slice: []const u8) jni.jstring {
+    const a = std.heap.page_allocator;
+    const z = a.dupeSentinel(u8, json_slice, 0) catch return null;
+    defer a.free(z);
+    return env.*.*.NewStringUTF.?(env, z.ptr);
+}
+
+fn appendJsonEscaped(out: *std.ArrayList(u8), a: std.mem.Allocator, s: []const u8) !void {
+    try out.append(a, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(a, "\\\""),
+            '\\' => try out.appendSlice(a, "\\\\"),
+            '\n' => try out.appendSlice(a, "\\n"),
+            '\r' => try out.appendSlice(a, "\\r"),
+            '\t' => try out.appendSlice(a, "\\t"),
+            else => {
+                if (ch < 0x20) {
+                    var b: [6]u8 = undefined;
+                    const esc = std.fmt.bufPrint(&b, "\\u{x:0>4}", .{ch}) catch "\\u0020";
+                    try out.appendSlice(a, esc);
+                } else {
+                    try out.append(a, ch);
+                }
+            },
+        }
+    }
+    try out.append(a, '"');
+}
+
+fn buildSandboxResultJson(ok: bool, output: []const u8, err_msg: []const u8) []u8 {
+    const a = std.heap.page_allocator;
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(a, if (ok) "{\"ok\":true,\"output\":" else "{\"ok\":false,\"output\":") catch return out.toOwnedSlice(a) catch &.{};
+    appendJsonEscaped(&out, a, output) catch {};
+    out.appendSlice(a, ",\"error\":") catch {};
+    appendJsonEscaped(&out, a, err_msg) catch {};
+    out.append(a, '}') catch {};
+    return out.toOwnedSlice(a) catch &.{};
+}
+
+fn callSplyraResetLocked(L: ?*lua.lua_State) void {
+    const top = lua.lua_gettop(L);
+    defer lua.lua_settop(L, top);
+    _ = lua.lua_getglobal(L, "Splyra");
+    if (!lua.lua_istable(L, -1)) return;
+    lua.lua_getfield(L, -1, "reset");
+    if (!lua.lua_isfunction(L, -1)) return;
+    if (lua.lua_pcall(L, 0, 0, 0) != lua.LUA_OK) {
+        lua.lua_pop(L, 1);
+    }
+}
+
+fn initSandboxLocked(plugin_dir: []const u8, native_lib_dir: []const u8) ?*lua.lua_State {
+    plugin_loader.setSearchDirs(plugin_dir, native_lib_dir);
+    plugin_loader.setRuntimeMode(plugin_loader.RUNTIME_SANDBOX);
+
+    if (lua_engine.getState()) |existing| {
+        plugin_loader.register(existing);
+        return existing;
+    }
+
+    sys_lib.setProcessNameFallback("com.kulipai.splyra");
+    const L = lua_engine.initStateOnce() orelse return null;
+    builtins.register(L);
+    log_lib.register(L);
+    sys_lib.register(L);
+    memory_lib.initPtrMetatable(L);
+    json_lib.register(L);
+    crypto_lib.register(L);
+    protobuf_lib.register(L);
+    fs_lib.register(L);
+    bundle_lib.register(L);
+    kernel_lib.register(L);
+    plugin_loader.register(L);
+    return L;
+}
+
+fn hostSandboxNativeInit(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    j_plugin_dir: jni.jstring,
+    j_native_lib_dir: jni.jstring,
+) callconv(.c) jni.jboolean {
+    _ = cls;
+    var pdir_slice: []const u8 = "";
+    var ndir_slice: []const u8 = "";
+
+    var c_pdir: [*c]const u8 = null;
+    if (j_plugin_dir != null) {
+        c_pdir = env.*.*.GetStringUTFChars.?(env, j_plugin_dir, null);
+        if (c_pdir != null) pdir_slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_pdir)));
+    }
+    defer if (c_pdir != null) env.*.*.ReleaseStringUTFChars.?(env, j_plugin_dir, c_pdir);
+
+    var c_ndir: [*c]const u8 = null;
+    if (j_native_lib_dir != null) {
+        c_ndir = env.*.*.GetStringUTFChars.?(env, j_native_lib_dir, null);
+        if (c_ndir != null) ndir_slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_ndir)));
+    }
+    defer if (c_ndir != null) env.*.*.ReleaseStringUTFChars.?(env, j_native_lib_dir, c_ndir);
+
+    lua_engine.lock();
+    defer lua_engine.unlock();
+    return if (initSandboxLocked(pdir_slice, ndir_slice) != null) 1 else 0;
+}
+
+fn hostSandboxNativeRunBundle(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    code_bytes: jni.jbyteArray,
+    res_bytes: jni.jbyteArray,
+    j_entry_name: jni.jstring,
+) callconv(.c) jni.jstring {
+    _ = cls;
+    const a = std.heap.page_allocator;
+
+    if (code_bytes == null) {
+        const res = buildSandboxResultJson(false, "", "missing code bundle");
+        defer a.free(res);
+        return newOwnedJsonJString(env, res);
+    }
+    const code_len = env.*.*.GetArrayLength.?(env, code_bytes);
+    if (code_len <= 0) {
+        const res = buildSandboxResultJson(false, "", "empty code bundle");
+        defer a.free(res);
+        return newOwnedJsonJString(env, res);
+    }
+
+    const code_elems = env.*.*.GetByteArrayElements.?(env, code_bytes, null) orelse {
+        const res = buildSandboxResultJson(false, "", "failed to read code bytes");
+        defer a.free(res);
+        return newOwnedJsonJString(env, res);
+    };
+    defer env.*.*.ReleaseByteArrayElements.?(env, code_bytes, code_elems, 2);
+    const code_slice: []const u8 = @as([*]const u8, @ptrCast(code_elems))[0..@intCast(code_len)];
+
+    var res_elems: [*c]jni.jbyte = null;
+    var res_slice: ?[]const u8 = null;
+    if (res_bytes != null) {
+        const rlen = env.*.*.GetArrayLength.?(env, res_bytes);
+        if (rlen > 0) {
+            if (env.*.*.GetByteArrayElements.?(env, res_bytes, null)) |re| {
+                res_elems = re;
+                res_slice = @as([*]const u8, @ptrCast(re))[0..@intCast(rlen)];
+            }
+        }
+    }
+    defer if (res_elems != null) env.*.*.ReleaseByteArrayElements.?(env, res_bytes, res_elems, 2);
+
+    var c_entry: [*c]const u8 = null;
+    var entry_slice: []const u8 = "";
+    if (j_entry_name != null) {
+        c_entry = env.*.*.GetStringUTFChars.?(env, j_entry_name, null);
+        if (c_entry != null) entry_slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_entry)));
+    }
+    defer if (c_entry != null) env.*.*.ReleaseStringUTFChars.?(env, j_entry_name, c_entry);
+
+    lua_engine.lock();
+    defer lua_engine.unlock();
+
+    const L = lua_engine.getState() orelse initSandboxLocked("", "") orelse {
+        const res = buildSandboxResultJson(false, "", "sandbox LuaJIT init failed");
+        defer a.free(res);
+        return newOwnedJsonJString(env, res);
+    };
+
+    callSplyraResetLocked(L);
+    bundle.unmountAll();
+    if (!bundle.mountBytes(code_slice, res_slice)) {
+        const res = buildSandboxResultJson(false, "", "failed to mount sandbox .sly bundle");
+        defer a.free(res);
+        return newOwnedJsonJString(env, res);
+    }
+
+    const resolved = (if (entry_slice.len > 0) bundle.findEntry(entry_slice) else null) orelse bundle.resolveEntryScript();
+    const entry = resolved orelse {
+        const res = buildSandboxResultJson(false, "", "entry script not found inside bundle");
+        defer a.free(res);
+        return newOwnedJsonJString(env, res);
+    };
+
+    var chunk_buf: [280:0]u8 = @splat(0);
+    const cn = @min(entry.name.len, chunk_buf.len - 2);
+    chunk_buf[0] = '@';
+    if (cn > 0) @memcpy(chunk_buf[1..][0..cn], entry.name[0..cn]);
+    chunk_buf[1 + cn] = 0;
+
+    lua_engine.runStartupScriptNamed(L, entry.data, @ptrCast(&chunk_buf));
+    const init_err = lua_engine.getLastInitError();
+    if (init_err.len > 0) {
+        const res = buildSandboxResultJson(false, "", init_err);
+        defer a.free(res);
+        return newOwnedJsonJString(env, res);
+    }
+
+    const ok_res = buildSandboxResultJson(true, "", "");
+    defer a.free(ok_res);
+    return newOwnedJsonJString(env, ok_res);
+}
+
+fn hostSandboxNativeEval(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    j_code: jni.jstring,
+) callconv(.c) jni.jstring {
+    _ = cls;
+    const a = std.heap.page_allocator;
+    if (j_code == null) {
+        const res = buildSandboxResultJson(false, "", "empty code");
+        defer a.free(res);
+        return newOwnedJsonJString(env, res);
+    }
+    const c_code = env.*.*.GetStringUTFChars.?(env, j_code, null) orelse {
+        const res = buildSandboxResultJson(false, "", "failed to read code string");
+        defer a.free(res);
+        return newOwnedJsonJString(env, res);
+    };
+    defer env.*.*.ReleaseStringUTFChars.?(env, j_code, c_code);
+    const code = std.mem.span(@as([*:0]const u8, @ptrCast(c_code)));
+
+    lua_engine.lock();
+    defer lua_engine.unlock();
+
+    const L = lua_engine.getState() orelse initSandboxLocked("", "") orelse {
+        const res = buildSandboxResultJson(false, "", "sandbox LuaJIT init failed");
+        defer a.free(res);
+        return newOwnedJsonJString(env, res);
+    };
+
+    const eval_mod = @import("repl/eval.zig");
+    const ev = eval_mod.evalLuaCode(L, a, code);
+    defer a.free(ev.output);
+
+    const json = if (ev.status == 0)
+        buildSandboxResultJson(true, ev.output, "")
+    else
+        buildSandboxResultJson(false, "", ev.output);
+    defer a.free(json);
+    return newOwnedJsonJString(env, json);
+}
+
+fn hostSandboxNativeReset(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+) callconv(.c) jni.jstring {
+    _ = cls;
+    const a = std.heap.page_allocator;
+
+    lua_engine.lock();
+    defer lua_engine.unlock();
+
+    if (lua_engine.getState()) |L| {
+        callSplyraResetLocked(L);
+    }
+    bundle.unmountAll();
+    const res = buildSandboxResultJson(true, "Sandbox reset", "");
+    defer a.free(res);
+    return newOwnedJsonJString(env, res);
+}
+
+fn hostSandboxNativePollLogs(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    since_seq: jni.jlong,
+) callconv(.c) jni.jstring {
+    _ = cls;
+    const a = std.heap.page_allocator;
+    const seq: u64 = if (since_seq > 0) @intCast(since_seq) else 0;
+    const json = log.copyRingJsonSince(a, seq);
+    defer a.free(json);
+    return newOwnedJsonJString(env, json);
+}
+
+fn hostSandboxNativeClearLogs(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+) callconv(.c) void {
+    _ = env;
+    _ = cls;
+    log.clearRing();
+}
+
+fn hostSandboxNativeSetKernelToken(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    token_jstr: jni.jstring,
+) callconv(.c) jni.jboolean {
+    _ = cls;
+    if (token_jstr == null) {
+        _ = kernel_lib.setSessionTokenFromHex("");
+        return 1;
+    }
+    const c_tok = env.*.*.GetStringUTFChars.?(env, token_jstr, null) orelse return 0;
+    defer env.*.*.ReleaseStringUTFChars.?(env, token_jstr, c_tok);
+    const slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_tok)));
+    return if (kernel_lib.setSessionTokenFromHex(slice)) 1 else 0;
+}
+
+fn hostSandboxNativeListPlugins(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+) callconv(.c) jni.jstring {
+    _ = cls;
+    const a = std.heap.page_allocator;
+    const json = plugin_loader.listPluginsJson(a);
+    defer a.free(json);
+    return newOwnedJsonJString(env, json);
+}
+
+fn hostSandboxNativeProbePluginSo(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    j_so_path: jni.jstring,
+) callconv(.c) jni.jstring {
+    _ = cls;
+    const a = std.heap.page_allocator;
+    if (j_so_path == null) {
+        return newOwnedJsonJString(env, "{\"ok\":false,\"error\":\"null path\"}");
+    }
+    const c_path = env.*.*.GetStringUTFChars.?(env, j_so_path, null) orelse {
+        return newOwnedJsonJString(env, "{\"ok\":false,\"error\":\"invalid path string\"}");
+    };
+    defer env.*.*.ReleaseStringUTFChars.?(env, j_so_path, c_path);
+    const path_slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_path)));
+    const json = plugin_loader.probePluginSoJson(a, path_slice);
+    defer a.free(json);
+    return newOwnedJsonJString(env, json);
+}
+
 // ==================== 4. JNI 动态注册入口 (JNI_OnLoad) ====================
 const splyra_module_methods = [_]jni.JNINativeMethod{
     .{
@@ -834,6 +1169,54 @@ const kpm_native_methods = [_]jni.JNINativeMethod{
     },
 };
 
+const host_sandbox_methods = [_]jni.JNINativeMethod{
+    .{
+        .name = "nativeInitSandbox",
+        .signature = "(Ljava/lang/String;Ljava/lang/String;)Z",
+        .fnPtr = @ptrCast(@constCast(&hostSandboxNativeInit)),
+    },
+    .{
+        .name = "nativeRunSandboxBundle",
+        .signature = "([B[BLjava/lang/String;)Ljava/lang/String;",
+        .fnPtr = @ptrCast(@constCast(&hostSandboxNativeRunBundle)),
+    },
+    .{
+        .name = "nativeEvalSandbox",
+        .signature = "(Ljava/lang/String;)Ljava/lang/String;",
+        .fnPtr = @ptrCast(@constCast(&hostSandboxNativeEval)),
+    },
+    .{
+        .name = "nativeResetSandbox",
+        .signature = "()Ljava/lang/String;",
+        .fnPtr = @ptrCast(@constCast(&hostSandboxNativeReset)),
+    },
+    .{
+        .name = "nativePollSandboxLogs",
+        .signature = "(J)Ljava/lang/String;",
+        .fnPtr = @ptrCast(@constCast(&hostSandboxNativePollLogs)),
+    },
+    .{
+        .name = "nativeClearSandboxLogs",
+        .signature = "()V",
+        .fnPtr = @ptrCast(@constCast(&hostSandboxNativeClearLogs)),
+    },
+    .{
+        .name = "nativeSetSandboxKernelToken",
+        .signature = "(Ljava/lang/String;)Z",
+        .fnPtr = @ptrCast(@constCast(&hostSandboxNativeSetKernelToken)),
+    },
+    .{
+        .name = "nativeListPluginsJson",
+        .signature = "()Ljava/lang/String;",
+        .fnPtr = @ptrCast(@constCast(&hostSandboxNativeListPlugins)),
+    },
+    .{
+        .name = "nativeProbePluginSo",
+        .signature = "(Ljava/lang/String;)Ljava/lang/String;",
+        .fnPtr = @ptrCast(@constCast(&hostSandboxNativeProbePluginSo)),
+    },
+};
+
 const RegisterResult = enum { registered, not_found, failed };
 
 fn isSelfAppProcess() bool {
@@ -910,6 +1293,9 @@ export fn JNI_OnLoad(vm: [*c]jni.JavaVM, reserved: ?*anyopaque) callconv(.c) jni
     const kpm_res = registerClass(env, "com/kulipai/splyra/runtime/KpmNative", &kpm_native_methods);
     if (kpm_res == .failed) return jni.JNI_ERR;
 
+    const sandbox_res = registerClass(env, "com/kulipai/splyra/runtime/HostSandboxNative", &host_sandbox_methods);
+    if (sandbox_res == .failed) return jni.JNI_ERR;
+
     return jni.JNI_VERSION_1_6;
 }
 
@@ -918,6 +1304,7 @@ test {
     _ = @import("core/sync.zig");
     _ = @import("runtime/module_registry.zig");
     _ = @import("runtime/lua_engine.zig");
+    _ = @import("runtime/plugin_loader.zig");
     _ = @import("runtime/bundle.zig");
     _ = @import("lua_api/bundle_lib.zig");
     _ = @import("repl/eval.zig");

@@ -61,6 +61,8 @@ import com.kulipai.splyra.logs.LogRepository
 import com.kulipai.splyra.project.DeploymentRepository
 import com.kulipai.splyra.runtime.KpmBridgeController
 import com.kulipai.splyra.runtime.KpmStatus
+import com.kulipai.splyra.runtime.PluginInfo
+import com.kulipai.splyra.runtime.PluginManager
 import com.kulipai.splyra.runtime.RootAppController
 import com.kulipai.splyra.settings.AppLanguage
 import com.kulipai.splyra.settings.AppThemeMode
@@ -128,7 +130,45 @@ fun SettingsScreen(
     var isProbingKpm by remember { mutableStateOf(false) }
     var kpmStatus by remember { mutableStateOf<KpmStatus?>(null) }
     var showMaxLogDialog by remember { mutableStateOf(false) }
+    var showPluginsDialog by remember { mutableStateOf(false) }
+    var pluginsList by remember { mutableStateOf<List<PluginInfo>>(emptyList()) }
+    var isLoadingPlugins by remember { mutableStateOf(false) }
     val menuState = rememberGlassMenuState()
+
+    fun refreshPlugins() {
+        isLoadingPlugins = true
+        scope.launch {
+            val list = withContext(Dispatchers.IO) {
+                PluginManager.listPlugins(context)
+            }
+            pluginsList = list
+            isLoadingPlugins = false
+        }
+    }
+
+    LaunchedEffect(isPageActive) {
+        if (isPageActive) {
+            refreshPlugins()
+        }
+    }
+
+    val importPluginLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    PluginManager.importPluginFromUri(context, uri)
+                }
+                res.onSuccess { info ->
+                    refreshPlugins()
+                    toast.success(context.getString(R.string.settings_plugins_import_ok, info.moduleName))
+                }.onFailure { err ->
+                    toast.error(context.getString(R.string.settings_plugins_import_fail, err.message ?: ""))
+                }
+            }
+        }
+    }
 
     fun refreshKpmStatus() {
         if (isProbingKpm) return
@@ -739,6 +779,16 @@ fun SettingsScreen(
                                     }
                                 },
                             )
+                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                            val installedPluginsCount = pluginsList.count { it.installed }
+                            BasicComponent(
+                                title = stringResource(R.string.settings_plugins_title),
+                                summary = stringResource(R.string.settings_plugins_summary, installedPluginsCount),
+                                onClick = {
+                                    showPluginsDialog = true
+                                    refreshPlugins()
+                                },
+                            )
                         }
                     }
 
@@ -842,6 +892,111 @@ fun SettingsScreen(
                             }
                         },
                         colors = ButtonDefaults.textButtonColorsPrimary(),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+
+    if (showPluginsDialog) {
+        val colors = MiuixTheme.colorScheme
+        WindowDialog(
+            show = true,
+            title = stringResource(R.string.settings_plugins_dialog_title),
+            summary = stringResource(R.string.settings_plugins_dialog_summary),
+            onDismissRequest = { showPluginsDialog = false },
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (pluginsList.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.settings_plugins_empty),
+                        fontSize = 13.sp,
+                        color = colors.onSurfaceVariantSummary,
+                    )
+                } else {
+                    pluginsList.forEach { plugin ->
+                        val statusText = when {
+                            plugin.loaded -> stringResource(R.string.settings_plugins_loaded)
+                            plugin.installed -> stringResource(R.string.settings_plugins_installed)
+                            else -> stringResource(R.string.settings_plugins_not_installed)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(colors.surfaceContainer)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${plugin.moduleName} (${plugin.pluginId}) · v${plugin.version}",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "$statusText · ABI v${plugin.abiVersion}" +
+                                        (if (plugin.source.isNotBlank()) " · ${plugin.source}" else ""),
+                                    fontSize = 11.sp,
+                                    color = if (plugin.installed) colors.primary else colors.onSurfaceVariantSummary,
+                                )
+                                if (plugin.error.isNotBlank()) {
+                                    Text(
+                                        text = plugin.error,
+                                        fontSize = 11.sp,
+                                        color = colors.error,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            if (plugin.source == "user" && plugin.installed) {
+                                TextButton(
+                                    text = stringResource(R.string.settings_plugins_remove),
+                                    onClick = {
+                                        scope.launch {
+                                            val ok = withContext(Dispatchers.IO) {
+                                                PluginManager.removePlugin(context, plugin)
+                                            }
+                                            if (ok) {
+                                                refreshPlugins()
+                                                toast.info(context.getString(R.string.settings_plugins_removed, plugin.moduleName))
+                                            } else {
+                                                toast.error(context.getString(R.string.settings_plugins_remove_fail))
+                                            }
+                                        }
+                                    },
+                                    minHeight = 30.dp,
+                                    insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(
+                        text = stringResource(R.string.settings_plugins_import),
+                        onClick = { importPluginLauncher.launch(arrayOf("*/*")) },
+                        colors = ButtonDefaults.textButtonColorsPrimary(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        text = stringResource(R.string.settings_plugins_refresh),
+                        onClick = { refreshPlugins() },
+                        enabled = !isLoadingPlugins,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        text = stringResource(R.string.editor_sandbox_close),
+                        onClick = { showPluginsDialog = false },
                         modifier = Modifier.weight(1f),
                     )
                 }

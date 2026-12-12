@@ -278,6 +278,10 @@ const LUA_DUMP_SCRIPT =
     \\        if okClr then nOnLoads = tonumber(cnt) or 0 end
     \\    end
     \\
+    \\    if type(Splyra._runPluginResets) == "function" then
+    \\        pcall(Splyra._runPluginResets)
+    \\    end
+    \\
     \\    for i = #Splyra._entries, 1, -1 do
     \\        local e = Splyra._entries[i]
     \\        local h = e.handle
@@ -301,8 +305,9 @@ const LUA_DUMP_SCRIPT =
     \\        end
     \\    end
     \\
+    \\    local nativePlugins = type(Splyra._nativePluginMods) == "table" and Splyra._nativePluginMods or {}
     \\    for k in pairs(package.loaded) do
-    \\        if not BUILTIN_LOADED[k] then
+    \\        if not BUILTIN_LOADED[k] and not nativePlugins[k] then
     \\            package.loaded[k] = nil
     \\        end
     \\    end
