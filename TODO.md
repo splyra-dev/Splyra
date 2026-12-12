@@ -25,7 +25,8 @@
 - [ ] Phase 5B（Batch 3 规划）：Kernel 与 Dart/Blutter 进阶能力
   - [x] Lua `Kernel.*` 规则全 UID 作用域（`{ scope = "uid" }` / `{ allUid = true }`）
   - [x] `Native.attach` ARM64 全寄存器现场保存 + `ctx:reg`/`setReg`/`regs`（兼容 Dart AOT / Blutter `x15`/`x22`/`x26`/`x27`/`x28`）
-  - [ ] 内核态系统属性伪装（`Kernel.spoofProps` / `ro.*` `__system_property_*` 或属性映射拦截）
-  - [ ] 内核态网络/Socket 监控与重定向（`Kernel.traceNet` / `Kernel.redirectConnect`：`socket`/`connect`/`sendto`/`recvfrom`）
-  - [ ] `Kernel.watchHw` 动态线程发现与新线程自动同步挂载（扩展至线程克隆路径）
-  - [ ] `Blutter` / Dart AOT 上层 Lua 辅助模块封装（对象池 PP / 压缩指针 `HEAP_BASE` / Dart 栈 `x15` 解析）
+  - [ ] Android 系统属性伪装（目标进程 `ro.*` 读取视图；评估 Native/Bionic 拦截，避免错误描述为内核全局属性修改）
+  - [ ] 网络/Socket 结构化监控与安全重定向：当前主仓已有 `Kernel.traceNet`（原始 syscall 参数）与 `Kernel.redirectConnect`（静态 sockaddr 指针替换）初版；待补 sockaddr 捕获/解析、地址结构复制、IPv4/IPv6 验证、输出 buffer 观测及真机测试
+  - [ ] `Kernel.watchHw` 全线程组挂载与生命周期：当前 KPM 对 `tid=0` 规则增加 `wake_up_new_task` 新线程继承；待补已存在全部线程发现/挂载、线程组并发与槽位耗尽测试，并验证目标内核 Hook 可用
+  - [x] `Kernel.hookSyscall` 静态参数寄存器改写：新增 ABI 命令 26 / `setArgs`，支持按条件将固定值写入 `x0..x5`；不支持 syscall 上下文同步 Lua 回调，也不复制指针所指数据
+  - [ ] `Blutter` / Dart AOT 上层 Lua 辅助模块封装（对象池 PP / 压缩指针 `HEAP_BASE` / Dart 栈 `x15` 解析）(群友大佬做了一个Blutter分支https://github.com/xingluo233/blutter，如果他还缺少什么功能可以做一些，否则就没必重复造轮子了)

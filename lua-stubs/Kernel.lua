@@ -224,8 +224,8 @@ function KernelPolicyHandle:isEnabled() end
 ---@field hits? integer `hwbp` 累计命中次数
 
 ---@class SplyraKernelTraceOpts : SplyraKernelScopeOpts
----@field match? string 字符串子串匹配过滤（需配字符串型 syscall 或显式 `strArg`）
----@field strArg? integer 指定读取/匹配第几个参数（0..5，-1 关闭；路径类系统调用默认自动选中）
+---@field match? string 字符串子串匹配过滤（需配字符串型 syscall 或显式 `strArg`；`traceNet` 不支持）
+---@field strArg? integer 指定读取/匹配第几个参数（0..5，-1 关闭；路径类系统调用默认自动选中；`traceNet` 不支持）
 ---@field matchArg? integer 精确数值比较第几个参数（0..5）
 ---@field matchVal? integer 期望匹配的参数数值（支持如 `AT_FDCWD = -100` 等有符号 32 位负值匹配）
 
@@ -233,6 +233,7 @@ function KernelPolicyHandle:isEnabled() end
 ---@field skip? boolean 若为 true 则跳过原系统调用直接返回 `ret`
 ---@field ret? integer 配合 `skip` 或事后篡改返回值
 ---@field setRet? integer `ret` 的别名（当 `skip` 为 false 时在原 syscall 执行后覆写返回值）
+---@field setArgs? table<integer, integer|SplyraPtr|string> 按 0 起始索引静态改写 syscall 参数寄存器 x0..x5；键 0..5，值可为整数、Ptr 或十进制/0x 字符串，不会调用 Lua 回调；可单独使用且默认不产生事件
 ---@field trace? boolean 命中时是否同时写入异步 RingBuffer 事件流
 ---@field onMatch? fun(ev: SplyraKernelEvent) 命中回调（自动隐含 `trace = true`）
 
@@ -543,11 +544,24 @@ function Kernel.getPolicies() end
 ---@return SplyraKernelTraceHandle|nil handle, string|nil err
 function Kernel.traceSyscall(nrOrNames, callback, opts) end
 
---- 通用声明式 Syscall 拦截/篡改（支持条件匹配字符串或寄存器数值，跳过原系统调用或篡改返回值）
+--- 通用声明式 Syscall 拦截/篡改（支持条件匹配、静态改写 x0..x5、跳过原系统调用或篡改返回值；不在 syscall 上下文同步执行 Lua）
 ---@param nrOrName integer|string
 ---@param opts SplyraKernelHookOpts
 ---@return SplyraKernelHookHandle|nil handle, string|nil err
 function Kernel.hookSyscall(nrOrName, opts) end
+
+--- 异步追踪 socket/connect/sendto/recvfrom syscall；事件中的 args 是原始 x0..x5，不会自动解析/复制 sockaddr 或负载。仅支持 matchArg/matchVal 数值过滤；传入 match/strArg 返回说明性错误
+---@param callback? fun(ev: SplyraKernelEvent)
+---@param opts? SplyraKernelTraceOpts
+---@return SplyraKernelTraceHandle|nil handle, string|nil err
+function Kernel.traceNet(callback, opts) end
+
+--- 对指定 socket fd 的 connect syscall 静态替换 sockaddr 指针与长度；目标 sockaddr 必须位于当前目标进程且在句柄存活期间保持有效
+---@param fd integer socket 文件描述符
+---@param sockaddrPtr SplyraPtr|integer|string 目标进程内 sockaddr 缓冲区地址
+---@param sockaddrLen integer sockaddr 长度（2..128）
+---@return SplyraKernelHookHandle|nil handle, string|nil err
+function Kernel.redirectConnect(fd, sockaddrPtr, sockaddrLen) end
 
 --- 手动非阻塞批量拉取当前进程的内核 RingBuffer 事件（未传回调或手动轮询时使用）
 --- 传参时必须为 1..64 的有限整数；传入非法类型或越界值时返回 `(nil, err)`

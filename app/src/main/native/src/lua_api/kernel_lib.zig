@@ -24,6 +24,7 @@ const CMD_MAPS_DEL: usize = 9;
 const CMD_POLICY_SET: usize = 10;
 const CMD_POLICY_GET: usize = 11;
 const CMD_SC_RULE_ADD: usize = 12;
+const CMD_SC_RULE_ADD_V2: usize = 26;
 const CMD_SC_RULE_DEL: usize = 13;
 const CMD_POLL_EVENTS: usize = 14;
 const CMD_RING_STATS: usize = 15;
@@ -56,6 +57,7 @@ const SC_FLAG_SET_RET: u32 = 1 << 2;
 const SC_FLAG_PERSIST_UID: u32 = 1 << 3;
 const SC_FLAG_MATCH_STR: u32 = 1 << 4;
 const SC_FLAG_MATCH_ARG: u32 = 1 << 5;
+const SC_FLAG_SET_ARGS: u32 = 1 << 6;
 
 const EV_FLAG_SKIPPED: u32 = 1 << 0;
 const EV_FLAG_HAS_RET: u32 = 1 << 1;
@@ -107,6 +109,19 @@ pub const ScRuleReq = extern struct {
     match_arg_val: u64 = 0,
     ret_val: i64 = 0,
     match_str: [64]u8 = @splat(0),
+};
+
+pub const ScRuleReqV2 = extern struct {
+    nr: u32 = 0,
+    flags: u32 = 0,
+    str_arg_idx: i32 = -1,
+    match_arg_idx: i32 = -1,
+    match_arg_val: u64 = 0,
+    ret_val: i64 = 0,
+    match_str: [64]u8 = @splat(0),
+    set_arg_mask: u32 = 0,
+    _pad: u32 = 0,
+    set_args: [6]u64 = @splat(0),
 };
 
 pub const KernelEvent = extern struct {
@@ -189,6 +204,7 @@ pub const DiagInfo = extern struct {
 
 comptime {
     if (@sizeOf(ScRuleReq) != 96) @compileError("ScRuleReq ABI size mismatch");
+    if (@sizeOf(ScRuleReqV2) != 152) @compileError("ScRuleReqV2 ABI size mismatch");
     if (@sizeOf(KernelEvent) != 384) @compileError("KernelEvent ABI size mismatch");
     if (@sizeOf(RingStats) != 16) @compileError("RingStats ABI size mismatch");
     if (@sizeOf(MemReq) != 32) @compileError("MemReq ABI size mismatch");
@@ -2301,6 +2317,30 @@ fn l_trace_syscall(L: ?*lua.lua_State) callconv(.c) c_int {
     return 1;
 }
 
+fn parseSyscallSetValue(L: ?*lua.lua_State, idx: c_int) ?u64 {
+    switch (lua.lua_type(L, idx)) {
+        lua.LUA_TNUMBER => return @bitCast(@as(i64, @intCast(lua.lua_tointeger(L, idx)))),
+        lua.LUA_TSTRING => {
+            var len: usize = 0;
+            const ptr = lua.lua_tolstring(L, idx, &len) orelse return null;
+            const text = ptr[0..len];
+            if (text.len == 0) return null;
+            if (std.mem.startsWith(u8, text, "0x") or std.mem.startsWith(u8, text, "0X"))
+                return std.fmt.parseInt(u64, text[2..], 16) catch null;
+            if (std.fmt.parseInt(i64, text, 10)) |signed| {
+                return @bitCast(signed);
+            } else |_| {
+                return std.fmt.parseInt(u64, text, 10) catch null;
+            }
+        },
+        lua.LUA_TUSERDATA, lua.LUA_TLIGHTUSERDATA => {
+            const ptr = helpers.checkAddr(L, idx) orelse return null;
+            return @intCast(ptr);
+        },
+        else => return null,
+    }
+}
+
 /// Kernel.hookSyscall(nrOrName, opts) -> HookHandle | (nil, err)
 fn l_hook_syscall(L: ?*lua.lua_State) callconv(.c) c_int {
     const parsed = parseSyscallArg(L, 1) orelse {
@@ -2314,17 +2354,47 @@ fn l_hook_syscall(L: ?*lua.lua_State) callconv(.c) c_int {
         return 2;
     }
 
-    var req: ScRuleReq = .{
+    var req: ScRuleReqV2 = .{
         .nr = parsed.nr,
         .flags = 0,
         .str_arg_idx = parsed.def_str_arg,
         .match_arg_idx = -1,
     };
 
-    if (parseFilterOpts(L, 2, &req)) |err_msg| {
+    if (parseFilterOpts(L, 2, @ptrCast(&req))) |err_msg| {
         lua.lua_pushnil(L);
         lua.lua_pushstring(L, err_msg);
         return 2;
+    }
+
+    lua.lua_getfield(L, 2, "setArgs");
+    if (!lua.lua_isnil(L, -1)) {
+        if (lua.lua_type(L, -1) != lua.LUA_TTABLE) {
+            lua.lua_pop(L, 1);
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "opts.setArgs must be a table keyed by syscall arg index 0..5");
+            return 2;
+        }
+        const set_tbl = lua.lua_gettop(L);
+        var arg_idx: c_int = 0;
+        while (arg_idx < 6) : (arg_idx += 1) {
+            lua.lua_rawgeti(L, set_tbl, arg_idx);
+            if (!lua.lua_isnil(L, -1)) {
+                const value = parseSyscallSetValue(L, -1) orelse {
+                    lua.lua_pop(L, 2);
+                    lua.lua_pushnil(L);
+                    lua.lua_pushstring(L, "opts.setArgs values must be integers, Ptrs, or decimal/0x strings");
+                    return 2;
+                };
+                req.set_arg_mask |= @as(u32, 1) << @as(u5, @intCast(arg_idx));
+                req.set_args[@intCast(arg_idx)] = value;
+            }
+            lua.lua_pop(L, 1);
+        }
+        if (req.set_arg_mask != 0) req.flags |= SC_FLAG_SET_ARGS;
+        lua.lua_pop(L, 1);
+    } else {
+        lua.lua_pop(L, 1);
     }
 
     lua.lua_getfield(L, 2, "skip");
@@ -2375,14 +2445,15 @@ fn l_hook_syscall(L: ?*lua.lua_State) callconv(.c) c_int {
         req.flags |= SC_FLAG_TRACE;
     }
 
-    if ((req.flags & (SC_FLAG_TRACE | SC_FLAG_SKIP | SC_FLAG_SET_RET)) == 0) {
+    if ((req.flags & (SC_FLAG_TRACE | SC_FLAG_SKIP | SC_FLAG_SET_RET)) == 0 and req.set_arg_mask == 0) {
         lua.lua_pop(L, 1);
         lua.lua_pushnil(L);
-        lua.lua_pushstring(L, "hookSyscall requires at least one of skip, ret/setRet, trace, or onMatch");
+        lua.lua_pushstring(L, "hookSyscall requires at least one of setArgs, skip, ret/setRet, trace, or onMatch");
         return 2;
     }
 
-    switch (callBridgePrctlRaw(CMD_SC_RULE_ADD, @intFromPtr(&req), 0)) {
+    const add_cmd = if (req.set_arg_mask != 0) CMD_SC_RULE_ADD_V2 else CMD_SC_RULE_ADD;
+    switch (callBridgePrctlRaw(add_cmd, @intFromPtr(&req), 0)) {
         .ok => |rid_raw| {
             const rid: u32 = @intCast(rid_raw);
             if (has_cb) {
@@ -2431,6 +2502,84 @@ fn l_hook_syscall(L: ?*lua.lua_State) callconv(.c) c_int {
             return 2;
         },
     }
+}
+
+/// Kernel.traceNet([callback], [opts]) -> TraceHandle | (nil, err)
+fn l_trace_net(L: ?*lua.lua_State) callconv(.c) c_int {
+    const cb_idx: c_int = if (lua.lua_isfunction(L, 1)) 1 else 0;
+    const opts_idx: c_int = if (lua.lua_istable(L, 1)) 1 else if (lua.lua_istable(L, 2)) 2 else 0;
+    if (opts_idx != 0) {
+        lua.lua_getfield(L, opts_idx, "match");
+        const has_string_match = !lua.lua_isnil(L, -1);
+        lua.lua_pop(L, 1);
+        lua.lua_getfield(L, opts_idx, "strArg");
+        const has_string_arg = !lua.lua_isnil(L, -1);
+        lua.lua_pop(L, 1);
+        if (has_string_match or has_string_arg) {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "traceNet supports numeric matchArg/matchVal filters only; use traceSyscall for string-argument filters");
+            return 2;
+        }
+    }
+
+    var cb_ref: c_int = lua.LUA_NOREF;
+    var opts_ref: c_int = lua.LUA_NOREF;
+    if (cb_idx != 0) {
+        lua.lua_pushvalue(L, cb_idx);
+        cb_ref = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
+    }
+    if (opts_idx != 0) {
+        lua.lua_pushvalue(L, opts_idx);
+        opts_ref = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
+    }
+    lua.lua_settop(L, 0);
+    lua.lua_createtable(L, 4, 0);
+    const nrs = lua.lua_gettop(L);
+    const net_nrs = [_]u32{ 198, 203, 206, 207 };
+    for (net_nrs, 0..) |nr, i| {
+        lua.lua_pushinteger(L, @intCast(nr));
+        lua.lua_rawseti(L, nrs, @intCast(i + 1));
+    }
+    if (cb_ref != lua.LUA_NOREF) lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, cb_ref);
+    if (opts_ref != lua.LUA_NOREF) lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, opts_ref);
+    const result_count = l_trace_syscall(L);
+    if (cb_ref != lua.LUA_NOREF) lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cb_ref);
+    if (opts_ref != lua.LUA_NOREF) lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, opts_ref);
+    return result_count;
+}
+
+/// Kernel.redirectConnect(fd, sockaddrPtr, sockaddrLen) -> HookHandle | (nil, err)
+fn l_redirect_connect(L: ?*lua.lua_State) callconv(.c) c_int {
+    if (lua.lua_type(L, 1) != lua.LUA_TNUMBER or lua.lua_type(L, 3) != lua.LUA_TNUMBER) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "redirectConnect expects (fd, sockaddrPtr, sockaddrLen)");
+        return 2;
+    }
+    const fd = lua.lua_tointeger(L, 1);
+    const len = lua.lua_tointeger(L, 3);
+    const addr = helpers.checkAddr(L, 2) orelse 0;
+    if (fd < 0 or fd > std.math.maxInt(u32) or addr == 0 or len < 2 or len > 128) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "redirectConnect received invalid fd, sockaddr pointer, or length");
+        return 2;
+    }
+
+    lua.lua_settop(L, 0);
+    lua.lua_pushinteger(L, 203); // ARM64 __NR_connect
+    lua.lua_createtable(L, 0, 2);
+    const opts = lua.lua_gettop(L);
+    lua.lua_pushinteger(L, 0);
+    lua.lua_setfield(L, opts, "matchArg");
+    lua.lua_pushinteger(L, fd);
+    lua.lua_setfield(L, opts, "matchVal");
+    lua.lua_createtable(L, 0, 2);
+    const sets = lua.lua_gettop(L);
+    lua.lua_pushinteger(L, @intCast(addr));
+    lua.lua_rawseti(L, sets, 1);
+    lua.lua_pushinteger(L, len);
+    lua.lua_rawseti(L, sets, 2);
+    lua.lua_setfield(L, opts, "setArgs");
+    return l_hook_syscall(L);
 }
 
 /// Kernel.pollEvents([maxCount]) -> Event[] | (nil, err)
@@ -3174,7 +3323,7 @@ fn readProcMapsFileForPid(allocator: std.mem.Allocator, pid: i32) ![]u8 {
         try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/proc/{d}/maps", .{pid});
     path_buf[path.len] = 0;
 
-    const fd = bionic.open(@ptrCast(path_buf[0 .. path.len :0].ptr), bionic.O_RDONLY, @as(c_int, 0));
+    const fd = bionic.open(@ptrCast(path_buf[0..path.len :0].ptr), bionic.O_RDONLY, @as(c_int, 0));
     if (fd < 0) return error.FileNotFound;
     defer _ = bionic.close(fd);
 
@@ -3825,7 +3974,7 @@ fn l_clear(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 pub fn luaopen_kernel(L: ?*lua.lua_State) callconv(.c) c_int {
-    lua.lua_createtable(L, 0, 35);
+    lua.lua_createtable(L, 0, 37);
     const t = lua.lua_gettop(L);
 
     const Reg = struct { name: [*:0]const u8, func: lua.lua_CFunction };
@@ -3852,6 +4001,8 @@ pub fn luaopen_kernel(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "getPolicies", .func = l_get_policies },
         .{ .name = "traceSyscall", .func = l_trace_syscall },
         .{ .name = "hookSyscall", .func = l_hook_syscall },
+        .{ .name = "traceNet", .func = l_trace_net },
+        .{ .name = "redirectConnect", .func = l_redirect_connect },
         .{ .name = "pollEvents", .func = l_poll_events },
         .{ .name = "ringStats", .func = l_ring_stats },
         .{ .name = "readMem", .func = l_read_mem },
