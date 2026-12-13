@@ -9,11 +9,11 @@
 KPM 源码、跨平台构建器、PoC 客户端、ABI 头文件和 Release CI 已迁至 `splyra-dev/splyra-kpm`。请在该独立仓库开发；主仓只维护 Lua/Android 对接层及必要文档，不复制 KPM 源码回来。
 
 接续推进 Batch 3：
-1. `watchHw` 全线程组挂载，并让新建线程继承对应断点；
-2. 评估并实现 `CMD_PROP_SPOOF`；
+1. `watchHw` 通过 userspace `/proc/self/task` 存量枚举 + KPM `wake_up_new_task` Hook 完成全线程组挂载；
+2. **不在 KPM 实现属性伪装命令**：Android 属性视图由主仓 `Native.spoofProps` Hook Bionic `__system_property_get` 实现，边界见 API 文档；
 3. 评估并实现 `CMD_NET_*`，覆盖 `socket` / `connect` / `sendto` / `recvfrom` 观测或重定向，并增加 PoC 命令行测试入口。
 
-新增命令必须在独立仓 `include/splyra_kpm_abi.h` 分配未使用编号，保持 `1..25`、`0x100..0x103` 永不重排，并同步核对主仓 `kernel_lib.zig` 的结构布局。
+新增命令必须在独立仓 `include/splyra_kpm_abi.h` 分配未使用编号，保持 `1..25`、`0x100..0x103` 永不重排；当前 `26` 为 syscall 参数改写、`27` 为 HWBP 同规则 TID attach，并同步核对主仓 `kernel_lib.zig` 的结构布局。HWBP 规则最多 16 条，binding 表 256 项；全线程 attach 失败必须回滚，所有 sleeping kernel API 均在 `bridge_lock` 外调用。
 
 ## 2. 内核约束
 

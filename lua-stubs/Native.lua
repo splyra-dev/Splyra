@@ -85,6 +85,11 @@ function Native.onLoad(pattern, cb, immediate) end
 ---@return NativeHookHandle
 function Native.hook(target, sig, fake, guard_libc) end
 
+--- 在当前进程拦截 Bionic __system_property_get 并伪装多个属性；不覆盖 read_callback / Java 缓存或直接读取 prop_area
+---@param props table<string, string> 属性名到伪装值；值最多 91 字节
+---@return NativeHookHandle|nil handle, string|nil err
+function Native.spoofProps(props) end
+
 --- 无签名 Frida 风格 Hook（支持 arm64 / x86_64）
 ---@param target any
 ---@param opts_or_fn NativeAttachOpts|fun(args: NativeAttachArgs, ctx: NativeAttachCtx)
@@ -165,7 +170,9 @@ function Native.disasm(addr, countOrOpts) end
 ---@field lr NativePtr 触发时刻 LR
 ---@field tid integer 触发线程 TID
 ---@field hit integer 命中序号（从 1 开始）
+---@field size? integer 监控长度
 ---@field mode "w"|"r"|"rw"
+---@field backend? "kpm"|"pageguard" 实际命中的后端
 ---@field resolved? ResolvedAddr PC 解析信息
 ---@field insn? string ARM64 单条反汇编文本
 
@@ -186,13 +193,29 @@ function NativeWatchHandle:isUnhooked() end
 function NativeWatchHandle:hits() end
 ---@return boolean
 function NativeWatchHandle:rearm() end
+---@return "kpm"|"pageguard"
+function NativeWatchHandle:backend() end
 
 --- 实验性：基于页保护（mprotect + SIGSEGV）的内存访问监控断点
 ---@param addr NativePtr|integer|string
----@param sizeOrOpts? integer|fun(ev: NativeWatchEvent)|{size?: integer, mode?: "w"|"r"|"rw", once?: boolean, maxHits?: integer, callback?: fun(ev: NativeWatchEvent)}
+---@param sizeOrOpts? integer|fun(ev: NativeWatchEvent)|{size?: integer, mode?: "w"|"r"|"rw", once?: boolean, maxHits?: integer, callback?: fun(ev: NativeWatchEvent), onHit?: fun(ev: NativeWatchEvent)}
 ---@param cb? fun(ev: NativeWatchEvent)
 ---@return NativeWatchHandle
 function Native.watch(addr, sizeOrOpts, cb) end
+
+--- 统一写观察点：backend="auto" 时优先走 Kernel.watchHw（若可用且对齐），否则无缝降级 pageguard
+---@param addr NativePtr|integer|string
+---@param sizeOrOpts? integer|fun(ev: NativeWatchEvent)|{size?: integer, backend?: "auto"|"kpm"|"pageguard", once?: boolean, maxHits?: integer, tid?: integer, allThreads?: boolean, setRegs?: table, callback?: fun(ev: NativeWatchEvent), onHit?: fun(ev: NativeWatchEvent)}
+---@param cb? fun(ev: NativeWatchEvent)
+---@return NativeWatchHandle
+function Native.watchWrite(addr, sizeOrOpts, cb) end
+
+--- 统一读观察点：backend="auto" 时优先走 Kernel.watchHw（若可用且对齐），否则无缝降级 pageguard
+---@param addr NativePtr|integer|string
+---@param sizeOrOpts? integer|fun(ev: NativeWatchEvent)|{size?: integer, backend?: "auto"|"kpm"|"pageguard", once?: boolean, maxHits?: integer, tid?: integer, allThreads?: boolean, setRegs?: table, callback?: fun(ev: NativeWatchEvent), onHit?: fun(ev: NativeWatchEvent)}
+---@param cb? fun(ev: NativeWatchEvent)
+---@return NativeWatchHandle
+function Native.watchRead(addr, sizeOrOpts, cb) end
 
 ---@class NativeRegisterEntry
 ---@field name string
@@ -516,10 +539,22 @@ function NativePtr:protect(len, prot) end
 function NativePtr:disasm(countOrOpts) end
 
 --- 实验性：监视当前指针所在内存地址的读写/写入访问
----@param sizeOrOpts? integer|fun(ev: NativeWatchEvent)|{size?: integer, mode?: "w"|"r"|"rw", once?: boolean, maxHits?: integer, callback?: fun(ev: NativeWatchEvent)}
+---@param sizeOrOpts? integer|fun(ev: NativeWatchEvent)|{size?: integer, mode?: "w"|"r"|"rw", once?: boolean, maxHits?: integer, callback?: fun(ev: NativeWatchEvent), onHit?: fun(ev: NativeWatchEvent)}
 ---@param cb? fun(ev: NativeWatchEvent)
 ---@return NativeWatchHandle
 function NativePtr:watch(sizeOrOpts, cb) end
+
+--- 统一写观察点（自动优先 KPM，不可用时降级 pageguard）
+---@param sizeOrOpts? integer|fun(ev: NativeWatchEvent)|{size?: integer, backend?: "auto"|"kpm"|"pageguard", once?: boolean, maxHits?: integer, callback?: fun(ev: NativeWatchEvent), onHit?: fun(ev: NativeWatchEvent)}
+---@param cb? fun(ev: NativeWatchEvent)
+---@return NativeWatchHandle
+function NativePtr:watchWrite(sizeOrOpts, cb) end
+
+--- 统一读观察点（自动优先 KPM，不可用时降级 pageguard）
+---@param sizeOrOpts? integer|fun(ev: NativeWatchEvent)|{size?: integer, backend?: "auto"|"kpm"|"pageguard", once?: boolean, maxHits?: integer, callback?: fun(ev: NativeWatchEvent), onHit?: fun(ev: NativeWatchEvent)}
+---@param cb? fun(ev: NativeWatchEvent)
+---@return NativeWatchHandle
+function NativePtr:watchRead(sizeOrOpts, cb) end
 
 ---@class NativeMemoryPatch
 NativeMemoryPatch = {}

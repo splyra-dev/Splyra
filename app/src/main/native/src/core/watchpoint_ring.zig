@@ -26,6 +26,7 @@ pub const WatchEvent = struct {
     hit_seq: u32 = 0,
     tid: i32 = 0,
     watch_addr: usize = 0,
+    watch_size: usize = 0,
     fault_addr: usize = 0,
     pc: usize = 0,
     lr: usize = 0,
@@ -98,6 +99,17 @@ pub fn extractPcLr(uctx_raw: ?*anyopaque) PcLr {
     }
 }
 
+pub inline fn untagAarch64Addr(addr: u64) u64 {
+    return addr & 0x00FF_FFFF_FFFF_FFFF;
+}
+
+pub inline fn untagUserAddr(addr: usize) usize {
+    if (builtin.cpu.arch == .aarch64) {
+        return @intCast(untagAarch64Addr(@intCast(addr)));
+    }
+    return addr;
+}
+
 pub fn pageAlignedRange(addr: usize, size: usize, page_size: usize) ?struct { start: usize, end: usize } {
     if (addr == 0 or size == 0 or page_size == 0) return null;
     const end_raw = std.math.add(usize, addr, size) catch return null;
@@ -109,6 +121,11 @@ pub fn pageAlignedRange(addr: usize, size: usize, page_size: usize) ?struct { st
 
 pub fn rangesOverlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) bool {
     return a_start < b_end and b_start < a_end;
+}
+
+test "watchpoint_ring untagAarch64Addr" {
+    try std.testing.expectEqual(@as(u64, 0x0000_0072_f178_2800), untagAarch64Addr(0xb400_0072_f178_2800));
+    try std.testing.expectEqual(@as(u64, 0x0000_0072_f178_2800), untagAarch64Addr(0x0000_0072_f178_2800));
 }
 
 test "watchpoint EventRing push/pop/wraparound and page range math" {

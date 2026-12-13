@@ -113,6 +113,7 @@ pub extern fn __system_property_get(name: [*:0]const u8, value: [*]u8) callconv(
 
 // ==================== POSIX Signals (Bionic sigaction / libsigchain) ====================
 pub const SIGSEGV: c_int = 11;
+pub const SIGSYS: c_int = 31;
 pub const SA_SIGINFO: c_int = 0x00000004;
 pub const SA_ONSTACK: c_int = 0x08000000;
 

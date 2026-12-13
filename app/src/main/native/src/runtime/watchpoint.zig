@@ -23,6 +23,7 @@ pub const EventRing = ring_core.EventRing;
 pub const pageAlignedRange = ring_core.pageAlignedRange;
 pub const rangesOverlap = ring_core.rangesOverlap;
 pub const extractPcLr = ring_core.extractPcLr;
+pub const untagUserAddr = ring_core.untagUserAddr;
 
 comptime {
     const expected_sigaction_size: usize = if (@sizeOf(usize) == 8) 32 else 16;
@@ -102,7 +103,7 @@ fn rawMprotect(start: usize, len: usize, prot: c_int) void {
 }
 
 fn sigsegvHandler(sig: c_int, info: *const std.os.linux.siginfo_t, uctx: ?*anyopaque) callconv(.c) void {
-    const fault_addr = @intFromPtr(info.fields.sigfault.addr);
+    const fault_addr = untagUserAddr(@intFromPtr(info.fields.sigfault.addr));
 
     for (&g_watches, 0..) |*w, slot_idx| {
         if (!w.active.load(.acquire)) continue;
@@ -123,6 +124,7 @@ fn sigsegvHandler(sig: c_int, info: *const std.os.linux.siginfo_t, uctx: ?*anyop
                 .hit_seq = hit_num,
                 .tid = tid,
                 .watch_addr = w.addr,
+                .watch_size = w.size,
                 .fault_addr = fault_addr,
                 .pc = pc_lr.pc,
                 .lr = pc_lr.lr,
@@ -209,13 +211,14 @@ fn ensureSignalAndDispatcher() WatchError!void {
 }
 
 pub fn addWatch(
-    addr: usize,
+    addr_raw: usize,
     size: usize,
     mode: WatchMode,
     once: bool,
     max_hits: u32,
     cb_ref: c_int,
 ) WatchError!usize {
+    const addr = untagUserAddr(addr_raw);
     if (addr == 0) return error.InvalidAddress;
     if (size == 0 or size > 65536) return error.InvalidSize;
 

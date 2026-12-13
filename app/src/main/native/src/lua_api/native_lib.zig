@@ -60,6 +60,8 @@ pub fn luaopen_native(L: ?*lua.lua_State) callconv(.c) c_int {
     const t_idx = lua.lua_gettop(L);
     lua.lua_pushcfunction(L, l_hook);
     lua.lua_setfield(L, t_idx, "hook");
+    lua.lua_pushcfunction(L, l_spoof_props);
+    lua.lua_setfield(L, t_idx, "spoofProps");
     lua.lua_pushcfunction(L, l_attach);
     lua.lua_setfield(L, t_idx, "attach");
     lua.lua_pushcfunction(L, l_got_hook);
@@ -103,6 +105,7 @@ pub fn luaopen_native(L: ?*lua.lua_State) callconv(.c) c_int {
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "fn", l_fn);
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "hex", log_lib.l_hex);
     attachMethodToMetatable(L, helpers.PTR_MT_NAME, "watch", l_watch);
+    installWatchWriteReadHelpers(L, t_idx);
     attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "hook", l_mod_hook);
     attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "attach", l_mod_attach);
     attachMethodToMetatable(L, helpers.MODULE_MT_NAME, "gotHook", l_mod_got_hook);
@@ -278,7 +281,7 @@ fn isLibcTarget(target_addr: usize) bool {
 // ctx 表布局（存入 LUA_REGISTRYINDEX 防 GC 回收）：
 //   ctx[1] = fake（Lua 回调函数）
 //   ctx[2] = orig（ffi.cast(sig, backup_ptr)）
-//   ctx[3] = sig（签名字符串，供 enable(true) 重新铸造 orig）
+//   ctx[3] = sig（FFI 函数指针 ctype，供 enable(true) 重新铸造 orig）
 //   ctx[4] = ffi（require("ffi") 模块表）
 //   ctx[5] = cdata（ffi.cast(sig, hookProxyWrapper) 回调实体）
 //   ctx[6] = soft_disabled（仅当 unhook_func 不可用时的软旁路标志）
@@ -393,13 +396,13 @@ fn l_hook_unhook(L: ?*lua.lua_State) callconv(.c) c_int {
         return 1;
     }
 
-    if (h.enabled) {
+    if (h.enabled or h.soft_disabled) {
         if (h.slot_idx) |sid| {
             slotSetSoftDisabled(h.is_attach, sid, true);
         }
         if (lsp.unhook_func) |unhook_fn| {
             if (unhook_fn(h.target) != 0) {
-                if (h.slot_idx) |sid| slotSetSoftDisabled(h.is_attach, sid, false);
+                if (h.slot_idx) |sid| slotSetSoftDisabled(h.is_attach, sid, h.soft_disabled);
                 lua.lua_pushboolean(L, 0);
                 return 1;
             }
@@ -480,19 +483,22 @@ fn l_hook_enable(L: ?*lua.lua_State) callconv(.c) c_int {
             lua.lua_pushboolean(L, 1);
             return 1;
         }
-        if (h.slot_idx) |sid| slotSetSoftDisabled(h.is_attach, sid, true);
-        if (lsp.unhook_func) |unhook_fn| {
-            if (unhook_fn(h.target) != 0) {
-                if (h.slot_idx) |sid| slotSetSoftDisabled(h.is_attach, sid, false);
-                lua.lua_pushboolean(L, 0);
-                return 1;
-            }
-            h.enabled = false;
+
+        // Keep the framework hook installed and bypass the Lua callback instead
+        // of physically unhooking it.  LSPosed implementations may report a
+        // non-zero status after restoring the target, which otherwise leaves
+        // HookHandle.enabled stale and makes the next enable() a false quick-path.
+        if (h.slot_idx) |sid| {
+            slotSetSoftDisabled(h.is_attach, sid, true);
+        } else if (!h.is_attach) {
+            setCtxSoftDisabled(L, h.ctx_ref, true);
         } else {
-            if (!h.is_attach) setCtxSoftDisabled(L, h.ctx_ref, true);
-            h.soft_disabled = true;
-            h.enabled = false;
+            // Attach callbacks require their trampoline slot for safe bypass.
+            lua.lua_pushboolean(L, 0);
+            return 1;
         }
+        h.soft_disabled = true;
+        h.enabled = false;
         lua.lua_pushboolean(L, 1);
         return 1;
     }
@@ -747,6 +753,62 @@ fn l_mod_hook(L: ?*lua.lua_State) callconv(.c) c_int {
     return installHook(L, resolved, 3, 4, 5);
 }
 
+/// Native.spoofProps({ ["ro.foo"] = "bar", ... }) -> HookHandle | (nil, err)
+/// Intercepts Bionic __system_property_get in this process only.
+fn pushSpoofPropsError(L: ?*lua.lua_State, message: [*:0]const u8) c_int {
+    lua.lua_settop(L, 0);
+    lua.lua_pushnil(L);
+    lua.lua_pushstring(L, message);
+    return 2;
+}
+
+fn l_spoof_props(L: ?*lua.lua_State) callconv(.c) c_int {
+    if (!lua.lua_istable(L, 1)) {
+        return pushSpoofPropsError(L, "Native.spoofProps expects a table of property-name to string-value pairs");
+    }
+    const map_idx = 1;
+    var count: usize = 0;
+    lua.lua_pushnil(L);
+    while (lua.lua_next(L, map_idx) != 0) {
+        if (lua.lua_type(L, -2) != lua.LUA_TSTRING or lua.lua_type(L, -1) != lua.LUA_TSTRING) {
+            return pushSpoofPropsError(L, "spoofProps keys and values must be strings");
+        }
+        var key_len: usize = 0;
+        var val_len: usize = 0;
+        const key = lua.lua_tolstring(L, -2, &key_len);
+        const val = lua.lua_tolstring(L, -1, &val_len);
+        if (key == null or val == null or key_len == 0 or key_len > 127 or val_len > 91 or
+            std.mem.indexOfScalar(u8, key[0..key_len], 0) != null or
+            std.mem.indexOfScalar(u8, val[0..val_len], 0) != null)
+        {
+            return pushSpoofPropsError(L, "spoofProps requires non-empty property keys <=127 bytes and values <=91 non-NUL bytes");
+        }
+        count += 1;
+        lua.lua_pop(L, 1);
+    }
+    if (count == 0) {
+        return pushSpoofPropsError(L, "spoofProps table must contain at least one property");
+    }
+
+    const target = helpers.resolveSymbolAddress(@as(?[]const u8, "libc.so"), null, "__system_property_get", "__system_property_get") orelse {
+        return pushSpoofPropsError(L, "libc.so::__system_property_get is unavailable");
+    };
+    const factory_src = "return function(map) local ffi=require('ffi'); return function(orig,name,out) local value=map[ffi.string(name)]; if value~=nil then ffi.copy(out,value,#value+1); return #value end; return orig(name,out) end end";
+    if (lua.luaL_loadstring(L, factory_src) != lua.LUA_OK or lua.lua_pcall(L, 0, 1, 0) != lua.LUA_OK) {
+        return pushSpoofPropsError(L, "failed to prepare property spoof callback");
+    }
+    lua.lua_pushvalue(L, map_idx);
+    if (lua.lua_pcall(L, 1, 1, 0) != lua.LUA_OK) {
+        return pushSpoofPropsError(L, "failed to create property spoof callback");
+    }
+    const fake_idx = lua.lua_gettop(L);
+    lua.lua_pushstring(L, "int(const char *, char *)");
+    lua.lua_insert(L, fake_idx);
+    const sig_idx = fake_idx;
+    lua.lua_pushboolean(L, 1);
+    return installHookWithOpts(L, @ptrFromInt(target), sig_idx, fake_idx + 1, fake_idx + 2, true, "__system_property_get");
+}
+
 fn installHook(
     L: ?*lua.lua_State,
     target: *anyopaque,
@@ -790,6 +852,20 @@ fn installHookWithOpts(
         return lua.luaL_error(L, "require('ffi') failed: %s", lua.lua_tolstring(L, -1, null));
     }
     const ffi_idx = lua.lua_gettop(L);
+
+    // Public hook signatures use C prototypes (e.g. "int(int, void *)"),
+    // while ffi.cast needs a function-pointer ctype. Convert once and keep
+    // that ctype in the hook context for both fake and original casts.
+    const sig_factory = "return function(ffi, sig) if sig:find('%(%s*%*') then return ffi.typeof(sig) end; local p = assert(sig:find('%('), 'signature must be a C function prototype'); return ffi.typeof(sig:sub(1, p - 1) .. ' (*)' .. sig:sub(p)) end";
+    if (lua.luaL_loadstring(L, sig_factory) != lua.LUA_OK or lua.lua_pcall(L, 0, 1, 0) != lua.LUA_OK) {
+        return lua.luaL_error(L, "failed to prepare hook signature parser: %s", lua.lua_tolstring(L, -1, null));
+    }
+    lua.lua_pushvalue(L, ffi_idx);
+    lua.lua_pushvalue(L, sig_idx);
+    if (lua.lua_pcall(L, 2, 1, 0) != lua.LUA_OK) {
+        return lua.luaL_error(L, "invalid hook signature: %s", lua.lua_tolstring(L, -1, null));
+    }
+    lua.lua_replace(L, sig_idx);
 
     lua.lua_createtable(L, 6, 0);
     const ctx_idx = lua.lua_gettop(L);
@@ -2460,10 +2536,19 @@ fn l_watch_rearm(L: ?*lua.lua_State) callconv(.c) c_int {
     return 1;
 }
 
+fn l_watch_backend(L: ?*lua.lua_State) callconv(.c) c_int {
+    if (checkWatchHandle(L, 1) == null) {
+        lua.lua_pushnil(L);
+        return 1;
+    }
+    lua.lua_pushstring(L, "pageguard");
+    return 1;
+}
+
 fn ensureWatchMetatable(L: ?*lua.lua_State) void {
     if (lua.luaL_newmetatable(L, WATCH_MT_NAME) != 0) {
         const mt = lua.lua_gettop(L);
-        lua.lua_createtable(L, 0, 8);
+        lua.lua_createtable(L, 0, 9);
         const idx = lua.lua_gettop(L);
         lua.lua_pushcfunction(L, l_watch_unhook);
         lua.lua_setfield(L, idx, "unhook");
@@ -2479,6 +2564,8 @@ fn ensureWatchMetatable(L: ?*lua.lua_State) void {
         lua.lua_setfield(L, idx, "hits");
         lua.lua_pushcfunction(L, l_watch_rearm);
         lua.lua_setfield(L, idx, "rearm");
+        lua.lua_pushcfunction(L, l_watch_backend);
+        lua.lua_setfield(L, idx, "backend");
         lua.lua_setfield(L, mt, "__index");
     }
     lua.lua_pop(L, 1);
@@ -2525,8 +2612,12 @@ fn onWatchDispatchLua(ev: watchpoint.WatchEvent, cb_ref: c_int) void {
     lua.lua_setfield(L, tbl, "tid");
     lua.lua_pushinteger(L, @intCast(ev.hit_seq));
     lua.lua_setfield(L, tbl, "hit");
+    lua.lua_pushinteger(L, @intCast(ev.watch_size));
+    lua.lua_setfield(L, tbl, "size");
     lua.lua_pushlstring(L, ev.mode.name().ptr, ev.mode.name().len);
     lua.lua_setfield(L, tbl, "mode");
+    lua.lua_pushstring(L, "pageguard");
+    lua.lua_setfield(L, tbl, "backend");
 
     if (ev.pc != 0) {
         _ = helpers.pushResolvedAddrTable(L, ev.pc);
@@ -2614,6 +2705,12 @@ fn l_watch(L: ?*lua.lua_State) callconv(.c) c_int {
                 cb_idx = lua.lua_gettop(L);
             } else {
                 lua.lua_pop(L, 1);
+                lua.lua_getfield(L, 2, "onHit");
+                if (lua.lua_isfunction(L, -1)) {
+                    cb_idx = lua.lua_gettop(L);
+                } else {
+                    lua.lua_pop(L, 1);
+                }
             }
 
             if (argc >= 3 and lua.lua_isfunction(L, 3)) {
@@ -2663,4 +2760,101 @@ fn l_watch(L: ?*lua.lua_State) callconv(.c) c_int {
     const label = std.fmt.bufPrint(&lbuf, "watch:0x{x}({s})", .{ addr, mode.name() }) catch "watch";
     helpers.registerSessionResource(L, "native_watch", -1, label);
     return 1;
+}
+
+fn installWatchWriteReadHelpers(L: ?*lua.lua_State, native_tbl_idx: c_int) void {
+    const src =
+        \\return function(Native, ptrMt)
+        \\  local function wrapKpmHandle(kh)
+        \\    return {
+        \\      unhook = function() return kh:unhook() end,
+        \\      remove = function() return kh:unhook() end,
+        \\      enable = function(_, en) return kh:enable(en) end,
+        \\      isEnabled = function() return kh:isEnabled() end,
+        \\      isUnhooked = function() return kh:isUnhooked() end,
+        \\      hits = function() return kh.hits and kh:hits() or 0 end,
+        \\      backend = function() return "kpm" end,
+        \\    }
+        \\  end
+        \\  local function parseArgs(a2, a3, a4)
+        \\    local sz, opts, cb = 4, {}, nil
+        \\    if type(a2) == "number" then
+        \\      sz = a2
+        \\      if type(a3) == "function" then cb = a3
+        \\      elseif type(a3) == "table" then opts = a3; if type(a4) == "function" then cb = a4 end end
+        \\    elseif type(a2) == "function" then
+        \\      cb = a2
+        \\    elseif type(a2) == "table" then
+        \\      opts = a2
+        \\      if opts.size then sz = opts.size end
+        \\      if type(a3) == "function" then cb = a3 elseif type(opts.callback) == "function" then cb = opts.callback end
+        \\    elseif a2 ~= nil then
+        \\      error("usage: Native.watchWrite/Read(addr, [sizeOrOpts], [cb])", 3)
+        \\    end
+        \\    if not cb then
+        \\      if type(opts.callback) == "function" then cb = opts.callback
+        \\      elseif type(opts.onHit) == "function" then cb = opts.onHit end
+        \\    end
+        \\    return sz, opts, cb
+        \\  end
+        \\  local function canTryKpm(addr, sz)
+        \\    if sz ~= 1 and sz ~= 2 and sz ~= 4 and sz ~= 8 then return false, nil end
+        \\    local hex = tostring(Native.ptr(addr))
+        \\    local low = tonumber(hex:sub(-1), 16)
+        \\    if not low or (low % sz) ~= 0 then return false, nil end
+        \\    local ok, K = pcall(require, "Kernel")
+        \\    if not ok or not K or not K.isAvailable or not K.isAvailable() then return false, nil end
+        \\    local d = K.diag and K.diag()
+        \\    local useKpm = d and (d.hwbpMode or 0) ~= 0 and (d.wrpSlots or 0) > 0
+        \\    return useKpm and true or false, K
+        \\  end
+        \\  local function install(mode, addr, a2, a3, a4)
+        \\    local sz, opts, cb = parseArgs(a2, a3, a4)
+        \\    local backend = opts.backend or "auto"
+        \\    if backend ~= "auto" and backend ~= "kpm" and backend ~= "pageguard" then
+        \\      error("invalid watch backend: " .. tostring(backend), 2)
+        \\    end
+        \\    if backend == "kpm" or backend == "auto" then
+        \\      local okK, K = canTryKpm(addr, sz)
+        \\      if not okK then
+        \\        if backend == "kpm" then error("kpm hwbp backend unavailable or unaligned for size=" .. tostring(sz), 2) end
+        \\      else
+        \\        local wrappedCb = cb and function(ev)
+        \\          local out = {
+        \\            addr = ev.addr, faultAddr = ev.addr, pc = ev.pc, lr = ev.lr,
+        \\            size = sz, tid = ev.tid, hit = ev.hits or 1, mode = mode,
+        \\            backend = "kpm", insn = ev.pc and Native.disasm and Native.disasm(ev.pc, { count = 1 }) or nil,
+        \\            resolved = ev.pc and Native.resolve and Native.resolve(ev.pc) or nil,
+        \\          }
+        \\          cb(out)
+        \\        end or nil
+        \\        local h, err = K.watchHw(addr, {
+        \\          mode = mode, size = sz, tid = opts.tid, once = opts.once,
+        \\          allThreads = opts.allThreads, setRegs = opts.setRegs,
+        \\        }, wrappedCb)
+        \\        if h then return wrapKpmHandle(h) end
+        \\        if backend == "kpm" then error(tostring(err or "Kernel.watchHw failed"), 2) end
+        \\      end
+        \\    end
+        \\    return Native.watch(addr, {
+        \\      mode = mode, size = sz, once = opts.once, maxHits = opts.maxHits,
+        \\    }, cb)
+        \\  end
+        \\  Native.watchWrite = function(addr, a2, a3, a4) return install("w", addr, a2, a3, a4) end
+        \\  Native.watchRead = function(addr, a2, a3, a4) return install("r", addr, a2, a3, a4) end
+        \\  if ptrMt and type(ptrMt.__index) == "table" then
+        \\    ptrMt.__index.watchWrite = Native.watchWrite
+        \\    ptrMt.__index.watchRead = Native.watchRead
+        \\  end
+        \\end
+    ;
+    const base_top = lua.lua_gettop(L);
+    defer lua.lua_settop(L, base_top);
+    if (lua.luaL_loadstring(L, src) == lua.LUA_OK and lua.lua_pcall(L, 0, 1, 0) == lua.LUA_OK) {
+        lua.lua_pushvalue(L, native_tbl_idx);
+        _ = lua.luaL_getmetatable(L, helpers.PTR_MT_NAME);
+        if (lua.lua_pcall(L, 2, 0, 0) != lua.LUA_OK) {
+            lua.lua_pop(L, 1);
+        }
+    }
 }

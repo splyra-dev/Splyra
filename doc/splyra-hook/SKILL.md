@@ -255,7 +255,8 @@ print(Native.disasm(addr, { count = 20, stopAtRet = true }))      -- 纯 Zig ARM
 local slots = Native.jniList("String")                           -- JNINativeInterface 槽位（name/addr/index）
 local jaddr = Native.jniAddr("FindClass")                        -- JNI 函数指针
 local jh = Native.hookJni("FindClass", { onEnter = function(a) Log.i("FindClass:", a:cstr(1)) end })
-local wh = Native.watch(targetPtr, { size = 4, mode = "w", once = true }, function(ev) print(ev.pc, ev.insn) end)
+local wh = Native.watchWrite(targetPtr, { size = 4, backend = "auto", once = true }, function(ev) print(ev.backend, ev.pc, ev.insn) end) -- 无 KPM 时自动降级 pageguard
+local sy = require("Syscall"); sy.hidePath("frida_probe") -- 免 Root / 非 KPM 用 seccomp-bpf+SIGSYS 拦内联 svc #0
 
 > `Native.watch` 需要真正的指针地址。用 LuaJIT 内置 `ffi` 分配内存时，
 > `Native.ptr(buf)` 对 cdata 数组会报 `invalid pointer/address`，需先
@@ -270,6 +271,18 @@ h:count(); h:unhook()
 
 > Protobuf 的 bytes 字段会尝试识别 UTF-8 文本或严格递归的嵌套消息；`decodeRaw` 的 `asMap=true` 可返回去重键表。
 > `dumpModule` 写文件一定要写到**应用私有目录**（`/data/data/<pkg>/files/`），`/data/local/tmp` 属于沙箱外会报 `failed to open file`。
+
+### 当前进程 Android 属性伪装
+
+`Native.spoofProps({ ["ro.build.version.release"] = "99" })` 会 Hook `libc.so::__system_property_get`，返回标准 `HookHandle`，可用 `:unhook()` 或 `Splyra.reset()` 清理。它是当前注入进程内的 Bionic 读取视图，不会修改系统属性，也不覆盖 `__system_property_read_callback`、Java 缓存或直接读取 mmap prop_area 的实现；每次属性读取都会进入 Hook 回调，避免在高频场景无差别启用。
+
+```lua
+local h = Native.spoofProps({
+    ["ro.build.version.release"] = "99",
+    ["ro.product.model"] = "Demo Device",
+})
+-- h:unhook() 恢复原始读取
+```
 
 ### Flutter / Dart AOT（Blutter）Hook
 
@@ -684,3 +697,6 @@ sleep 8
 > `Dex must remain unloaded before session/cache`，但确认没调用过 Dex。这说明启动时执行了旧脚本并加载了 DexKit。
 > 用 `adb logcat -d | grep -ci dexkit` 验证——正常应为 `0`，非 0 就是有残留脚本。
 > **只清 `/data/local/tmp` 是不够的**，RemoteFile 里的脚本优先级更高，很容易漏。
+
+
+> `Kernel.watchHw(..., { allThreads = true })` 返回句柄可检查 `allThreadsComplete` 与 `threadsSkipped`。部分内核因缺少安全获取/释放 task 引用的 API 会跳过存量线程并记录 WARN；新线程继承路径仍生效。

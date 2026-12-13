@@ -32,6 +32,7 @@ const CMD_MEM_READ: usize = 16;
 const CMD_MEM_WRITE: usize = 17;
 const CMD_HWBP_ADD: usize = 18;
 const CMD_HWBP_DEL: usize = 19;
+const CMD_HWBP_ATTACH_TID: usize = 27;
 const CMD_RULE_SET_ENABLED: usize = 20;
 const CMD_DIAG: usize = 21;
 const CMD_FD_HIDE_ADD: usize = 22;
@@ -76,6 +77,7 @@ const HW_TYPE_W: u32 = 2;
 const HW_TYPE_RW: u32 = 3;
 const HW_TYPE_X: u32 = 4;
 const HW_FLAG_ONCE: u32 = 1 << 0;
+const HW_FLAG_ALL_THREADS: u32 = 1 << 2;
 const HW_FLAG_SET_REG: u32 = 1 << 1;
 const HW_MAX_REG_OPS: usize = 4;
 const HW_REG_SP: i32 = 31;
@@ -163,6 +165,11 @@ pub const HwbpRegOp = extern struct {
     val: u64 = 0,
 };
 
+pub const HwbpAttachTidReq = extern struct {
+    rule_id: u32 = 0,
+    tid: i32 = 0,
+};
+
 pub const HwbpReq = extern struct {
     addr: u64 = 0,
     bp_type: u32 = 0,
@@ -209,6 +216,7 @@ comptime {
     if (@sizeOf(RingStats) != 16) @compileError("RingStats ABI size mismatch");
     if (@sizeOf(MemReq) != 32) @compileError("MemReq ABI size mismatch");
     if (@sizeOf(HwbpReq) != 96) @compileError("HwbpReq ABI size mismatch");
+    if (@sizeOf(HwbpAttachTidReq) != 8) @compileError("HwbpAttachTidReq ABI size mismatch");
     if (@sizeOf(UnameReq) != 336) @compileError("UnameReq ABI size mismatch");
     if (@sizeOf(DiagInfo) != 2120) @compileError("DiagInfo ABI size mismatch");
     if (@offsetOf(KernelEvent, "args") != 40) @compileError("KernelEvent args offset mismatch");
@@ -3679,6 +3687,53 @@ fn parseHwModeStr(s: []const u8) ?u32 {
     return null;
 }
 
+fn attachExistingThreadGroup(L: ?*lua.lua_State, rule_id: u32, skipped_out: *usize) ?[*:0]const u8 {
+    const flags = std.os.linux.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true };
+    const path: [*:0]const u8 = "/proc/self/task";
+    const rc = std.os.linux.openat(std.os.linux.AT.FDCWD, path, flags, 0);
+    if (std.os.linux.errno(rc) != .SUCCESS) return "allThreads could not enumerate /proc/self/task";
+    const fd: i32 = @intCast(rc);
+    defer _ = std.os.linux.close(fd);
+
+    var buf: [8192]u8 align(@alignOf(std.os.linux.dirent64)) = undefined;
+    while (true) {
+        const nread = std.os.linux.getdents64(fd, &buf, buf.len);
+        const derr = std.os.linux.errno(nread);
+        if (derr == .INTR) continue;
+        if (derr != .SUCCESS) return "allThreads failed while reading /proc/self/task";
+        if (nread == 0) break;
+        var pos: usize = 0;
+        while (pos < nread) {
+            const ent: *const std.os.linux.dirent64 = @ptrCast(@alignCast(&buf[pos]));
+            if (ent.reclen == 0 or pos + ent.reclen > nread) return "invalid /proc/self/task directory entry";
+            const name = std.mem.sliceTo(&ent.name, 0);
+            if (name.len > 0) {
+                if (std.fmt.parseInt(i32, name, 10)) |tid| {
+                    var attach: HwbpAttachTidReq = .{ .rule_id = rule_id, .tid = tid };
+                    switch (callBridgePrctlRaw(CMD_HWBP_ATTACH_TID, @intFromPtr(&attach), 0)) {
+                        .ok => {},
+                        .err => |msg| {
+                            // A thread can exit after getdents; ESRCH is benign and KPM
+                            // reports it as success/no-op. Some kernels expose get_pid_task
+                            // but not a usable put_task_struct, so cross-thread registration
+                            // is unsupported there. Keep the supported bindings and report
+                            // the partial coverage rather than rolling the rule back.
+                            if (std.mem.eql(u8, std.mem.span(msg), "OPNOTSUPP")) {
+                                skipped_out.* += 1;
+                            } else {
+                                return msg;
+                            }
+                        },
+                    }
+                } else |_| {}
+            }
+            pos += ent.reclen;
+        }
+    }
+    _ = L;
+    return null;
+}
+
 /// Kernel.watchHw(addr, [opts], [cb]) -> handle | (nil, err)
 fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
     const addr = helpers.checkAddr(L, 1) orelse {
@@ -3755,6 +3810,10 @@ fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
         if (lua.lua_toboolean(L, -1) != 0) {
             req.flags |= HW_FLAG_ONCE;
         }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, 2, "allThreads");
+        if (lua.lua_toboolean(L, -1) != 0) req.flags |= HW_FLAG_ALL_THREADS;
         lua.lua_pop(L, 1);
 
         lua.lua_getfield(L, 2, "setRegs");
@@ -3865,6 +3924,13 @@ fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_replace(L, cb_slot);
     }
 
+    if ((req.flags & HW_FLAG_ALL_THREADS) != 0 and req.tid != 0) {
+        lua.lua_pop(L, 1);
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "allThreads cannot be combined with an explicit tid");
+        return 2;
+    }
+
     if (req.bp_type == HW_TYPE_X and req.bp_len != 4) {
         lua.lua_pop(L, 1);
         lua.lua_pushnil(L);
@@ -3881,6 +3947,19 @@ fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
     switch (callBridgePrctlRaw(CMD_HWBP_ADD, @intFromPtr(&req), 0)) {
         .ok => |rid_raw| {
             const rid: u32 = @intCast(rid_raw);
+            var skipped_threads: usize = 0;
+            if ((req.flags & HW_FLAG_ALL_THREADS) != 0) {
+                if (attachExistingThreadGroup(L, rid, &skipped_threads)) |err_msg| {
+                    _ = callBridgePrctlRaw(CMD_HWBP_DEL, rid, 0);
+                    lua.lua_pop(L, 1);
+                    lua.lua_pushnil(L);
+                    lua.lua_pushstring(L, err_msg);
+                    return 2;
+                }
+                if (skipped_threads > 0) {
+                    log.w(TAG, "watchHw allThreads partially attached: {d} existing thread(s) unsupported by this kernel", .{skipped_threads});
+                }
+            }
             if (has_cb) {
                 if (!registerCallbackRef(L, rid, cb_slot)) {
                     _ = callBridgePrctlRaw(CMD_HWBP_DEL, rid, 0);
@@ -3892,8 +3971,14 @@ fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
             }
             lua.lua_pop(L, 1);
 
-            lua.lua_createtable(L, 0, 11);
+            lua.lua_createtable(L, 0, 13);
             const h = lua.lua_gettop(L);
+            if ((req.flags & HW_FLAG_ALL_THREADS) != 0) {
+                lua.lua_pushboolean(L, if (skipped_threads == 0) 1 else 0);
+                lua.lua_setfield(L, h, "allThreadsComplete");
+                lua.lua_pushinteger(L, @intCast(skipped_threads));
+                lua.lua_setfield(L, h, "threadsSkipped");
+            }
             lua.lua_pushinteger(L, @intCast(rid));
             lua.lua_setfield(L, h, "ruleId");
             _ = helpers.pushPtr(L, addr);

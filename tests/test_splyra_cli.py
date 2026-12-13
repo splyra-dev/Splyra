@@ -56,6 +56,47 @@ class SplyraCliTests(unittest.TestCase):
     def setUp(self):
         splyra.reset_runtime_caches()
 
+    def test_all_threads_attachment_is_limited_to_watch_hw(self):
+        source = (pathlib.Path(__file__).resolve().parents[1] / "app/src/main/native/src/lua_api/kernel_lib.zig").read_text(encoding="utf-8")
+        syscall_start = source.index("fn l_hook_syscall(")
+        syscall_end = source.index("fn l_trace_net(", syscall_start)
+        watch_start = source.index("fn l_watch_hw(")
+        list_start = source.index("fn l_list_rules(")
+        syscall_impl = source[syscall_start:syscall_end]
+        watch_impl = source[watch_start:list_start]
+
+        self.assertNotIn("attachExistingThreadGroup", syscall_impl)
+        self.assertIn("if ((req.flags & HW_FLAG_ALL_THREADS) != 0)", watch_impl)
+        self.assertIn("attachExistingThreadGroup(L, rid, &skipped_threads)", watch_impl)
+        self.assertIn("CMD_HWBP_ATTACH_TID", source)
+        self.assertIn("allThreads cannot be combined with an explicit tid", watch_impl)
+        self.assertIn('std.mem.eql(u8, std.mem.span(msg), "OPNOTSUPP")', source)
+        self.assertIn('"allThreadsComplete"', watch_impl)
+        self.assertIn('"threadsSkipped"', watch_impl)
+
+    def test_native_hook_normalizes_c_prototype_to_ffi_function_pointer(self):
+        source = (pathlib.Path(__file__).resolve().parents[1] / "app/src/main/native/src/lua_api/native_lib.zig").read_text(encoding="utf-8")
+        self.assertIn("local p = assert(sig:find('%(')", source)
+        self.assertIn("' (*)' .. sig:sub(p)", source)
+        self.assertIn("lua.lua_replace(L, sig_idx)", source)
+
+    def test_native_hook_enable_uses_reversible_soft_disable(self):
+        source = (pathlib.Path(__file__).resolve().parents[1] / "app/src/main/native/src/lua_api/native_lib.zig").read_text(encoding="utf-8")
+        start = source.index("fn l_hook_enable(")
+        end = source.index("fn l_hook_is_enabled(", start)
+        enable_impl = source[start:end]
+        disable_branch = enable_impl[:enable_impl.index("// want == true")]
+        self.assertIn("slotSetSoftDisabled(h.is_attach, sid, true)", disable_branch)
+        self.assertIn("setCtxSoftDisabled(L, h.ctx_ref, true)", disable_branch)
+        self.assertNotIn("unhook_fn(h.target)", disable_branch)
+        unhook_start = source.index("fn l_hook_unhook(")
+        unhook_end = source.index("fn l_hook_enable(", unhook_start)
+        unhook_impl = source[unhook_start:unhook_end]
+        self.assertIn("if (h.enabled or h.soft_disabled)", unhook_impl)
+        self.assertIn("slotSetSoftDisabled(h.is_attach, sid, h.soft_disabled)", unhook_impl)
+        self.assertIn("h.soft_disabled = true", disable_branch)
+        self.assertIn("h.enabled = false", disable_branch)
+
     def test_rejects_shell_injection_packages(self):
         for bad in ("foo; rm -rf /", "$(id)", "com.app && ls", "pkg with space", "../etc/passwd"):
             with self.subTest(bad=bad):

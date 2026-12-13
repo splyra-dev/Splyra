@@ -233,6 +233,8 @@ Native.attach("libc.so", "strcmp", {
 Native.gotHook("libtarget.so", "strlen", sig, fake)   -- 只改 .got
 Native.hooks()                                        -- 枚举活跃 hook
 Native.resolve(addr)                                  -- 地址反查模块/符号
+local props = Native.spoofProps({ ["ro.build.version.release"] = "99" })
+-- 仅拦截当前进程 Bionic __system_property_get；props:unhook() 恢复
 ```
 
 ## Ptr
@@ -473,6 +475,10 @@ local wh = Native.watch(dataPtr, { size = 4, mode = "w" }, function(ev)
     print(string.format("hit#%d pc=%s (%s)", ev.hit, tostring(ev.pc), ev.insn or ""))
 end)
 wh:hits(); wh:unhook()
+local ww = Native.watchWrite(dataPtr, { size = 4, backend = "auto" }, cb) -- 优先 KPM watchHw，不可用自动降级 pageguard
+local Syscall = require("Syscall")                 -- 免 Root/非 KPM seccomp-bpf + SIGSYS 拦内联 svc #0
+local sh = Syscall.hook("openat", function(ctx) if (ctx:argStr(1) or ""):find("frida") then return -2 end return ctx:proceed() end)
+Syscall.hidePath("magisk"); Syscall.raw(56, -100, "/data/local/tmp/ok", 0, 0)
 
 -- ffi 分配的可写内存：用 cast 转指针，直接 Native.ptr(buf) 会报 invalid pointer/address
 local ffi = require("ffi")

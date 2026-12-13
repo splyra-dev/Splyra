@@ -24,6 +24,7 @@ const protobuf_lib = @import("lua_api/protobuf_lib.zig");
 const fs_lib = @import("lua_api/fs_lib.zig");
 const bundle_lib = @import("lua_api/bundle_lib.zig");
 const kernel_lib = @import("lua_api/kernel_lib.zig");
+const syscall_lib = @import("lua_api/syscall_lib.zig");
 const memory_lib = @import("lua_api/memory_lib.zig");
 const repl_server = @import("repl/server.zig");
 const memory = @import("memory/mod.zig");
@@ -67,6 +68,7 @@ fn initEngineLocked(
     fs_lib.register(L);
     bundle_lib.register(L);
     kernel_lib.register(L);
+    syscall_lib.register(L);
     plugin_loader.setRuntimeMode(plugin_loader.RUNTIME_INJECT);
     plugin_loader.register(L);
     if (enable_repl) {
@@ -780,6 +782,7 @@ fn initSandboxLocked(plugin_dir: []const u8, native_lib_dir: []const u8) ?*lua.l
     fs_lib.register(L);
     bundle_lib.register(L);
     kernel_lib.register(L);
+    syscall_lib.register(L);
     plugin_loader.register(L);
     return L;
 }
@@ -1305,6 +1308,7 @@ test {
     _ = @import("runtime/module_registry.zig");
     _ = @import("runtime/lua_engine.zig");
     _ = @import("runtime/plugin_loader.zig");
+    _ = @import("runtime/seccomp_syscall.zig");
     _ = @import("runtime/bundle.zig");
     _ = @import("lua_api/bundle_lib.zig");
     _ = @import("repl/eval.zig");
