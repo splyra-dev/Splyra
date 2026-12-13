@@ -7,9 +7,10 @@ import android.util.Base64
 import android.util.Log
 import com.kulipai.splyra.app.App
 import com.kulipai.splyra.project.DeploymentRepository
-import com.kulipai.splyra.runtime.HostSandboxRunner
 import com.kulipai.splyra.runtime.HostSandboxNative
+import com.kulipai.splyra.runtime.HostSandboxRunner
 import com.kulipai.splyra.runtime.PluginManager
+import com.kulipai.splyra.runtime.SandboxEvalResult
 import com.topjohnwu.superuser.Shell
 import io.github.libxposed.service.HotReloadResult
 import io.github.libxposed.service.XposedService
@@ -20,9 +21,11 @@ import java.io.FileOutputStream
 import android.system.Os
 import android.system.OsConstants
 import java.util.Collections
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.runBlocking
 
 class CliReceiver : BroadcastReceiver() {
@@ -43,6 +46,20 @@ class CliReceiver : BroadcastReceiver() {
                 !name.contains('/') &&
                 !name.contains('\\') &&
                 VALID_REMOTE_NAME.matches(name)
+        }
+
+        internal fun formatSandboxEvalOutput(res: SandboxEvalResult): String {
+            if (!res.ok) {
+                return res.error.ifBlank { "Sandbox operation failed" }
+            }
+            val outLines = ArrayList<String>(res.logs.size + 1)
+            for (line in res.logs) {
+                if (line.msg.isNotBlank()) outLines.add(line.msg)
+            }
+            if (res.output.isNotBlank()) {
+                outLines.add(res.output)
+            }
+            return if (outLines.isEmpty()) "OK" else outLines.joinToString("\n")
         }
     }
 
@@ -219,56 +236,57 @@ class CliReceiver : BroadcastReceiver() {
             pending.finish()
             return
         }
-        val waiter = CountDownLatch(1)
-        val responseCode = java.util.concurrent.atomic.AtomicInteger(1)
-        val responseText = java.util.concurrent.atomic.AtomicReference("Sandbox operation failed")
-        Thread {
+        val appContext = context.applicationContext
+        val responseCode = AtomicInteger(1)
+        val responseText = AtomicReference("Sandbox operation failed")
+        Thread({
+            val worker = Thread({
+                try {
+                    when (operation) {
+                        "eval" -> {
+                            val res = runBlocking { HostSandboxRunner.evalDetailed(appContext, source) }
+                            responseCode.set(if (res.ok) 0 else 1)
+                            val payload = formatSandboxEvalOutput(res)
+                            responseText.set("B64:" + Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+                        }
+                        "reset" -> {
+                            runBlocking { HostSandboxRunner.reset(appContext) }
+                            responseCode.set(0)
+                            responseText.set("B64:" + Base64.encodeToString("Sandbox reset".toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+                        }
+                        "status" -> {
+                            check(PluginManager.ensureSandboxReady(appContext)) { "Host Sandbox initialization failed" }
+                            val plugins = HostSandboxNative.nativeListPluginsJson()
+                            responseCode.set(0)
+                            responseText.set("B64:" + Base64.encodeToString(plugins.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+                        }
+                        else -> error("Unknown sandbox operation: $operation")
+                    }
+                } catch (t: Throwable) {
+                    responseCode.set(1)
+                    val error = "ERROR: ${t.message ?: t.javaClass.simpleName}"
+                    responseText.set("B64:" + Base64.encodeToString(error.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+                }
+            }, "SplyraSandboxCliWorker").apply { isDaemon = true }
+            worker.start()
             try {
-                val ok = when (operation) {
-                    "eval" -> runBlocking { HostSandboxRunner.eval(context.applicationContext, source) }
-                    "reset" -> {
-                        runBlocking { HostSandboxRunner.reset(context.applicationContext) }
-                        true
-                    }
-                    "status" -> {
-                        check(PluginManager.ensureSandboxReady(context.applicationContext)) { "Host Sandbox initialization failed" }
-                        val plugins = HostSandboxNative.nativeListPluginsJson()
-                        responseCode.set(0)
-                        responseText.set("B64:" + Base64.encodeToString(plugins.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
-                        return@Thread
-                    }
-                    else -> error("Unknown sandbox operation: $operation")
-                }
-                val result = HostSandboxRunner.state.value
-                responseCode.set(if (ok) 0 else 1)
-                val output = if (ok) {
-                    if (operation == "reset") "Sandbox reset" else result.lines.lastOrNull { it.tag == "=" }?.msg.orEmpty().ifBlank { "OK" }
+                worker.join(55_000L)
+                if (worker.isAlive) {
+                    worker.interrupt()
+                    pending.resultCode = 2
+                    pending.resultData = "B64:" + Base64.encodeToString("ERROR: Sandbox operation timed out".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
                 } else {
-                    result.lastError.ifBlank { "Sandbox operation failed" }
+                    pending.resultCode = responseCode.get()
+                    pending.resultData = responseText.get()
                 }
-                responseText.set("B64:" + Base64.encodeToString(output.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
-            } catch (t: Throwable) {
-                responseCode.set(1)
-                val error = "ERROR: ${t.message ?: t.javaClass.simpleName}"
-                responseText.set("B64:" + Base64.encodeToString(error.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                pending.resultCode = 2
+                pending.resultData = "B64:" + Base64.encodeToString("ERROR: Sandbox operation interrupted".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
             } finally {
-                waiter.countDown()
+                pending.finish()
             }
-        }.apply { name = "SplyraSandboxCli"; isDaemon = true }.start()
-        val completed = try {
-            waiter.await(55, TimeUnit.SECONDS)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
-        }
-        if (!completed) {
-            pending.resultCode = 2
-            pending.resultData = "B64:" + Base64.encodeToString("ERROR: Sandbox operation timed out".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        } else {
-            pending.resultCode = responseCode.get()
-            pending.resultData = responseText.get()
-        }
-        pending.finish()
+        }, "SplyraSandboxCliSupervisor").apply { isDaemon = true }.start()
     }
 
     private fun handleScriptAction(receiverContext: Context, service: XposedService, intent: Intent) {

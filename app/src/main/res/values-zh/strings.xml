@@ -569,6 +569,10 @@
     <string name="editor_sandbox_empty">暂无输出，点击运行或在下方输入 Lua 代码。</string>
     <string name="editor_sandbox_eval_hint">输入 Lua 表达式…</string>
     <string name="editor_sandbox_eval_send">执行</string>
+    <string name="editor_sandbox_expand">展开控制台</string>
+    <string name="editor_sandbox_collapse">恢复控制台</string>
+    <string name="editor_sandbox_history_prev">上一条命令</string>
+    <string name="editor_sandbox_history_next">下一条命令</string>
     <string name="editor_sandbox_run_ok">沙箱脚本执行完成</string>
     <string name="editor_sandbox_run_fail">沙箱执行失败：%1$s</string>
     <string name="editor_sandbox_reset_ok">沙箱运行时已重置</string>

@@ -567,8 +567,12 @@
     <string name="editor_sandbox_close">Close</string>
     <string name="editor_sandbox_running">Running…</string>
     <string name="editor_sandbox_empty">No output yet. Tap Run or enter Lua code below.</string>
-    <string name="editor_sandbox_eval_hint">Lua REPL expression…</string>
+    <string name="editor_sandbox_eval_hint">lua expression…</string>
     <string name="editor_sandbox_eval_send">Eval</string>
+    <string name="editor_sandbox_expand">Expand console</string>
+    <string name="editor_sandbox_collapse">Restore console</string>
+    <string name="editor_sandbox_history_prev">Previous command</string>
+    <string name="editor_sandbox_history_next">Next command</string>
     <string name="editor_sandbox_run_ok">Sandbox script finished</string>
     <string name="editor_sandbox_run_fail">Sandbox error: %1$s</string>
     <string name="editor_sandbox_reset_ok">Sandbox runtime reset</string>

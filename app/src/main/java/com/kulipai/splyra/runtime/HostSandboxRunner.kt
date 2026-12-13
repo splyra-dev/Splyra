@@ -28,6 +28,13 @@ data class SandboxConsoleState(
     val lastError: String = "",
 )
 
+data class SandboxEvalResult(
+    val ok: Boolean,
+    val output: String = "",
+    val logs: List<SandboxLogLine> = emptyList(),
+    val error: String = "",
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 object HostSandboxRunner {
     private val sandboxDispatcher = Dispatchers.IO.limitedParallelism(1)
@@ -50,34 +57,38 @@ object HostSandboxRunner {
         }
     }
 
-    private fun drainRingLogsLocked() {
-        val raw = runCatching { HostSandboxNative.nativePollSandboxLogs(lastLogSeq) }.getOrNull() ?: return
-        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+    private fun drainRingLogsLocked(): List<SandboxLogLine> {
+        val raw = runCatching { HostSandboxNative.nativePollSandboxLogs(lastLogSeq) }.getOrNull() ?: return emptyList()
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
         val newLast = obj.optLong("lastSeq", lastLogSeq)
         val arr = obj.optJSONArray("lines")
-        if (arr != null && arr.length() > 0) {
-            val batch = ArrayList<SandboxLogLine>(arr.length())
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                batch.add(
-                    SandboxLogLine(
-                        seq = item.optLong("seq", 0L),
-                        level = item.optString("level", "I"),
-                        tag = item.optString("tag", "Splyra"),
-                        msg = item.optString("msg", ""),
-                    ),
-                )
-            }
-            if (batch.isNotEmpty()) {
-                _state.update { cur ->
-                    val combined = (cur.lines + batch).takeLast(MAX_CONSOLE_LINES)
-                    cur.copy(lines = combined)
+        val batch = if (arr != null && arr.length() > 0) {
+            ArrayList<SandboxLogLine>(arr.length()).apply {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    add(
+                        SandboxLogLine(
+                            seq = item.optLong("seq", 0L),
+                            level = item.optString("level", "I"),
+                            tag = item.optString("tag", "Splyra"),
+                            msg = item.optString("msg", ""),
+                        ),
+                    )
                 }
+            }
+        } else {
+            emptyList()
+        }
+        if (batch.isNotEmpty()) {
+            _state.update { cur ->
+                val combined = (cur.lines + batch).takeLast(MAX_CONSOLE_LINES)
+                cur.copy(lines = combined)
             }
         }
         if (newLast > lastLogSeq) {
             lastLogSeq = newLast
         }
+        return batch
     }
 
     private fun tryEnsureSelfKpmTokenLocked(context: Context) {
@@ -125,33 +136,38 @@ object HostSandboxRunner {
         }
     }
 
-    suspend fun eval(context: Context, code: String): Boolean {
+    suspend fun eval(context: Context, code: String): Boolean = evalDetailed(context, code).ok
+
+    suspend fun evalDetailed(context: Context, code: String): SandboxEvalResult {
         val trimmed = code.trim()
-        if (trimmed.isEmpty()) return true
+        if (trimmed.isEmpty()) return SandboxEvalResult(ok = true)
         appendSyntheticLine("D", ">", trimmed)
         _state.update { it.copy(running = true, lastError = "") }
         return withContext(sandboxDispatcher) {
             try {
                 check(PluginManager.ensureSandboxReady(context)) { "Failed to initialize Host Sandbox" }
                 tryEnsureSelfKpmTokenLocked(context)
-                val raw = HostSandboxNative.nativeEvalSandbox(trimmed)
                 drainRingLogsLocked()
+                val raw = HostSandboxNative.nativeEvalSandbox(trimmed)
+                val emittedLogs = drainRingLogsLocked()
                 val obj = runCatching { JSONObject(raw) }.getOrNull()
                 val ok = obj?.optBoolean("ok", false) ?: false
                 val out = obj?.optString("output", "").orEmpty()
                 val err = obj?.optString("error", "").orEmpty()
                 if (ok) {
                     if (out.isNotEmpty()) appendSyntheticLine("I", "=", out)
+                    SandboxEvalResult(ok = true, output = out, logs = emittedLogs)
                 } else {
                     val errText = err.ifEmpty { "eval error" }
                     appendSyntheticLine("E", "REPL", errText)
                     _state.update { it.copy(lastError = errText) }
+                    SandboxEvalResult(ok = false, output = out, logs = emittedLogs, error = errText)
                 }
-                ok
             } catch (t: Throwable) {
                 val msg = t.message ?: t.javaClass.simpleName
                 appendSyntheticLine("E", "REPL", msg)
-                false
+                _state.update { it.copy(lastError = msg) }
+                SandboxEvalResult(ok = false, error = msg)
             } finally {
                 _state.update { it.copy(running = false) }
             }

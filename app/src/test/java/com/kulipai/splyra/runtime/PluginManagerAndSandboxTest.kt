@@ -1,5 +1,6 @@
 package com.kulipai.splyra.runtime
 
+import com.kulipai.splyra.cli.CliReceiver
 import com.kulipai.splyra.project.ProjectMode
 import com.kulipai.splyra.project.ProjectTemplate
 import org.junit.Assert.assertEquals
@@ -59,5 +60,41 @@ class PluginManagerAndSandboxTest {
         )
         assertFalse(fallback.installed)
         assertFalse(fallback.available)
+    }
+
+    @Test
+    fun formatSandboxEvalOutput_handlesLogsOnlyReturnAndError() {
+        assertEquals(
+            "42",
+            CliReceiver.formatSandboxEvalOutput(SandboxEvalResult(ok = true, output = "42")),
+        )
+        assertEquals(
+            "EMU_IMPORT_PASS",
+            CliReceiver.formatSandboxEvalOutput(
+                SandboxEvalResult(
+                    ok = true,
+                    output = "",
+                    logs = listOf(SandboxLogLine(seq = 1L, level = "I", tag = "Splyra", msg = "EMU_IMPORT_PASS")),
+                ),
+            ),
+        )
+        assertEquals(
+            "line1\nreturned",
+            CliReceiver.formatSandboxEvalOutput(
+                SandboxEvalResult(
+                    ok = true,
+                    output = "returned",
+                    logs = listOf(SandboxLogLine(seq = 2L, level = "I", tag = "Splyra", msg = "line1")),
+                ),
+            ),
+        )
+        assertEquals(
+            "OK",
+            CliReceiver.formatSandboxEvalOutput(SandboxEvalResult(ok = true)),
+        )
+        assertEquals(
+            "boom",
+            CliReceiver.formatSandboxEvalOutput(SandboxEvalResult(ok = false, error = "boom")),
+        )
     }
 }
