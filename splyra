@@ -463,6 +463,15 @@ def _resolve_official_plugin(name):
     return None
 
 
+def _decode_b64_payload(text):
+    if text.startswith("B64:"):
+        try:
+            return base64.b64decode(text[4:], validate=True).decode("utf-8")
+        except (ValueError, UnicodeError):
+            abort_cli("Invalid Splyra IPC response encoding")
+    return text
+
+
 def _decode_splyra_broadcast(action, extra_pairs=None, timeout=60.0):
     extras = ["--receiver-foreground", "-a", action, "-n", RECEIVER]
     for k, v in (extra_pairs or []):
@@ -472,14 +481,51 @@ def _decode_splyra_broadcast(action, extra_pairs=None, timeout=60.0):
     match = re.search(r'data="((?:[^"\\]|\\.)*)"', raw, re.DOTALL)
     response = match.group(1) if match else raw
     response = response.replace('\\n', '\n').replace('\\"', '"').replace('\\\\', '\\')
-    if response.startswith("B64:"):
-        try:
-            response = base64.b64decode(response[4:], validate=True).decode("utf-8")
-        except (ValueError, UnicodeError):
-            abort_cli("Invalid Splyra IPC response encoding")
+    response = _decode_b64_payload(response)
     result_match = re.search(r"result=(\d+)", raw)
-    ok = result_match is not None and result_match.group(1) == "0"
+    ok = result_match is not None and result_match.group(1) == "0" and match is not None
     return ok, response, match is not None
+
+
+def _call_kpm_provider(op, extra_pairs=None, timeout=60.0):
+    args = [
+        "content", "call",
+        "--uri", f"content://{MODULE_PKG}.cli",
+        "--method", "kpm",
+        "--arg", str(op),
+    ]
+    for k, v in (extra_pairs or []):
+        if str(k) == "op":
+            continue
+        args.extend(["--extra", f"{k}:s:{v}"])
+
+    out, err = adb_shell_argv(*args, check=False, timeout=timeout + 5)
+    raw = "\n".join(part for part in (out, err) if part).strip()
+
+    if re.search(r"Result:\s*null\b", raw) or "Unknown method" in raw:
+        b_pairs = [("op", str(op))]
+        for k, v in (extra_pairs or []):
+            ks = str(k)
+            if ks == "op":
+                continue
+            if ks == "code_b64":
+                b_pairs.append(("code", base64.b64decode(str(v)).decode("utf-8")))
+            else:
+                b_pairs.append((ks, str(v)))
+        return _decode_splyra_broadcast("com.kulipai.splyra.ACTION_KPM", b_pairs, timeout=timeout)
+
+    code_m = re.search(r"\bcode=(-?\d+)", raw)
+    data_m = re.search(r"\bdata=(B64:[A-Za-z0-9+/=]+)", raw)
+    if code_m is not None and data_m is not None:
+        return code_m.group(1) == "0", _decode_b64_payload(data_m.group(1)), True
+
+    if "Bundle[" in raw:
+        data_raw_m = re.search(r"\bdata=([^,\}\]]+)", raw)
+        payload = data_raw_m.group(1).strip() if data_raw_m else raw
+        ok = code_m is not None and code_m.group(1) == "0" and data_raw_m is not None
+        return ok, payload, data_raw_m is not None
+
+    return False, raw, False
 
 
 def list_remote_scripts():
@@ -3218,6 +3264,204 @@ def cmd_plugin(args):
         return
 
 
+def _resolve_installed_package(raw_pkg):
+    """Resolve an installed package purely via PackageManager/pm without requiring LSPosed scope."""
+    raw = str(raw_pkg or "").strip()
+    if not raw or not SAFE_QUERY_RE.match(raw):
+        abort_cli(f"非法包名或匹配词: {raw_pkg!r}（仅允许字母、数字、点、下划线、连字符）")
+    if raw in _PKG_RESOLVE_CACHE:
+        return _PKG_RESOLVE_CACHE[raw]
+    if FULL_PKG_RE.match(raw):
+        _PKG_RESOLVE_CACHE[raw] = raw
+        return raw
+    candidates = get_installed_packages()
+    matches = match_package_candidates(raw, candidates)
+    if len(matches) == 1:
+        matched = matches[0]
+        _PKG_RESOLVE_CACHE[raw] = matched
+        log_info(f"包名自动匹配 (已安装应用): {raw} -> {matched}")
+        return matched
+    if len(matches) > 1:
+        preview = "\n    ".join(matches[:15])
+        extra = f"\n    ... (共 {len(matches)} 个匹配)" if len(matches) > 15 else ""
+        abort_cli(f"包名 '{raw}' 在已安装应用中匹配到多个候选，请提供更精确的后缀或完整包名:\n    {preview}{extra}")
+    abort_cli(f"未在已安装应用中匹配到包名: {raw}（请传入完整包名如 com.example.app）")
+
+
+def _abort_kpm_broadcast(response, matched, json_mode=False, op=None, fallback="KPM IPC 请求失败"):
+    msg = response or fallback
+    if not matched:
+        hint = "（若 Splyra App 处于停止状态，请先打开一次 Splyra App）"
+        if hint not in msg:
+            msg = f"{msg} {hint}".strip()
+    if json_mode:
+        emit_json({"ok": False, "operation": op, "error": msg}, exit_code=1)
+    abort_cli(msg)
+
+
+def _read_kpm_lua_source(args, is_run=False):
+    file_arg = getattr(args, "file", None) or getattr(args, "script", None)
+    pos_code = getattr(args, "code", None)
+    if is_run and not file_arg and pos_code:
+        file_arg = pos_code
+        pos_code = None
+
+    if file_arg:
+        if not os.path.isfile(file_arg):
+            abort_cli(f"KPM Lua 脚本文件不存在: {file_arg}")
+        try:
+            with open(file_arg, "r", encoding="utf-8") as source_file:
+                code = source_file.read()
+        except (OSError, UnicodeError) as exc:
+            abort_cli(f"无法读取 KPM Lua 文件: {exc}")
+    else:
+        code = pos_code
+
+    if code is None or code.strip() == "":
+        abort_cli("请提供要执行的 Lua 代码或脚本文件 (-f / -s)")
+    return code
+
+
+def cmd_kpm(args):
+    """Pure-KPM zero-injection control via Host Proxy Session."""
+    sub = args.kpm_command
+    json_mode = bool(getattr(args, "json", False))
+    if json_mode:
+        set_json_mode(True)
+    timeout = float(getattr(args, "timeout", 60.0))
+    ensure_device()
+
+    if sub == "status":
+        ok, response, matched = _call_kpm_provider("status", timeout=timeout)
+        if not ok:
+            _abort_kpm_broadcast(response, matched, json_mode=json_mode, op="status", fallback="查询 KPM Proxy 状态失败")
+        try:
+            payload = json.loads(response)
+        except json.JSONDecodeError:
+            abort_cli(f"设备返回了非 JSON 状态: {response}")
+        if json_mode:
+            emit_json(payload)
+            return
+        print(
+            f"Root      : {'yes' if payload.get('rootAvailable') else 'no'}\n"
+            f"KPM       : {'loaded' if payload.get('kpmLoaded') else 'not-loaded'}"
+            + (f" v{payload.get('kpmVersion')} (kpver={payload.get('kpver')})" if payload.get("kpmVersion") else "")
+            + f"\nProxyOps  : {'supported' if payload.get('proxySupported') else 'unsupported (requires v0.9.0+)'}\n"
+            f"Controller: uid={payload.get('controllerUid')} pid={payload.get('controllerPid')}"
+        )
+        sess = payload.get("activeSession")
+        if isinstance(sess, dict):
+            print(f"Target    : {sess.get('package')} (uid={sess.get('uid')}, pid={sess.get('pid')})")
+        else:
+            print("Target    : (none)")
+        if payload.get("error"):
+            print(f"Detail    : {payload.get('error')}")
+        return
+
+    if sub == "attach":
+        if not getattr(args, "package", None):
+            abort_cli("attach 需要通过 -p <pkg> 指定目标包名")
+        pkg = _resolve_installed_package(args.package)
+        pairs = [("package", pkg)]
+        if getattr(args, "launch", False):
+            pairs.append(("launch", "1"))
+        ok, response, matched = _call_kpm_provider("attach", pairs, timeout=timeout)
+        if not ok:
+            _abort_kpm_broadcast(response, matched, json_mode=json_mode, op="attach", fallback=f"KPM attach 失败: {pkg}")
+        try:
+            payload = json.loads(response)
+        except json.JSONDecodeError:
+            abort_cli(f"设备端返回异常响应: {response}")
+        if json_mode:
+            emit_json(payload)
+            return
+        log_success(
+            f"Pure-KPM 已附着: {payload.get('package', pkg)} "
+            f"(uid={payload.get('uid')}, pid={payload.get('pid')})"
+        )
+        return
+
+    if sub in ("eval", "run"):
+        if not getattr(args, "package", None):
+            abort_cli(f"{sub} 需要通过 -p <pkg> 指定目标包名")
+        pkg = _resolve_installed_package(args.package)
+        is_run = (sub == "run")
+        code = _read_kpm_lua_source(args, is_run=is_run)
+        launch = (not getattr(args, "no_launch", False)) if is_run else bool(getattr(args, "launch", False))
+        reset = bool(getattr(args, "reset", False))
+
+        pairs = [("package", pkg)]
+        if launch:
+            pairs.append(("launch", "1"))
+        if reset:
+            pairs.append(("reset", "1"))
+
+        stage_remote = None
+        tmp_local = None
+        try:
+            code_bytes = code.encode("utf-8")
+            if len(code_bytes) <= 16 * 1024:
+                pairs.append(("code_b64", base64.b64encode(code_bytes).decode("ascii")))
+            else:
+                fd, tmp_local = tempfile.mkstemp(prefix="splyra_kpm_", suffix=".lua")
+                with os.fdopen(fd, "wb") as tf:
+                    tf.write(code_bytes)
+                stage_dir = f"/sdcard/Android/media/{MODULE_PKG}"
+                stage_remote = f"{stage_dir}/.kpm_stage_{os.getpid()}_{int(time.time() * 1000)}.lua"
+                adb_shell_argv("mkdir", "-p", stage_dir, check=False)
+                out, err = adb_cmd("push", tmp_local, stage_remote)
+                if out is None:
+                    abort_cli(f"ADB 推送 KPM 临时脚本失败: {err}")
+                pairs.append(("stage_path", stage_remote))
+
+            ok, response, matched = _call_kpm_provider("eval", pairs, timeout=timeout)
+        finally:
+            if stage_remote:
+                adb_shell_argv("rm", "-f", stage_remote, check=False)
+            if tmp_local and os.path.exists(tmp_local):
+                try:
+                    os.unlink(tmp_local)
+                except OSError:
+                    pass
+
+        if json_mode:
+            msg = response
+            if not ok and not matched:
+                msg = f"{response} （若 Splyra App 处于停止状态，请先打开一次 Splyra App）".strip()
+            emit_json(
+                {
+                    "ok": ok,
+                    "operation": sub,
+                    "package": pkg,
+                    "result": response if ok else None,
+                    "error": None if ok else msg,
+                },
+                exit_code=0 if ok else 1,
+            )
+            return
+        if ok:
+            print(response)
+        else:
+            _abort_kpm_broadcast(response, matched, json_mode=False, op=sub, fallback="KPM eval 失败")
+        return
+
+    if sub == "detach":
+        pkg = _resolve_installed_package(args.package) if getattr(args, "package", None) else None
+        pairs = [("package", pkg)] if pkg else []
+        ok, response, matched = _call_kpm_provider("detach", pairs, timeout=timeout)
+        if not ok:
+            _abort_kpm_broadcast(response, matched, json_mode=json_mode, op="detach", fallback="KPM detach 失败")
+        try:
+            payload = json.loads(response)
+        except json.JSONDecodeError:
+            abort_cli(f"设备端返回异常响应: {response}")
+        if json_mode:
+            emit_json(payload)
+            return
+        log_success(payload.get("message") or "已解除 Pure-KPM 会话")
+        return
+
+
 def cmd_eval(args):
     """单次向目标进程发送一段 Lua 代码或本地文件立即执行"""
     port = args.port
@@ -5483,6 +5727,11 @@ def main():
   splyra sandbox eval -f emu_smoke.lua  在宿主 Host Sandbox 中执行 Lua（可调用 Emu 插件）
   splyra sandbox status          初始化宿主沙箱并列出插件加载状态
   splyra sandbox reset           软重置宿主沙箱 Lua state
+  splyra kpm status              检查无注入 Pure-KPM 代理模式与内核桥接状态
+  splyra kpm attach -p com.xxx --launch  创建代理会话并绑定目标应用 (免 LSPosed/免注入)
+  splyra kpm eval -p com.xxx "return Kernel.module('libc.so'):symbol('open')"
+  splyra kpm run -p com.xxx -s script.lua
+  splyra kpm detach -p com.xxx   撤销代理会话与内核规则
   splyra repl -p 0x9            进入按包隔离的交互式 Lua 终端 (@splyra_ipc_<pkg>)
   splyra logs list [-p 0x9]     查看/管理持久化在手机端的历史会话日志文件 (show/pull/clean)
   splyra info                   查看框架信息、API 版本、作用域与运行中进程
@@ -5703,6 +5952,38 @@ def main():
     p_plugin_remove.add_argument("--timeout", type=float, default=15.0, help="IPC 超时秒数")
     p_plugin_remove.add_argument("--json", action="store_true", help="输出 JSON")
 
+    p_kpm = subparsers.add_parser("kpm", help="无注入 Pure-KPM 代理模式 (免 LSPosed 作用域 / 免目标 .so 注入)")
+    kpm_sub = p_kpm.add_subparsers(dest="kpm_command", required=True)
+    p_kpm_status = kpm_sub.add_parser("status", help="查看 KPM Proxy 支持状态与当前附着目标")
+    p_kpm_status.add_argument("--timeout", type=float, default=15.0, help="IPC 超时秒数")
+    p_kpm_status.add_argument("--json", action="store_true", help="输出 JSON")
+    p_kpm_attach = kpm_sub.add_parser("attach", help="签发 KPM 代理 Token 并绑定目标包")
+    p_kpm_attach.add_argument("-p", "--package", required=True, help="目标应用包名或片段")
+    p_kpm_attach.add_argument("--launch", action="store_true", help="若目标进程未运行则自动拉起")
+    p_kpm_attach.add_argument("--timeout", type=float, default=20.0, help="IPC 超时秒数")
+    p_kpm_attach.add_argument("--json", action="store_true", help="输出 JSON")
+    p_kpm_eval = kpm_sub.add_parser("eval", help="在当前 KPM Proxy 会话中执行 Lua 代码或文件")
+    p_kpm_eval.add_argument("code", nargs="?", help="Lua 代码字符串")
+    p_kpm_eval.add_argument("-p", "--package", required=True, help="目标应用包名或片段")
+    p_kpm_eval.add_argument("-f", "--file", help="本地 Lua 脚本路径（支持大脚本自动临时推送）")
+    p_kpm_eval.add_argument("--launch", action="store_true", help="若目标进程未运行则先拉起")
+    p_kpm_eval.add_argument("--reset", action="store_true", help="执行前先软重置 Sandbox 状态（保留 Proxy 会话）")
+    p_kpm_eval.add_argument("--timeout", type=float, default=60.0, help="IPC 超时秒数")
+    p_kpm_eval.add_argument("--json", action="store_true", help="输出 JSON")
+    p_kpm_run = kpm_sub.add_parser("run", help="通过 Pure-KPM 代理模式运行本地 Lua 脚本文件（默认自动拉起目标）")
+    p_kpm_run.add_argument("code", nargs="?", help="本地 Lua 脚本路径")
+    p_kpm_run.add_argument("-p", "--package", required=True, help="目标应用包名或片段")
+    p_kpm_run.add_argument("-s", "-l", "--script", dest="script", help="本地 Lua 脚本路径")
+    p_kpm_run.add_argument("-f", "--file", help="本地 Lua 脚本路径")
+    p_kpm_run.add_argument("--no-launch", action="store_true", help="不自动拉起目标应用（仅附着已运行进程）")
+    p_kpm_run.add_argument("--reset", action="store_true", help="执行前先软重置 Sandbox 状态（保留 Proxy 会话）")
+    p_kpm_run.add_argument("--timeout", type=float, default=60.0, help="IPC 超时秒数")
+    p_kpm_run.add_argument("--json", action="store_true", help="输出 JSON")
+    p_kpm_detach = kpm_sub.add_parser("detach", help="撤销 KPM 代理会话与对应内核规则")
+    p_kpm_detach.add_argument("-p", "--package", default=None, help="目标应用包名（不传则撤销当前会话）")
+    p_kpm_detach.add_argument("--timeout", type=float, default=15.0, help="IPC 超时秒数")
+    p_kpm_detach.add_argument("--json", action="store_true", help="输出 JSON")
+
     p_repl = subparsers.add_parser("repl", help="进入类似 Frida 的交互式 Lua 终端")
     p_repl.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名或片段 (自动匹配并拉起)")
     p_repl.add_argument("-s", "-l", "--script", "--lua", default=argparse.SUPPRESS, help="进入 REPL 前先推送 Lua/.luac 脚本")
@@ -5759,7 +6040,7 @@ def main():
         cmd_uninstall(args)
         return
 
-    if args.subcommand in ("info", "reload", "scope", "push", "scripts", "log", "logs", "run", "eval", "repl", "watch", "sandbox", "plugin") or args.top_eval or args.package or args.script or getattr(args, "project", None):
+    if args.subcommand in ("info", "reload", "scope", "push", "scripts", "log", "logs", "run", "eval", "repl", "watch", "sandbox", "plugin", "kpm") or args.top_eval or args.package or args.script or getattr(args, "project", None):
         ensure_device()
 
     if args.subcommand == "info":
@@ -5786,6 +6067,8 @@ def main():
         cmd_sandbox(args)
     elif args.subcommand == "plugin":
         cmd_plugin(args)
+    elif args.subcommand == "kpm":
+        cmd_kpm(args)
     elif args.subcommand == "repl":
         cmd_repl(args)
     elif args.subcommand == "watch":

@@ -21,6 +21,9 @@ object KpmNative {
     external fun nativeAdminGrant(uid: Int): String?
 
     @JvmStatic
+    external fun nativeAdminGrantProxy(controllerUid: Int, targetUid: Int, controllerTgid: Int): String?
+
+    @JvmStatic
     external fun nativeAdminRevoke(uid: Int): Boolean
 
     @JvmStatic

@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
+import android.os.Bundle
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
@@ -139,6 +140,49 @@ class CliBridgeProvider : ContentProvider() {
     override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int {
         checkCaller()
         return 0
+    }
+
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        checkCaller()
+        if (method != "kpm") return null
+        val appCtx = context?.applicationContext ?: return Bundle().apply {
+            putInt("code", 1)
+            putString("data", KpmCliDispatcher.encodeB64("ERROR: Provider context unavailable"))
+        }
+        val op = arg?.trim()?.takeIf { it.isNotEmpty() } ?: extras?.getString("op")?.trim()
+        val pkg = extras?.getString("package")
+        val code = extras?.getString("code")
+        val codeB64 = extras?.getString("code_b64")
+        val stagePath = extras?.getString("stage_path")
+        val launch = isTruthyExtra(extras, "launch")
+        val reset = isTruthyExtra(extras, "reset")
+
+        val ident = Binder.clearCallingIdentity()
+        val (rc, payload) = try {
+            KpmCliDispatcher.execute(
+                appContext = appCtx,
+                operation = op,
+                pkg = pkg,
+                code = code,
+                codeB64 = codeB64,
+                stagePath = stagePath,
+                launch = launch,
+                reset = reset,
+            )
+        } finally {
+            Binder.restoreCallingIdentity(ident)
+        }
+        return Bundle().apply {
+            putInt("code", rc)
+            putString("data", KpmCliDispatcher.encodeB64(payload))
+        }
+    }
+
+    private fun isTruthyExtra(extras: Bundle?, key: String): Boolean {
+        if (extras == null || !extras.containsKey(key)) return false
+        val strVal = extras.getString(key)
+        if (strVal != null) return strVal == "1" || strVal.equals("true", ignoreCase = true)
+        return extras.getBoolean(key, false)
     }
 
     override fun update(

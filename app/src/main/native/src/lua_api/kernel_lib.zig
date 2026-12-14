@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const lua = @import("../head/luajit.zig");
+const jni = @import("../head/jni.zig");
 const bionic = @import("../head/bionic.zig");
 const log = @import("../libs/log.zig");
 const sync = @import("../core/sync.zig");
@@ -44,6 +45,7 @@ const CMD_ADMIN_STATUS: usize = 0x100;
 const CMD_ADMIN_GRANT: usize = 0x101;
 const CMD_ADMIN_REVOKE: usize = 0x102;
 const CMD_ADMIN_CLEAR_ALL: usize = 0x103;
+const CMD_ADMIN_GRANT_PROXY: usize = 0x104;
 
 const RULE_PERSIST_UID: usize = 1;
 const POLICY_ENABLE_BIT: usize = 0x100;
@@ -100,6 +102,15 @@ const DIAG_FLAG_FACCESSAT2: u32 = 1 << 5;
 const DIAG_FLAG_STATX: u32 = 1 << 6;
 const DIAG_FLAG_INOTIFY: u32 = 1 << 7;
 const DIAG_FLAG_UNAME: u32 = 1 << 8;
+const DIAG_FLAG_PROXY_OPS: u32 = 1 << 9;
+
+pub const ProxyGrantReq = extern struct {
+    controller_uid: u32 = 0,
+    target_uid: u32 = 0,
+    controller_tgid: i32 = 0,
+    flags: u32 = 0,
+    token: u64 = 0,
+};
 
 const KERNEL_SCAN_MAX_LIMIT: usize = 1024;
 
@@ -210,6 +221,7 @@ pub const DiagInfo = extern struct {
 };
 
 comptime {
+    if (@sizeOf(ProxyGrantReq) != 24) @compileError("ProxyGrantReq ABI size mismatch");
     if (@sizeOf(ScRuleReq) != 96) @compileError("ScRuleReq ABI size mismatch");
     if (@sizeOf(ScRuleReqV2) != 152) @compileError("ScRuleReqV2 ABI size mismatch");
     if (@sizeOf(KernelEvent) != 384) @compileError("KernelEvent ABI size mismatch");
@@ -682,12 +694,369 @@ pub fn adminGrant(target_uid: u32, out_buf: []u8) ?[]const u8 {
     return callAdminPrctl(CMD_ADMIN_GRANT, @as(usize, target_uid), 0, out_buf);
 }
 
+pub fn adminGrantProxy(controller_uid: u32, target_uid: u32, controller_tgid: i32, out_buf: []u8) ?[]const u8 {
+    if (controller_uid == 0 or target_uid == 0 or controller_tgid < 0) return null;
+    var req = ProxyGrantReq{
+        .controller_uid = controller_uid,
+        .target_uid = target_uid,
+        .controller_tgid = controller_tgid,
+        .flags = 0,
+        .token = 0,
+    };
+    return callAdminPrctl(CMD_ADMIN_GRANT_PROXY, 0, @intFromPtr(&req), out_buf);
+}
+
 pub fn adminRevoke(target_uid: u32) bool {
     return callAdminPrctl(CMD_ADMIN_REVOKE, @as(usize, target_uid), 0, null) != null;
 }
 
 pub fn adminClearAll() bool {
     return callAdminPrctl(CMD_ADMIN_CLEAR_ALL, 0, 0, null) != null;
+}
+
+// ==================== Host RootService JNI Bridge & Default Target Context ====================
+
+var g_host_bridge_lock: sync.SpinLock = .{};
+var g_host_vm: [*c]jni.JavaVM = null;
+var g_kpm_ctrl_cls: jni.jclass = null;
+var g_mid_find_pids: jni.jmethodID = null;
+var g_mid_read_maps: jni.jmethodID = null;
+var g_mid_list_tids: jni.jmethodID = null;
+
+var g_target_lock: sync.SpinLock = .{};
+var g_target_pkg_buf: [192]u8 = @splat(0);
+var g_target_pkg_len: usize = 0;
+var g_target_uid: u32 = 0;
+var g_target_pid: i32 = 0;
+
+fn clearJniException(env: [*c]jni.JNIEnv) void {
+    if (env == null) return;
+    if (env.*.*.ExceptionCheck) |exc_check| {
+        if (exc_check(env) != 0) {
+            if (env.*.*.ExceptionClear) |exc_clear| exc_clear(env);
+        }
+    }
+}
+
+pub fn initHostJniBridge(vm: [*c]jni.JavaVM, env: [*c]jni.JNIEnv, is_host_app: bool) void {
+    if (vm == null or env == null) return;
+    const find_class = env.*.*.FindClass orelse return;
+    const new_global_ref = env.*.*.NewGlobalRef orelse return;
+    const get_static_method = env.*.*.GetStaticMethodID orelse return;
+
+    const local_cls = find_class(env, "com/kulipai/splyra/runtime/KpmBridgeController");
+    if (local_cls == null) {
+        clearJniException(env);
+        if (is_host_app) log.w(TAG, "initHostJniBridge: KpmBridgeController class not found", .{});
+        return;
+    }
+    defer if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, local_cls);
+
+    const mid_find = get_static_method(env, local_cls, "nativeBridgeFindPids", "(Ljava/lang/String;I)[I");
+    if (mid_find == null) {
+        clearJniException(env);
+        if (is_host_app) log.w(TAG, "initHostJniBridge: nativeBridgeFindPids method not found", .{});
+        return;
+    }
+    const mid_maps = get_static_method(env, local_cls, "nativeBridgeReadProcMaps", "(I)Ljava/lang/String;");
+    if (mid_maps == null) {
+        clearJniException(env);
+        if (is_host_app) log.w(TAG, "initHostJniBridge: nativeBridgeReadProcMaps method not found", .{});
+        return;
+    }
+    const mid_tids = get_static_method(env, local_cls, "nativeBridgeListTids", "(I)[I");
+    if (mid_tids == null) {
+        clearJniException(env);
+        if (is_host_app) log.w(TAG, "initHostJniBridge: nativeBridgeListTids method not found", .{});
+        return;
+    }
+
+    const global_cls = new_global_ref(env, local_cls);
+    if (global_cls == null) {
+        clearJniException(env);
+        if (is_host_app) log.w(TAG, "initHostJniBridge: NewGlobalRef failed", .{});
+        return;
+    }
+
+    g_host_bridge_lock.lock();
+    const old_cls = g_kpm_ctrl_cls;
+    g_host_vm = vm;
+    g_kpm_ctrl_cls = global_cls;
+    g_mid_find_pids = mid_find;
+    g_mid_read_maps = mid_maps;
+    g_mid_list_tids = mid_tids;
+    g_host_bridge_lock.unlock();
+
+    if (old_cls != null) {
+        if (env.*.*.DeleteGlobalRef) |del_gref| del_gref(env, old_cls);
+    }
+}
+
+fn acquireHostBridgeEnv(vm: [*c]jni.JavaVM) ?[*c]jni.JNIEnv {
+    if (vm == null) return null;
+    const get_env = vm.*.*.GetEnv orelse return null;
+    var raw_env: ?*anyopaque = null;
+    if (get_env(vm, &raw_env, jni.JNI_VERSION_1_6) == jni.JNI_OK and raw_env != null) {
+        return @as([*c]jni.JNIEnv, @ptrCast(@alignCast(raw_env.?)));
+    }
+    const attach = vm.*.*.AttachCurrentThreadAsDaemon orelse return null;
+    var attached: [*c]jni.JNIEnv = null;
+    if (attach(vm, &attached, null) == jni.JNI_OK and attached != null) {
+        return attached;
+    }
+    return null;
+}
+
+fn copyIntArrayFromJni(allocator: std.mem.Allocator, env: [*c]jni.JNIEnv, arr_obj: jni.jobject) ?[]i32 {
+    if (arr_obj == null) return null;
+    defer if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, arr_obj);
+    const get_len = env.*.*.GetArrayLength orelse return null;
+    const n_raw = get_len(env, arr_obj);
+    if (n_raw <= 0) {
+        return allocator.alloc(i32, 0) catch null;
+    }
+    const n: usize = @intCast(n_raw);
+    const get_elems = env.*.*.GetIntArrayElements orelse return null;
+    const rel_elems = env.*.*.ReleaseIntArrayElements orelse return null;
+    const elems = get_elems(env, arr_obj, null) orelse return null;
+    defer rel_elems(env, arr_obj, elems, jni.JNI_ABORT);
+
+    const out = allocator.alloc(i32, n) catch return null;
+    for (0..n) |i| {
+        out[i] = @intCast(elems[i]);
+    }
+    return out;
+}
+
+fn bridgeFindPids(allocator: std.mem.Allocator, pkg: []const u8, uid_hint: u32) ?[]i32 {
+    if (pkg.len == 0) return null;
+    g_host_bridge_lock.lock();
+    const vm = g_host_vm;
+    const cls = g_kpm_ctrl_cls;
+    const mid = g_mid_find_pids;
+    g_host_bridge_lock.unlock();
+    if (vm == null or cls == null or mid == null) return null;
+
+    const env = acquireHostBridgeEnv(vm) orelse return null;
+    const new_str = env.*.*.NewStringUTF orelse return null;
+    const call_static = env.*.*.CallStaticObjectMethodA orelse return null;
+
+    const pkg_z = allocator.dupeSentinel(u8, pkg, 0) catch return null;
+    defer allocator.free(pkg_z);
+    const jpkg = new_str(env, pkg_z.ptr);
+    if (jpkg == null) {
+        clearJniException(env);
+        return null;
+    }
+    defer if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, jpkg);
+
+    var jargs = [_]jni.jvalue{
+        .{ .l = jpkg },
+        .{ .i = @bitCast(uid_hint) },
+    };
+    const res_obj = call_static(env, cls, mid, &jargs);
+    if (env.*.*.ExceptionCheck) |exc_check| {
+        if (exc_check(env) != 0) {
+            clearJniException(env);
+            if (res_obj != null) {
+                if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, res_obj);
+            }
+            return null;
+        }
+    }
+    return copyIntArrayFromJni(allocator, env, res_obj);
+}
+
+fn bridgeReadProcMaps(allocator: std.mem.Allocator, pid: i32) ?[]u8 {
+    if (pid <= 0) return null;
+    g_host_bridge_lock.lock();
+    const vm = g_host_vm;
+    const cls = g_kpm_ctrl_cls;
+    const mid = g_mid_read_maps;
+    g_host_bridge_lock.unlock();
+    if (vm == null or cls == null or mid == null) return null;
+
+    const env = acquireHostBridgeEnv(vm) orelse return null;
+    const call_static = env.*.*.CallStaticObjectMethodA orelse return null;
+    const get_utf = env.*.*.GetStringUTFChars orelse return null;
+    const rel_utf = env.*.*.ReleaseStringUTFChars orelse return null;
+
+    var jargs = [_]jni.jvalue{
+        .{ .i = pid },
+    };
+    const jstr = call_static(env, cls, mid, &jargs);
+    if (env.*.*.ExceptionCheck) |exc_check| {
+        if (exc_check(env) != 0) {
+            clearJniException(env);
+            if (jstr != null) {
+                if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, jstr);
+            }
+            return null;
+        }
+    }
+    if (jstr == null) return null;
+    defer if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, jstr);
+
+    const cstr = get_utf(env, jstr, null) orelse return null;
+    defer rel_utf(env, jstr, cstr);
+    const slice = std.mem.span(@as([*:0]const u8, @ptrCast(cstr)));
+    return allocator.dupe(u8, slice) catch null;
+}
+
+fn bridgeListTids(allocator: std.mem.Allocator, pid: i32) ?[]i32 {
+    if (pid <= 0) return null;
+    g_host_bridge_lock.lock();
+    const vm = g_host_vm;
+    const cls = g_kpm_ctrl_cls;
+    const mid = g_mid_list_tids;
+    g_host_bridge_lock.unlock();
+    if (vm == null or cls == null or mid == null) return null;
+
+    const env = acquireHostBridgeEnv(vm) orelse return null;
+    const call_static = env.*.*.CallStaticObjectMethodA orelse return null;
+
+    var jargs = [_]jni.jvalue{
+        .{ .i = pid },
+    };
+    const res_obj = call_static(env, cls, mid, &jargs);
+    if (env.*.*.ExceptionCheck) |exc_check| {
+        if (exc_check(env) != 0) {
+            clearJniException(env);
+            if (res_obj != null) {
+                if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, res_obj);
+            }
+            return null;
+        }
+    }
+    return copyIntArrayFromJni(allocator, env, res_obj);
+}
+
+fn findPidsByPackageDirect(allocator: std.mem.Allocator, pkg: []const u8) ?[]i32 {
+    if (pkg.len == 0) return null;
+    const dir = bionic.opendir("/proc") orelse return null;
+    defer _ = bionic.closedir(dir);
+
+    var exact: std.ArrayList(i32) = .empty;
+    defer exact.deinit(allocator);
+    var subproc: std.ArrayList(i32) = .empty;
+    defer subproc.deinit(allocator);
+
+    while (true) {
+        const ent = bionic.readdir(dir) orelse break;
+        const name = std.mem.sliceTo(&ent.d_name, 0);
+        if (name.len == 0 or name[0] < '0' or name[0] > '9') continue;
+        const pid = std.fmt.parseInt(i32, name, 10) catch continue;
+        if (pid <= 0) continue;
+
+        var pbuf: [64]u8 = @splat(0);
+        const cpath = std.fmt.bufPrint(pbuf[0 .. pbuf.len - 1], "/proc/{d}/cmdline", .{pid}) catch continue;
+        pbuf[cpath.len] = 0;
+        const fd = bionic.open(@ptrCast(pbuf[0..cpath.len :0].ptr), bionic.O_RDONLY, @as(c_int, 0));
+        if (fd < 0) continue;
+        var cmd_buf: [256]u8 = undefined;
+        const nr = bionic.read(fd, &cmd_buf, cmd_buf.len);
+        _ = bionic.close(fd);
+        if (nr <= 0) continue;
+        const raw = cmd_buf[0..@intCast(nr)];
+        const proc_name = std.mem.sliceTo(raw, 0);
+        if (std.mem.eql(u8, proc_name, pkg)) {
+            exact.append(allocator, pid) catch return null;
+        } else if (proc_name.len > pkg.len and std.mem.startsWith(u8, proc_name, pkg) and proc_name[pkg.len] == ':') {
+            subproc.append(allocator, pid) catch return null;
+        }
+    }
+
+    var merged: std.ArrayList(i32) = .empty;
+    errdefer merged.deinit(allocator);
+    std.mem.sort(i32, exact.items, {}, std.sort.asc(i32));
+    std.mem.sort(i32, subproc.items, {}, std.sort.asc(i32));
+    merged.appendSlice(allocator, exact.items) catch return null;
+    merged.appendSlice(allocator, subproc.items) catch return null;
+    return merged.toOwnedSlice(allocator) catch null;
+}
+
+pub fn setTargetContext(pkg: []const u8, uid: u32, pid: i32) void {
+    g_target_lock.lock();
+    defer g_target_lock.unlock();
+    const trimmed = std.mem.trim(u8, pkg, " \t\r\n");
+    const n = @min(trimmed.len, g_target_pkg_buf.len - 1);
+    @memset(&g_target_pkg_buf, 0);
+    if (n > 0) @memcpy(g_target_pkg_buf[0..n], trimmed[0..n]);
+    g_target_pkg_len = n;
+    g_target_uid = uid;
+    g_target_pid = if (pid > 0) pid else 0;
+}
+
+pub fn clearTargetContext() void {
+    g_target_lock.lock();
+    defer g_target_lock.unlock();
+    @memset(&g_target_pkg_buf, 0);
+    g_target_pkg_len = 0;
+    g_target_uid = 0;
+    g_target_pid = 0;
+}
+
+pub fn getDefaultTargetPid() i32 {
+    g_target_lock.lock();
+    defer g_target_lock.unlock();
+    return g_target_pid;
+}
+
+fn snapshotTargetPkg(buf: *[192]u8) struct { pkg: []const u8, uid: u32, pid: i32 } {
+    g_target_lock.lock();
+    defer g_target_lock.unlock();
+    if (g_target_pkg_len > 0) {
+        @memcpy(buf[0..g_target_pkg_len], g_target_pkg_buf[0..g_target_pkg_len]);
+    }
+    return .{
+        .pkg = buf[0..g_target_pkg_len],
+        .uid = g_target_uid,
+        .pid = g_target_pid,
+    };
+}
+
+fn queryPackagePids(allocator: std.mem.Allocator, pkg: []const u8, uid_hint: u32) ?[]i32 {
+    if (bridgeFindPids(allocator, pkg, uid_hint)) |list| return list;
+    return findPidsByPackageDirect(allocator, pkg);
+}
+
+fn resolveEffectivePid(explicit_pid: ?i32) i32 {
+    if (explicit_pid) |p| return p;
+    var buf: [192]u8 = undefined;
+    const snap = snapshotTargetPkg(&buf);
+    if (snap.pid > 0) return snap.pid;
+    if (snap.pkg.len > 0) {
+        const alloc = std.heap.c_allocator;
+        if (queryPackagePids(alloc, snap.pkg, snap.uid)) |pids_slice| {
+            defer alloc.free(pids_slice);
+            if (pids_slice.len > 0 and pids_slice[0] > 0) {
+                g_target_lock.lock();
+                if (g_target_pid == 0 and g_target_pkg_len == snap.pkg.len) {
+                    g_target_pid = pids_slice[0];
+                }
+                g_target_lock.unlock();
+                return pids_slice[0];
+            }
+        }
+    }
+    return 0;
+}
+
+const ParsedOptPid = union(enum) {
+    omitted,
+    explicit: i32,
+    invalid,
+};
+
+fn parseOptTablePid(L: ?*lua.lua_State, idx: c_int) ParsedOptPid {
+    if (!lua.lua_istable(L, idx)) return .omitted;
+    lua.lua_getfield(L, idx, "pid");
+    defer lua.lua_pop(L, 1);
+    if (lua.lua_isnil(L, -1)) return .omitted;
+    if (lua.lua_type(L, -1) != lua.LUA_TNUMBER) return .invalid;
+    const p = lua.lua_tointeger(L, -1);
+    if (p < 0 or p > std.math.maxInt(i32)) return .invalid;
+    return .{ .explicit = @intCast(p) };
 }
 
 const PrctlResult = union(enum) {
@@ -2807,21 +3176,15 @@ fn l_read_mem(L: ?*lua.lua_State) callconv(.c) c_int {
     }
     const len: usize = @intFromFloat(len_num);
 
-    var target_pid: i32 = 0;
-    if (lua.lua_istable(L, 3)) {
-        lua.lua_getfield(L, 3, "pid");
-        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
-            const p = lua.lua_tointeger(L, -1);
-            if (p < 0 or p > std.math.maxInt(i32)) {
-                lua.lua_pop(L, 1);
-                lua.lua_pushnil(L);
-                lua.lua_pushstring(L, "invalid pid");
-                return 2;
-            }
-            target_pid = @intCast(p);
-        }
-        lua.lua_pop(L, 1);
-    }
+    const target_pid: i32 = switch (parseOptTablePid(L, 3)) {
+        .omitted => resolveEffectivePid(null),
+        .explicit => |p| resolveEffectivePid(p),
+        .invalid => {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "invalid pid");
+            return 2;
+        },
+    };
 
     const buf = std.heap.c_allocator.alloc(u8, len) catch {
         lua.lua_pushnil(L);
@@ -2870,22 +3233,17 @@ fn l_write_mem(L: ?*lua.lua_State) callconv(.c) c_int {
         return 2;
     }
 
-    var target_pid: i32 = 0;
+    const target_pid: i32 = switch (parseOptTablePid(L, 3)) {
+        .omitted => resolveEffectivePid(null),
+        .explicit => |p| resolveEffectivePid(p),
+        .invalid => {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "invalid pid");
+            return 2;
+        },
+    };
     var force_cow: bool = true;
     if (lua.lua_istable(L, 3)) {
-        lua.lua_getfield(L, 3, "pid");
-        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
-            const p = lua.lua_tointeger(L, -1);
-            if (p < 0 or p > std.math.maxInt(i32)) {
-                lua.lua_pop(L, 1);
-                lua.lua_pushnil(L);
-                lua.lua_pushstring(L, "invalid pid");
-                return 2;
-            }
-            target_pid = @intCast(p);
-        }
-        lua.lua_pop(L, 1);
-
         lua.lua_getfield(L, 3, "force");
         if (!lua.lua_isnil(L, -1)) {
             force_cow = lua.lua_toboolean(L, -1) != 0;
@@ -2913,19 +3271,14 @@ const StealthPatchOpts = struct {
 };
 
 fn parseStealthPatchOpts(L: ?*lua.lua_State, idx: c_int) ?StealthPatchOpts {
-    var opts = StealthPatchOpts{};
+    var opts = StealthPatchOpts{ .pid = resolveEffectivePid(null) };
     if (!lua.lua_istable(L, idx)) return opts;
 
-    lua.lua_getfield(L, idx, "pid");
-    if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
-        const p = lua.lua_tointeger(L, -1);
-        if (p < 0 or p > std.math.maxInt(i32)) {
-            lua.lua_pop(L, 1);
-            return null;
-        }
-        opts.pid = @intCast(p);
+    switch (parseOptTablePid(L, idx)) {
+        .omitted => {},
+        .explicit => |p| opts.pid = p,
+        .invalid => return null,
     }
-    lua.lua_pop(L, 1);
 
     lua.lua_getfield(L, idx, "force");
     if (!lua.lua_isnil(L, -1)) {
@@ -3332,21 +3685,28 @@ fn readProcMapsFileForPid(allocator: std.mem.Allocator, pid: i32) ![]u8 {
     path_buf[path.len] = 0;
 
     const fd = bionic.open(@ptrCast(path_buf[0..path.len :0].ptr), bionic.O_RDONLY, @as(c_int, 0));
-    if (fd < 0) return error.FileNotFound;
-    defer _ = bionic.close(fd);
+    if (fd >= 0) {
+        defer _ = bionic.close(fd);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
 
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    var tmp: [8192]u8 = undefined;
-    while (out.items.len < 32 * 1024 * 1024) {
-        const n_raw = bionic.read(fd, &tmp, tmp.len);
-        if (n_raw < 0) return error.ReadFailed;
-        if (n_raw == 0) break;
-        const n: usize = @intCast(n_raw);
-        try out.appendSlice(allocator, tmp[0..n]);
+        var tmp: [8192]u8 = undefined;
+        while (out.items.len < 32 * 1024 * 1024) {
+            const n_raw = bionic.read(fd, &tmp, tmp.len);
+            if (n_raw < 0) break;
+            if (n_raw == 0) return try out.toOwnedSlice(allocator);
+            const n: usize = @intCast(n_raw);
+            try out.appendSlice(allocator, tmp[0..n]);
+        }
+        if (pid <= 0) return error.ReadFailed;
     }
-    return try out.toOwnedSlice(allocator);
+
+    if (pid > 0) {
+        if (bridgeReadProcMaps(allocator, pid)) |bridged| {
+            return bridged;
+        }
+    }
+    return error.FileNotFound;
 }
 
 fn isFatalKernelReadErr(msg_ptr: [*:0]const u8) bool {
@@ -3395,7 +3755,15 @@ fn l_scan_mem(L: ?*lua.lua_State) callconv(.c) c_int {
         return 2;
     };
 
-    var target_pid: i32 = 0;
+    const target_pid: i32 = switch (parseOptTablePid(L, opts_idx)) {
+        .omitted => resolveEffectivePid(null),
+        .explicit => |p| resolveEffectivePid(p),
+        .invalid => {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "invalid pid");
+            return 2;
+        },
+    };
     var limit: usize = 64;
     var start_opt: ?u64 = null;
     var end_opt: ?u64 = null;
@@ -3404,19 +3772,6 @@ fn l_scan_mem(L: ?*lua.lua_State) callconv(.c) c_int {
     var perms_filter: ?[]const u8 = null;
 
     if (lua.lua_istable(L, opts_idx)) {
-        lua.lua_getfield(L, opts_idx, "pid");
-        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
-            const p = lua.lua_tointeger(L, -1);
-            if (p < 0 or p > std.math.maxInt(i32)) {
-                lua.lua_pop(L, 1);
-                lua.lua_pushnil(L);
-                lua.lua_pushstring(L, "invalid pid");
-                return 2;
-            }
-            target_pid = @intCast(p);
-        }
-        lua.lua_pop(L, 1);
-
         lua.lua_getfield(L, opts_idx, "limit");
         if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
             const lv = lua.lua_tointeger(L, -1);
@@ -3644,7 +3999,7 @@ fn l_diag(L: ?*lua.lua_State) callconv(.c) c_int {
     lua.lua_pushinteger(L, @intCast(info.log_seq));
     lua.lua_setfield(L, tbl, "logSeq");
 
-    lua.lua_createtable(L, 0, 9);
+    lua.lua_createtable(L, 0, 10);
     const htbl = lua.lua_gettop(L);
     const hook_flags = [_]struct { name: [*:0]const u8, bit: u32 }{
         .{ .name = "exitHook", .bit = DIAG_FLAG_EXIT_HOOK },
@@ -3656,6 +4011,7 @@ fn l_diag(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "statx", .bit = DIAG_FLAG_STATX },
         .{ .name = "inotify", .bit = DIAG_FLAG_INOTIFY },
         .{ .name = "uname", .bit = DIAG_FLAG_UNAME },
+        .{ .name = "proxyOps", .bit = DIAG_FLAG_PROXY_OPS },
     };
     for (hook_flags) |hf| {
         lua.lua_pushboolean(L, if ((info.flags & hf.bit) != 0) 1 else 0);
@@ -3687,7 +4043,68 @@ fn parseHwModeStr(s: []const u8) ?u32 {
     return null;
 }
 
+fn attachTidForRule(rule_id: u32, tid: i32, skipped_out: *usize) ?[*:0]const u8 {
+    var attach: HwbpAttachTidReq = .{ .rule_id = rule_id, .tid = tid };
+    switch (callBridgePrctlRaw(CMD_HWBP_ATTACH_TID, @intFromPtr(&attach), 0)) {
+        .ok => {},
+        .err => |msg| {
+            if (std.mem.eql(u8, std.mem.span(msg), "OPNOTSUPP")) {
+                skipped_out.* += 1;
+            } else {
+                return msg;
+            }
+        },
+    }
+    return null;
+}
+
+fn attachExistingThreadGroupForPid(rule_id: u32, target_pid: i32, skipped_out: *usize, enumerated_out: *usize) ?[*:0]const u8 {
+    if (target_pid > 0) {
+        const alloc = std.heap.c_allocator;
+        if (bridgeListTids(alloc, target_pid)) |tids| {
+            defer alloc.free(tids);
+            if (tids.len == 0) return "allThreads found no thread IDs for target pid";
+            for (tids) |tid| {
+                if (tid <= 0) continue;
+                if (attachTidForRule(rule_id, tid, skipped_out)) |err_msg| return err_msg;
+            }
+            enumerated_out.* = tids.len;
+            return null;
+        }
+    }
+    var path_buf: [64]u8 = @splat(0);
+    const path_slice = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/proc/{d}/task", .{target_pid}) catch return "invalid target pid";
+    path_buf[path_slice.len] = 0;
+    const path: [*:0]const u8 = @ptrCast(path_buf[0..path_slice.len :0].ptr);
+    const dir = bionic.opendir(path) orelse return "allThreads could not enumerate target task threads";
+    defer _ = bionic.closedir(dir);
+
+    const errno_ptr = bionic.__errno();
+    var enumerated: usize = 0;
+    while (true) {
+        errno_ptr.* = 0;
+        const ent = bionic.readdir(dir) orelse {
+            if (errno_ptr.* != 0) return "allThreads failed while reading target task threads";
+            break;
+        };
+        const name = std.mem.sliceTo(&ent.d_name, 0);
+        if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        const tid = std.fmt.parseInt(i32, name, 10) catch continue;
+        enumerated += 1;
+        if (attachTidForRule(rule_id, tid, skipped_out)) |err_msg| return err_msg;
+    }
+    if (enumerated == 0) return "allThreads found no thread IDs in target task directory";
+    enumerated_out.* = enumerated;
+    return null;
+}
+
 fn attachExistingThreadGroup(L: ?*lua.lua_State, rule_id: u32, skipped_out: *usize, enumerated_out: *usize) ?[*:0]const u8 {
+    _ = L;
+    const def_pid = resolveEffectivePid(null);
+    if (def_pid > 0) {
+        return attachExistingThreadGroupForPid(rule_id, def_pid, skipped_out, enumerated_out);
+    }
+
     // Use Bionic's directory stream API instead of calling getdents64 directly.
     // Some Android 4.19 processes can open /proc/self/task but the raw syscall
     // path does not enumerate reliably under their runtime syscall environment.
@@ -3707,23 +4124,10 @@ fn attachExistingThreadGroup(L: ?*lua.lua_State, rule_id: u32, skipped_out: *usi
         if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
         const tid = std.fmt.parseInt(i32, name, 10) catch continue;
         enumerated += 1;
-        var attach: HwbpAttachTidReq = .{ .rule_id = rule_id, .tid = tid };
-        switch (callBridgePrctlRaw(CMD_HWBP_ATTACH_TID, @intFromPtr(&attach), 0)) {
-            .ok => {},
-            .err => |msg| {
-                // A thread may exit between readdir and attach. Unsupported
-                // cross-thread task references are partial coverage, not fatal.
-                if (std.mem.eql(u8, std.mem.span(msg), "OPNOTSUPP")) {
-                    skipped_out.* += 1;
-                } else {
-                    return msg;
-                }
-            },
-        }
+        if (attachTidForRule(rule_id, tid, skipped_out)) |err_msg| return err_msg;
     }
     if (enumerated == 0) return "allThreads found no thread IDs in /proc/self/task";
     enumerated_out.* = enumerated;
-    _ = L;
     return null;
 }
 
@@ -3747,6 +4151,8 @@ fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
     };
 
     var has_cb = false;
+    var explicit_tid = false;
+    var explicit_pid: ?i32 = null;
     lua.lua_pushnil(L); // placeholder slot for callback
     const cb_slot = lua.lua_gettop(L);
 
@@ -3755,6 +4161,16 @@ fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_pushvalue(L, 2);
         lua.lua_replace(L, cb_slot);
     } else if (lua.lua_istable(L, 2)) {
+        switch (parseOptTablePid(L, 2)) {
+            .omitted => {},
+            .explicit => |p| explicit_pid = p,
+            .invalid => {
+                lua.lua_pop(L, 1);
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, "invalid pid");
+                return 2;
+            },
+        }
         lua.lua_getfield(L, 2, "mode");
         if (lua.lua_type(L, -1) == lua.LUA_TSTRING) {
             var mlen: usize = 0;
@@ -3796,6 +4212,7 @@ fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
                 return 2;
             }
             req.tid = @intCast(tid_v);
+            explicit_tid = tid_v > 0;
         }
         lua.lua_pop(L, 1);
 
@@ -3917,11 +4334,16 @@ fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_replace(L, cb_slot);
     }
 
-    if ((req.flags & HW_FLAG_ALL_THREADS) != 0 and req.tid != 0) {
+    if ((req.flags & HW_FLAG_ALL_THREADS) != 0 and explicit_tid) {
         lua.lua_pop(L, 1);
         lua.lua_pushnil(L);
         lua.lua_pushstring(L, "allThreads cannot be combined with an explicit tid");
         return 2;
+    }
+
+    const eff_pid: i32 = if (explicit_pid) |p| p else resolveEffectivePid(null);
+    if (!explicit_tid and eff_pid > 0) {
+        req.tid = eff_pid;
     }
 
     if (req.bp_type == HW_TYPE_X and req.bp_len != 4) {
@@ -3943,7 +4365,14 @@ fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
             var skipped_threads: usize = 0;
             var enumerated_threads: usize = 0;
             if ((req.flags & HW_FLAG_ALL_THREADS) != 0) {
-                if (attachExistingThreadGroup(L, rid, &skipped_threads, &enumerated_threads)) |err_msg| {
+                const attach_err = if (explicit_pid) |p|
+                    (if (p > 0)
+                        attachExistingThreadGroupForPid(rid, p, &skipped_threads, &enumerated_threads)
+                    else
+                        attachExistingThreadGroup(L, rid, &skipped_threads, &enumerated_threads))
+                else
+                    attachExistingThreadGroup(L, rid, &skipped_threads, &enumerated_threads);
+                if (attach_err) |err_msg| {
                     _ = callBridgePrctlRaw(CMD_HWBP_DEL, rid, 0);
                     lua.lua_pop(L, 1);
                     lua.lua_pushnil(L);
@@ -4009,6 +4438,794 @@ fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
     }
 }
 
+fn monotonicNowMs() u64 {
+    var ts: bionic.Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    if (bionic.clock_gettime(bionic.CLOCK_MONOTONIC, &ts) != 0) return 0;
+    const sec: u64 = if (ts.tv_sec > 0) @intCast(ts.tv_sec) else 0;
+    const nsec: u64 = if (ts.tv_nsec > 0) @intCast(ts.tv_nsec) else 0;
+    return sec * 1000 + nsec / 1_000_000;
+}
+
+/// Kernel.target() -> { package, uid, pid, isProxy }
+fn l_target(L: ?*lua.lua_State) callconv(.c) c_int {
+    var pkg_buf: [192]u8 = undefined;
+    const snap = snapshotTargetPkg(&pkg_buf);
+    lua.lua_createtable(L, 0, 4);
+    const tbl = lua.lua_gettop(L);
+    if (snap.pkg.len > 0) {
+        lua.lua_pushlstring(L, snap.pkg.ptr, snap.pkg.len);
+    } else {
+        lua.lua_pushnil(L);
+    }
+    lua.lua_setfield(L, tbl, "package");
+    lua.lua_pushnumber(L, @floatFromInt(snap.uid));
+    lua.lua_setfield(L, tbl, "uid");
+    lua.lua_pushinteger(L, @intCast(snap.pid));
+    lua.lua_setfield(L, tbl, "pid");
+    lua.lua_pushboolean(L, if (snap.pkg.len > 0 and snap.uid > 0) 1 else 0);
+    lua.lua_setfield(L, tbl, "isProxy");
+    return 1;
+}
+
+/// Kernel.setTargetPid(pid) -> boolean, [err]
+fn l_set_target_pid(L: ?*lua.lua_State) callconv(.c) c_int {
+    if (lua.lua_isnoneornil(L, 1)) {
+        g_target_lock.lock();
+        g_target_pid = 0;
+        g_target_lock.unlock();
+        lua.lua_pushboolean(L, 1);
+        return 1;
+    }
+    if (lua.lua_type(L, 1) != lua.LUA_TNUMBER) {
+        lua.lua_pushboolean(L, 0);
+        lua.lua_pushstring(L, "pid must be a non-negative integer or nil");
+        return 2;
+    }
+    const p = lua.lua_tointeger(L, 1);
+    if (p < 0 or p > std.math.maxInt(i32)) {
+        lua.lua_pushboolean(L, 0);
+        lua.lua_pushstring(L, "invalid pid");
+        return 2;
+    }
+    g_target_lock.lock();
+    g_target_pid = @intCast(p);
+    g_target_lock.unlock();
+    lua.lua_pushboolean(L, 1);
+    return 1;
+}
+
+fn findPidsForLuaArg(L: ?*lua.lua_State, pkg_idx: c_int, allocator: std.mem.Allocator) union(enum) {
+    ok: []i32,
+    err: [*:0]const u8,
+} {
+    var snap_buf: [192]u8 = undefined;
+    const snap = snapshotTargetPkg(&snap_buf);
+
+    var req_pkg: []const u8 = "";
+    var uid_hint: u32 = 0;
+    if (lua.lua_type(L, pkg_idx) == lua.LUA_TSTRING) {
+        var len: usize = 0;
+        const ptr = lua.lua_tolstring(L, pkg_idx, &len);
+        if (ptr != null and len > 0) {
+            req_pkg = ptr[0..len];
+            if (snap.pkg.len > 0 and std.mem.eql(u8, snap.pkg, req_pkg)) {
+                uid_hint = snap.uid;
+            }
+        }
+    } else if (snap.pkg.len > 0) {
+        req_pkg = snap.pkg;
+        uid_hint = snap.uid;
+    }
+
+    if (req_pkg.len == 0) {
+        return .{ .err = "package name required (or attach a proxy target first)" };
+    }
+
+    const list = queryPackagePids(allocator, req_pkg, uid_hint) orelse {
+        return .{ .err = "failed to query process PIDs" };
+    };
+    if (list.len > 0 and snap.pkg.len > 0 and std.mem.eql(u8, snap.pkg, req_pkg) and snap.pid == 0) {
+        g_target_lock.lock();
+        if (g_target_pid == 0) g_target_pid = list[0];
+        g_target_lock.unlock();
+    }
+    return .{ .ok = list };
+}
+
+/// Kernel.pids([pkg]) -> integer[] | (nil, err)
+fn l_pids(L: ?*lua.lua_State) callconv(.c) c_int {
+    const alloc = std.heap.c_allocator;
+    switch (findPidsForLuaArg(L, 1, alloc)) {
+        .ok => |list| {
+            defer alloc.free(list);
+            lua.lua_createtable(L, @intCast(list.len), 0);
+            const tbl = lua.lua_gettop(L);
+            for (list, 0..) |pid_v, i| {
+                lua.lua_pushinteger(L, @intCast(pid_v));
+                lua.lua_rawseti(L, tbl, @intCast(i + 1));
+            }
+            return 1;
+        },
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    }
+}
+
+/// Kernel.pid([pkg]) -> integer | nil, [err]
+fn l_pid(L: ?*lua.lua_State) callconv(.c) c_int {
+    const alloc = std.heap.c_allocator;
+    switch (findPidsForLuaArg(L, 1, alloc)) {
+        .ok => |list| {
+            defer alloc.free(list);
+            if (list.len == 0) {
+                lua.lua_pushnil(L);
+                return 1;
+            }
+            lua.lua_pushinteger(L, @intCast(list[0]));
+            return 1;
+        },
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    }
+}
+
+/// Kernel.waitProcess([pkg], [timeoutMs=15000], [intervalMs=100]) -> pid | (nil, err)
+fn l_wait_process(L: ?*lua.lua_State) callconv(.c) c_int {
+    var snap_buf: [192]u8 = undefined;
+    const snap = snapshotTargetPkg(&snap_buf);
+
+    var req_pkg: []const u8 = snap.pkg;
+    var uid_hint: u32 = snap.uid;
+    var timeout_ms: u64 = 15_000;
+    var interval_ms: u64 = 100;
+    var next_arg: c_int = 1;
+
+    if (lua.lua_type(L, 1) == lua.LUA_TSTRING) {
+        var plen: usize = 0;
+        const pptr = lua.lua_tolstring(L, 1, &plen);
+        if (pptr != null and plen > 0) {
+            req_pkg = pptr[0..plen];
+            if (!(snap.pkg.len > 0 and std.mem.eql(u8, snap.pkg, req_pkg))) {
+                uid_hint = 0;
+            }
+        }
+        next_arg = 2;
+    }
+
+    if (lua.lua_istable(L, next_arg)) {
+        lua.lua_getfield(L, next_arg, "timeoutMs");
+        if (lua.lua_isnil(L, -1)) {
+            lua.lua_pop(L, 1);
+            lua.lua_getfield(L, next_arg, "timeout");
+        }
+        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
+            const tv = lua.lua_tointeger(L, -1);
+            if (tv > 0) timeout_ms = @min(@as(u64, @intCast(tv)), 120_000);
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, next_arg, "intervalMs");
+        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
+            const iv = lua.lua_tointeger(L, -1);
+            if (iv > 0) interval_ms = std.math.clamp(@as(u64, @intCast(iv)), 20, 1000);
+        }
+        lua.lua_pop(L, 1);
+    } else {
+        if (lua.lua_type(L, next_arg) == lua.LUA_TNUMBER) {
+            const tv = lua.lua_tointeger(L, next_arg);
+            if (tv > 0) timeout_ms = @min(@as(u64, @intCast(tv)), 120_000);
+        }
+        if (lua.lua_type(L, next_arg + 1) == lua.LUA_TNUMBER) {
+            const iv = lua.lua_tointeger(L, next_arg + 1);
+            if (iv > 0) interval_ms = std.math.clamp(@as(u64, @intCast(iv)), 20, 1000);
+        }
+    }
+
+    if (req_pkg.len == 0) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "package name required for waitProcess");
+        return 2;
+    }
+
+    const alloc = std.heap.c_allocator;
+    const deadline = monotonicNowMs() + timeout_ms;
+    while (true) {
+        if (queryPackagePids(alloc, req_pkg, uid_hint)) |list| {
+            defer alloc.free(list);
+            if (list.len > 0 and list[0] > 0) {
+                if (snap.pkg.len > 0 and std.mem.eql(u8, snap.pkg, req_pkg)) {
+                    g_target_lock.lock();
+                    g_target_pid = list[0];
+                    g_target_lock.unlock();
+                }
+                lua.lua_pushinteger(L, @intCast(list[0]));
+                return 1;
+            }
+        }
+        if (monotonicNowMs() >= deadline) break;
+        sleepMs(interval_ms);
+    }
+    lua.lua_pushnil(L);
+    lua.lua_pushstring(L, "timeout waiting for target process");
+    return 2;
+}
+
+fn resolvePidArg(L: ?*lua.lua_State, idx: c_int) union(enum) {
+    ok: i32,
+    err: [*:0]const u8,
+} {
+    if (lua.lua_isnoneornil(L, idx)) {
+        return .{ .ok = resolveEffectivePid(null) };
+    }
+    if (lua.lua_type(L, idx) == lua.LUA_TNUMBER) {
+        const p = lua.lua_tointeger(L, idx);
+        if (p < 0 or p > std.math.maxInt(i32)) return .{ .err = "invalid pid" };
+        return .{ .ok = @intCast(p) };
+    }
+    if (lua.lua_istable(L, idx)) {
+        return switch (parseOptTablePid(L, idx)) {
+            .omitted => .{ .ok = resolveEffectivePid(null) },
+            .explicit => |p| .{ .ok = p },
+            .invalid => .{ .err = "invalid pid" },
+        };
+    }
+    return .{ .err = "pid must be an integer or opts table" };
+}
+
+/// Kernel.vmas([pid]) -> { start, endAddr, size, perms, offset, path }[] | (nil, err)
+fn l_vmas(L: ?*lua.lua_State) callconv(.c) c_int {
+    const pid: i32 = switch (resolvePidArg(L, 1)) {
+        .ok => |p| p,
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    };
+    const alloc = std.heap.c_allocator;
+    const maps_text = readProcMapsFileForPid(alloc, pid) catch {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "failed to read /proc maps");
+        return 2;
+    };
+    defer alloc.free(maps_text);
+
+    lua.lua_createtable(L, 32, 0);
+    const arr = lua.lua_gettop(L);
+    var out_idx: c_int = 1;
+    var line_it = std.mem.splitScalar(u8, maps_text, '\n');
+    while (line_it.next()) |line| {
+        const m = memory.maps.parseLine(line) orelse continue;
+        lua.lua_createtable(L, 0, 6);
+        const item = lua.lua_gettop(L);
+        _ = helpers.pushPtr(L, m.start);
+        lua.lua_setfield(L, item, "start");
+        _ = helpers.pushPtr(L, m.end);
+        lua.lua_setfield(L, item, "endAddr");
+        lua.lua_pushinteger(L, @intCast(m.length()));
+        lua.lua_setfield(L, item, "size");
+        lua.lua_pushlstring(L, &m.perms, 4);
+        lua.lua_setfield(L, item, "perms");
+        lua.lua_pushinteger(L, @intCast(m.offset));
+        lua.lua_setfield(L, item, "offset");
+        const pslice = m.pathname();
+        lua.lua_pushlstring(L, pslice.ptr, pslice.len);
+        lua.lua_setfield(L, item, "path");
+        lua.lua_rawseti(L, arr, out_idx);
+        out_idx += 1;
+    }
+    return 1;
+}
+
+const RemoteModuleEntry = struct {
+    path: []u8,
+    base: u64,
+    end_addr: u64,
+};
+
+fn collectRemoteModules(allocator: std.mem.Allocator, pid: i32) ![]RemoteModuleEntry {
+    const maps_text = try readProcMapsFileForPid(allocator, pid);
+    defer allocator.free(maps_text);
+
+    var list: std.ArrayList(RemoteModuleEntry) = .empty;
+    errdefer {
+        for (list.items) |it| allocator.free(it.path);
+        list.deinit(allocator);
+    }
+
+    var line_it = std.mem.splitScalar(u8, maps_text, '\n');
+    while (line_it.next()) |line| {
+        const m = memory.maps.parseLine(line) orelse continue;
+        const pslice = m.pathname();
+        if (pslice.len == 0 or pslice[0] != '/') continue;
+        const start_u64: u64 = @intCast(m.start);
+        const end_u64: u64 = @intCast(m.end);
+        if (start_u64 < 0x1000 or end_u64 <= start_u64) continue;
+
+        var updated = false;
+        for (list.items) |*entry| {
+            if (std.mem.eql(u8, entry.path, pslice)) {
+                if (start_u64 < entry.base) entry.base = start_u64;
+                if (end_u64 > entry.end_addr) entry.end_addr = end_u64;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            const owned = try allocator.dupe(u8, pslice);
+            errdefer allocator.free(owned);
+            try list.append(allocator, .{
+                .path = owned,
+                .base = start_u64,
+                .end_addr = end_u64,
+            });
+        }
+    }
+    return try list.toOwnedSlice(allocator);
+}
+
+fn freeRemoteModules(allocator: std.mem.Allocator, mods: []RemoteModuleEntry) void {
+    for (mods) |it| allocator.free(it.path);
+    allocator.free(mods);
+}
+
+fn basenameOfPath(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |idx| {
+        return path[idx + 1 ..];
+    }
+    return path;
+}
+
+const Elf64Ehdr = extern struct {
+    e_ident: [16]u8,
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+    e_shstrndx: u16,
+};
+
+const Elf64Phdr = extern struct {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+};
+
+const Elf64Dyn = extern struct {
+    d_tag: i64,
+    d_val: u64,
+};
+
+const Elf64Sym = extern struct {
+    st_name: u32,
+    st_info: u8,
+    st_other: u8,
+    st_shndx: u16,
+    st_value: u64,
+    st_size: u64,
+};
+
+comptime {
+    if (@sizeOf(Elf64Ehdr) != 64) @compileError("Elf64Ehdr ABI size mismatch");
+    if (@sizeOf(Elf64Phdr) != 56) @compileError("Elf64Phdr ABI size mismatch");
+    if (@sizeOf(Elf64Dyn) != 16) @compileError("Elf64Dyn ABI size mismatch");
+    if (@sizeOf(Elf64Sym) != 24) @compileError("Elf64Sym ABI size mismatch");
+}
+
+fn kernelReadStruct(comptime T: type, pid: i32, addr: u64) ?T {
+    var val: T = undefined;
+    const bytes = std.mem.asBytes(&val);
+    switch (kernelMemReadInto(pid, addr, bytes)) {
+        .ok => |got| return if (got == bytes.len) val else null,
+        .err => return null,
+    }
+}
+
+fn kernelReadExact(pid: i32, addr: u64, buf: []u8) bool {
+    switch (kernelMemReadInto(pid, addr, buf)) {
+        .ok => |got| return got == buf.len,
+        .err => return false,
+    }
+}
+
+fn resolveRemoteDynPtr(val: u64, load_bias: u64, mod_base: u64, mod_end: u64) u64 {
+    if (val >= mod_base and val < mod_end) return val;
+    return load_bias +% val;
+}
+
+fn matchRemoteSymName(pid: i32, strtab: u64, st_name: u32, target_name: []const u8) bool {
+    if (st_name == 0 or target_name.len == 0 or target_name.len > 250) return false;
+    var name_buf: [256]u8 = @splat(0);
+    const want_len = target_name.len + 1;
+    switch (kernelMemReadInto(pid, strtab +% st_name, name_buf[0..want_len])) {
+        .ok => |got| {
+            if (got < want_len) return false;
+            return std.mem.eql(u8, name_buf[0..target_name.len], target_name) and name_buf[target_name.len] == 0;
+        },
+        .err => return false,
+    }
+}
+
+fn lookupRemoteElfSymbol(pid: i32, mod_base: u64, mod_end_hint: u64, sym_name: []const u8) union(enum) {
+    found: u64,
+    not_found,
+    err: [*:0]const u8,
+} {
+    if (mod_base < 0x1000 or sym_name.len == 0) return .{ .err = "invalid module base or symbol name" };
+    const ehdr = kernelReadStruct(Elf64Ehdr, pid, mod_base) orelse return .{ .err = "failed to read ELF64 header" };
+    if (ehdr.e_ident[0] != 0x7f or ehdr.e_ident[1] != 'E' or ehdr.e_ident[2] != 'L' or ehdr.e_ident[3] != 'F') {
+        return .{ .err = "target module header is not ELF" };
+    }
+    if (ehdr.e_ident[4] != 2 or ehdr.e_ident[5] != 1) {
+        return .{ .err = "remote symbol lookup requires 64-bit little-endian ELF" };
+    }
+    if (ehdr.e_phentsize != @sizeOf(Elf64Phdr) or ehdr.e_phnum == 0 or ehdr.e_phnum > 64) {
+        return .{ .err = "invalid ELF64 program headers" };
+    }
+
+    const alloc = std.heap.c_allocator;
+    const ph_bytes_len = @as(usize, ehdr.e_phnum) * @sizeOf(Elf64Phdr);
+    const ph_raw = alloc.alloc(u8, ph_bytes_len) catch return .{ .err = "out of memory" };
+    defer alloc.free(ph_raw);
+    if (!kernelReadExact(pid, mod_base +% ehdr.e_phoff, ph_raw)) {
+        return .{ .err = "failed to read ELF64 program headers" };
+    }
+
+    const phdrs = std.mem.bytesAsSlice(Elf64Phdr, ph_raw);
+    var min_vaddr: u64 = std.math.maxInt(u64);
+    var max_vaddr_end: u64 = 0;
+    var dyn_ph: ?Elf64Phdr = null;
+    for (phdrs) |ph| {
+        if (ph.p_type == 1) { // PT_LOAD
+            if (ph.p_vaddr < min_vaddr) min_vaddr = ph.p_vaddr;
+            if (ph.p_vaddr +% ph.p_memsz > max_vaddr_end) max_vaddr_end = ph.p_vaddr +% ph.p_memsz;
+        } else if (ph.p_type == 2) { // PT_DYNAMIC
+            dyn_ph = ph;
+        }
+    }
+    const dyn = dyn_ph orelse return .{ .err = "module has no PT_DYNAMIC segment" };
+    const aligned_min = min_vaddr & ~@as(u64, 0xfff);
+    const load_bias: u64 = mod_base -% aligned_min;
+    const mod_end: u64 = @max(mod_end_hint, load_bias +% max_vaddr_end);
+
+    const dyn_bytes_len: usize = @min(@as(usize, @truncate(dyn.p_memsz)), 65536);
+    if (dyn_bytes_len < @sizeOf(Elf64Dyn)) return .{ .err = "empty PT_DYNAMIC segment" };
+    const dyn_raw = alloc.alloc(u8, dyn_bytes_len) catch return .{ .err = "out of memory" };
+    defer alloc.free(dyn_raw);
+    if (!kernelReadExact(pid, load_bias +% dyn.p_vaddr, dyn_raw)) {
+        return .{ .err = "failed to read PT_DYNAMIC entries" };
+    }
+
+    var strtab: u64 = 0;
+    var symtab: u64 = 0;
+    var syment: u64 = @sizeOf(Elf64Sym);
+    var gnu_hash_addr: u64 = 0;
+    var sysv_hash_addr: u64 = 0;
+
+    const dyn_entries = std.mem.bytesAsSlice(Elf64Dyn, dyn_raw);
+    for (dyn_entries) |de| {
+        if (de.d_tag == 0) break; // DT_NULL
+        switch (de.d_tag) {
+            5 => strtab = resolveRemoteDynPtr(de.d_val, load_bias, mod_base, mod_end), // DT_STRTAB
+            6 => symtab = resolveRemoteDynPtr(de.d_val, load_bias, mod_base, mod_end), // DT_SYMTAB
+            11 => if (de.d_val >= @sizeOf(Elf64Sym)) {
+                syment = de.d_val;
+            }, // DT_SYMENT
+            4 => sysv_hash_addr = resolveRemoteDynPtr(de.d_val, load_bias, mod_base, mod_end), // DT_HASH
+            0x6ffffef5 => gnu_hash_addr = resolveRemoteDynPtr(de.d_val, load_bias, mod_base, mod_end), // DT_GNU_HASH
+            else => {},
+        }
+    }
+    if (strtab == 0 or symtab == 0) return .{ .err = "module missing DT_STRTAB/DT_SYMTAB" };
+
+    if (gnu_hash_addr != 0) {
+        const GnuHdr = extern struct {
+            nbuckets: u32,
+            symoffset: u32,
+            bloom_size: u32,
+            bloom_shift: u32,
+        };
+        if (kernelReadStruct(GnuHdr, pid, gnu_hash_addr)) |gh| {
+            if (gh.nbuckets > 0 and gh.bloom_size > 0 and gh.bloom_size <= 65536) {
+                const target_h = memory.elf.gnuHash(sym_name);
+                const buckets_addr = gnu_hash_addr +% 16 +% (@as(u64, gh.bloom_size) * 8);
+                const chains_addr = buckets_addr +% (@as(u64, gh.nbuckets) * 4);
+                const bucket_off = @as(u64, target_h % gh.nbuckets) * 4;
+                if (kernelReadStruct(u32, pid, buckets_addr +% bucket_off)) |start_idx| {
+                    if (start_idx >= gh.symoffset) {
+                        var cur_idx = start_idx;
+                        var steps: usize = 0;
+                        while (steps < 4096) : (steps += 1) {
+                            const ch = kernelReadStruct(u32, pid, chains_addr +% (@as(u64, cur_idx - gh.symoffset) * 4)) orelse break;
+                            if ((ch | 1) == (target_h | 1)) {
+                                if (kernelReadStruct(Elf64Sym, pid, symtab +% (@as(u64, cur_idx) * syment))) |sym| {
+                                    if (sym.st_shndx != 0 and sym.st_value != 0 and
+                                        matchRemoteSymName(pid, strtab, sym.st_name, sym_name))
+                                    {
+                                        return .{ .found = load_bias +% sym.st_value };
+                                    }
+                                }
+                            }
+                            if ((ch & 1) != 0) break;
+                            cur_idx +%= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (sysv_hash_addr != 0) {
+        const SysvHdr = extern struct {
+            nbuckets: u32,
+            nchain: u32,
+        };
+        if (kernelReadStruct(SysvHdr, pid, sysv_hash_addr)) |sh| {
+            if (sh.nbuckets > 0 and sh.nchain > 0) {
+                const target_h = memory.elf.sysvHash(sym_name);
+                const buckets_addr = sysv_hash_addr +% 8;
+                const chains_addr = buckets_addr +% (@as(u64, sh.nbuckets) * 4);
+                var cur_idx = kernelReadStruct(u32, pid, buckets_addr +% (@as(u64, target_h % sh.nbuckets) * 4)) orelse 0;
+                var steps: usize = 0;
+                while (cur_idx != 0 and cur_idx < sh.nchain and steps < 4096) : (steps += 1) {
+                    if (kernelReadStruct(Elf64Sym, pid, symtab +% (@as(u64, cur_idx) * syment))) |sym| {
+                        if (sym.st_shndx != 0 and sym.st_value != 0 and
+                            matchRemoteSymName(pid, strtab, sym.st_name, sym_name))
+                        {
+                            return .{ .found = load_bias +% sym.st_value };
+                        }
+                    }
+                    cur_idx = kernelReadStruct(u32, pid, chains_addr +% (@as(u64, cur_idx) * 4)) orelse 0;
+                }
+            }
+        }
+    }
+
+    if (gnu_hash_addr == 0 and sysv_hash_addr == 0) {
+        return .{ .err = "module missing DT_GNU_HASH and DT_HASH" };
+    }
+    return .not_found;
+}
+
+/// mod:symbol(symName) -> Ptr | (nil, err)
+fn l_remote_mod_symbol(L: ?*lua.lua_State) callconv(.c) c_int {
+    lua.luaL_checktype(L, 1, lua.LUA_TTABLE);
+    var slen: usize = 0;
+    const sptr = lua.luaL_checklstring(L, 2, &slen);
+    const sym_name = if (sptr != null and slen > 0) sptr[0..slen] else "";
+    if (sym_name.len == 0) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "empty symbol name");
+        return 2;
+    }
+
+    lua.lua_getfield(L, 1, "base");
+    const base_opt = helpers.checkAddr(L, -1);
+    lua.lua_pop(L, 1);
+    const mod_base: u64 = @intCast(base_opt orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid module handle (missing base)");
+        return 2;
+    });
+
+    lua.lua_getfield(L, 1, "endAddr");
+    const end_opt = helpers.checkAddr(L, -1);
+    lua.lua_pop(L, 1);
+    const mod_end: u64 = if (end_opt) |ea| @intCast(ea) else mod_base;
+
+    lua.lua_getfield(L, 1, "pid");
+    const pid_raw = lua.lua_tointeger(L, -1);
+    lua.lua_pop(L, 1);
+    const pid: i32 = if (pid_raw >= 0 and pid_raw <= std.math.maxInt(i32)) @intCast(pid_raw) else 0;
+
+    switch (lookupRemoteElfSymbol(pid, mod_base, mod_end, sym_name)) {
+        .found => |addr| {
+            _ = helpers.pushPtr(L, @truncate(addr));
+            return 1;
+        },
+        .not_found => {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "symbol not found");
+            return 2;
+        },
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    }
+}
+
+fn pushRemoteModuleTable(L: ?*lua.lua_State, pid: i32, entry: RemoteModuleEntry) void {
+    lua.lua_createtable(L, 0, 7);
+    const item = lua.lua_gettop(L);
+    const bname = basenameOfPath(entry.path);
+    lua.lua_pushlstring(L, bname.ptr, bname.len);
+    lua.lua_setfield(L, item, "name");
+    lua.lua_pushlstring(L, entry.path.ptr, entry.path.len);
+    lua.lua_setfield(L, item, "path");
+    _ = helpers.pushPtr(L, @truncate(entry.base));
+    lua.lua_setfield(L, item, "base");
+    _ = helpers.pushPtr(L, @truncate(entry.end_addr));
+    lua.lua_setfield(L, item, "endAddr");
+    const mod_sz = entry.end_addr -| entry.base;
+    if (mod_sz <= std.math.maxInt(i32)) {
+        lua.lua_pushinteger(L, @intCast(mod_sz));
+    } else {
+        lua.lua_pushnumber(L, @floatFromInt(mod_sz));
+    }
+    lua.lua_setfield(L, item, "size");
+    lua.lua_pushinteger(L, @intCast(pid));
+    lua.lua_setfield(L, item, "pid");
+    lua.lua_pushcfunction(L, l_remote_mod_symbol);
+    lua.lua_setfield(L, item, "symbol");
+}
+
+fn findBestModuleMatch(mods: []const RemoteModuleEntry, query: []const u8) ?RemoteModuleEntry {
+    for (mods) |entry| {
+        if (std.mem.eql(u8, basenameOfPath(entry.path), query)) return entry;
+    }
+    for (mods) |entry| {
+        if (std.mem.endsWith(u8, entry.path, query)) return entry;
+    }
+    for (mods) |entry| {
+        if (std.mem.indexOf(u8, entry.path, query) != null) return entry;
+    }
+    return null;
+}
+
+/// Kernel.modules([pid]) -> modTable[] | (nil, err)
+fn l_modules(L: ?*lua.lua_State) callconv(.c) c_int {
+    const pid: i32 = switch (resolvePidArg(L, 1)) {
+        .ok => |p| p,
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    };
+    const alloc = std.heap.c_allocator;
+    const mods = collectRemoteModules(alloc, pid) catch {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "failed to enumerate remote modules");
+        return 2;
+    };
+    defer freeRemoteModules(alloc, mods);
+
+    lua.lua_createtable(L, @intCast(mods.len), 0);
+    const arr = lua.lua_gettop(L);
+    for (mods, 0..) |entry, i| {
+        pushRemoteModuleTable(L, pid, entry);
+        lua.lua_rawseti(L, arr, @intCast(i + 1));
+    }
+    return 1;
+}
+
+/// Kernel.module(name, [pid]) -> modTable | (nil, err)
+fn l_module(L: ?*lua.lua_State) callconv(.c) c_int {
+    var nlen: usize = 0;
+    const nptr = lua.luaL_checklstring(L, 1, &nlen);
+    const mod_name = if (nptr != null and nlen > 0) nptr[0..nlen] else "";
+    if (mod_name.len == 0) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "empty module name");
+        return 2;
+    }
+
+    const pid: i32 = switch (resolvePidArg(L, 2)) {
+        .ok => |p| p,
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    };
+    const alloc = std.heap.c_allocator;
+    const mods = collectRemoteModules(alloc, pid) catch {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "failed to read /proc maps");
+        return 2;
+    };
+    defer freeRemoteModules(alloc, mods);
+
+    if (findBestModuleMatch(mods, mod_name)) |hit| {
+        pushRemoteModuleTable(L, pid, hit);
+        return 1;
+    }
+    lua.lua_pushnil(L);
+    lua.lua_pushstring(L, "module not found");
+    return 2;
+}
+
+/// Kernel.waitModule(name, [opts]) -> modTable | (nil, err)
+fn l_wait_module(L: ?*lua.lua_State) callconv(.c) c_int {
+    var nlen: usize = 0;
+    const nptr = lua.luaL_checklstring(L, 1, &nlen);
+    const mod_name = if (nptr != null and nlen > 0) nptr[0..nlen] else "";
+    if (mod_name.len == 0) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "empty module name");
+        return 2;
+    }
+
+    var timeout_ms: u64 = 15_000;
+    var interval_ms: u64 = 100;
+    var explicit_pid: ?i32 = null;
+    if (lua.lua_type(L, 2) == lua.LUA_TNUMBER) {
+        const tv = lua.lua_tointeger(L, 2);
+        if (tv > 0) timeout_ms = @min(@as(u64, @intCast(tv)), 120_000);
+    } else if (lua.lua_istable(L, 2)) {
+        switch (parseOptTablePid(L, 2)) {
+            .omitted => {},
+            .explicit => |p| explicit_pid = p,
+            .invalid => {
+                lua.lua_pushnil(L);
+                lua.lua_pushstring(L, "invalid pid");
+                return 2;
+            },
+        }
+        lua.lua_getfield(L, 2, "timeoutMs");
+        if (lua.lua_isnil(L, -1)) {
+            lua.lua_pop(L, 1);
+            lua.lua_getfield(L, 2, "timeout");
+        }
+        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
+            const tv = lua.lua_tointeger(L, -1);
+            if (tv > 0) timeout_ms = @min(@as(u64, @intCast(tv)), 120_000);
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, 2, "intervalMs");
+        if (lua.lua_type(L, -1) == lua.LUA_TNUMBER) {
+            const iv = lua.lua_tointeger(L, -1);
+            if (iv > 0) interval_ms = std.math.clamp(@as(u64, @intCast(iv)), 20, 1000);
+        }
+        lua.lua_pop(L, 1);
+    }
+
+    const alloc = std.heap.c_allocator;
+    const deadline = monotonicNowMs() + timeout_ms;
+    while (true) {
+        const eff_pid = resolveEffectivePid(explicit_pid);
+        var snap_buf: [192]u8 = undefined;
+        const snap = snapshotTargetPkg(&snap_buf);
+        const can_probe = explicit_pid != null or eff_pid > 0 or snap.pkg.len == 0;
+        if (can_probe) {
+            if (collectRemoteModules(alloc, eff_pid)) |mods| {
+                defer freeRemoteModules(alloc, mods);
+                if (findBestModuleMatch(mods, mod_name)) |hit| {
+                    pushRemoteModuleTable(L, eff_pid, hit);
+                    return 1;
+                }
+            } else |_| {}
+        }
+        if (monotonicNowMs() >= deadline) break;
+        sleepMs(interval_ms);
+    }
+    lua.lua_pushnil(L);
+    lua.lua_pushstring(L, "timeout waiting for module");
+    return 2;
+}
+
 /// Kernel.listRules() -> string | (nil, err)
 fn l_list_rules(L: ?*lua.lua_State) callconv(.c) c_int {
     var out_buf: [MAX_OUT_LEN]u8 = @splat(0);
@@ -4053,7 +5270,7 @@ fn l_clear(L: ?*lua.lua_State) callconv(.c) c_int {
 }
 
 pub fn luaopen_kernel(L: ?*lua.lua_State) callconv(.c) c_int {
-    lua.lua_createtable(L, 0, 37);
+    lua.lua_createtable(L, 0, 46);
     const t = lua.lua_gettop(L);
 
     const Reg = struct { name: [*:0]const u8, func: lua.lua_CFunction };
@@ -4063,6 +5280,15 @@ pub fn luaopen_kernel(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "isAvailable", .func = l_is_available },
         .{ .name = "ping", .func = l_ping },
         .{ .name = "diag", .func = l_diag },
+        .{ .name = "target", .func = l_target },
+        .{ .name = "setTargetPid", .func = l_set_target_pid },
+        .{ .name = "pids", .func = l_pids },
+        .{ .name = "pid", .func = l_pid },
+        .{ .name = "waitProcess", .func = l_wait_process },
+        .{ .name = "vmas", .func = l_vmas },
+        .{ .name = "modules", .func = l_modules },
+        .{ .name = "module", .func = l_module },
+        .{ .name = "waitModule", .func = l_wait_module },
         .{ .name = "syscallNr", .func = l_syscall_nr },
         .{ .name = "syscallName", .func = l_syscall_name },
         .{ .name = "hidePath", .func = l_hide_path },
@@ -4106,4 +5332,27 @@ pub fn luaopen_kernel(L: ?*lua.lua_State) callconv(.c) c_int {
 /// 在 package.preload["Kernel"] 中注册 Kernel 模块
 pub fn register(L: ?*lua.lua_State) void {
     helpers.preloadModule(L, "Kernel", luaopen_kernel);
+}
+
+test "kernel_lib proxy ABI sizes and remote ELF helpers" {
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(ProxyGrantReq));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(Elf64Ehdr));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(Elf64Phdr));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(Elf64Dyn));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(Elf64Sym));
+
+    try std.testing.expectEqual(@as(u32, 0x0f8d491f), memory.elf.gnuHash("malloc"));
+    try std.testing.expectEqual(@as(u32, 0x0748a8e3), memory.elf.sysvHash("malloc"));
+    try std.testing.expectEqual(@as(u64, 0x70001234), resolveRemoteDynPtr(0x1234, 0x70000000, 0x70000000, 0x70100000));
+    try std.testing.expectEqual(@as(u64, 0x70051234), resolveRemoteDynPtr(0x70051234, 0x70000000, 0x70000000, 0x70100000));
+
+    setTargetContext("com.example.demo", 10510, 4321);
+    var pkg_buf: [192]u8 = undefined;
+    const snap = snapshotTargetPkg(&pkg_buf);
+    try std.testing.expectEqualStrings("com.example.demo", snap.pkg);
+    try std.testing.expectEqual(@as(u32, 10510), snap.uid);
+    try std.testing.expectEqual(@as(i32, 4321), snap.pid);
+    try std.testing.expectEqual(@as(i32, 4321), getDefaultTargetPid());
+    clearTargetContext();
+    try std.testing.expectEqual(@as(i32, 0), getDefaultTargetPid());
 }

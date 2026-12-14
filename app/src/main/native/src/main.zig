@@ -687,6 +687,27 @@ fn kpmNativeAdminGrant(
     return env.*.*.NewStringUTF.?(env, @ptrCast(&buf));
 }
 
+fn kpmNativeAdminGrantProxy(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    controller_uid: jni.jint,
+    target_uid: jni.jint,
+    controller_tgid: jni.jint,
+) callconv(.c) jni.jstring {
+    _ = cls;
+    if (controller_uid <= 0 or target_uid <= 0 or controller_tgid < 0) return null;
+    var buf: [64:0]u8 = @splat(0);
+    const s = kernel_lib.adminGrantProxy(
+        @intCast(controller_uid),
+        @intCast(target_uid),
+        @intCast(controller_tgid),
+        buf[0..63],
+    ) orelse return null;
+    if (s.len == 0) return null;
+    buf[s.len] = 0;
+    return env.*.*.NewStringUTF.?(env, @ptrCast(&buf));
+}
+
 fn kpmNativeAdminRevoke(
     env: [*c]jni.JNIEnv,
     cls: jni.jclass,
@@ -1008,6 +1029,30 @@ fn hostSandboxNativeSetKernelToken(
     return if (kernel_lib.setSessionTokenFromHex(slice)) 1 else 0;
 }
 
+fn hostSandboxNativeSetKernelTarget(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    j_pkg: jni.jstring,
+    target_uid: jni.jint,
+    target_pid: jni.jint,
+) callconv(.c) void {
+    _ = cls;
+    if (j_pkg == null and target_uid <= 0 and target_pid <= 0) {
+        kernel_lib.clearTargetContext();
+        return;
+    }
+    var pkg_slice: []const u8 = "";
+    var c_pkg: [*c]const u8 = null;
+    if (j_pkg != null) {
+        c_pkg = env.*.*.GetStringUTFChars.?(env, j_pkg, null);
+        if (c_pkg != null) pkg_slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_pkg)));
+    }
+    defer if (c_pkg != null) env.*.*.ReleaseStringUTFChars.?(env, j_pkg, c_pkg);
+    const uid_u32: u32 = if (target_uid > 0) @intCast(target_uid) else 0;
+    const pid_i32: i32 = if (target_pid > 0) @intCast(target_pid) else 0;
+    kernel_lib.setTargetContext(pkg_slice, uid_u32, pid_i32);
+}
+
 fn hostSandboxNativeListPlugins(
     env: [*c]jni.JNIEnv,
     cls: jni.jclass,
@@ -1161,6 +1206,11 @@ const kpm_native_methods = [_]jni.JNINativeMethod{
         .fnPtr = @ptrCast(@constCast(&kpmNativeAdminGrant)),
     },
     .{
+        .name = "nativeAdminGrantProxy",
+        .signature = "(III)Ljava/lang/String;",
+        .fnPtr = @ptrCast(@constCast(&kpmNativeAdminGrantProxy)),
+    },
+    .{
         .name = "nativeAdminRevoke",
         .signature = "(I)Z",
         .fnPtr = @ptrCast(@constCast(&kpmNativeAdminRevoke)),
@@ -1207,6 +1257,11 @@ const host_sandbox_methods = [_]jni.JNINativeMethod{
         .name = "nativeSetSandboxKernelToken",
         .signature = "(Ljava/lang/String;)Z",
         .fnPtr = @ptrCast(@constCast(&hostSandboxNativeSetKernelToken)),
+    },
+    .{
+        .name = "nativeSetSandboxKernelTarget",
+        .signature = "(Ljava/lang/String;II)V",
+        .fnPtr = @ptrCast(@constCast(&hostSandboxNativeSetKernelTarget)),
     },
     .{
         .name = "nativeListPluginsJson",
@@ -1298,6 +1353,8 @@ export fn JNI_OnLoad(vm: [*c]jni.JavaVM, reserved: ?*anyopaque) callconv(.c) jni
 
     const sandbox_res = registerClass(env, "com/kulipai/splyra/runtime/HostSandboxNative", &host_sandbox_methods);
     if (sandbox_res == .failed) return jni.JNI_ERR;
+
+    kernel_lib.initHostJniBridge(vm, env, isSelfAppProcess());
 
     return jni.JNI_VERSION_1_6;
 }

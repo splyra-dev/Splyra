@@ -301,6 +301,7 @@ function KernelHwWatchHandle:isEnabled() end
 ---@field statx boolean `__NR_statx` Hook 是否就绪
 ---@field inotify boolean `__NR_inotify_add_watch` Hook 是否就绪
 ---@field uname boolean `__NR_uname` Hook 是否就绪
+---@field proxyOps boolean `CMD_ADMIN_GRANT_PROXY` 无注入代理会话支持是否就绪 (`v0.9.0+`)
 
 ---@class SplyraKernelDiagInfo
 ---@field version string KPM 桥接版本号（如 `"0.7.0"`）
@@ -651,8 +652,89 @@ function Kernel.watchHw(addr, opts, callback) end
 ---@return string|nil listText, string|nil err
 function Kernel.listRules() end
 
+---@class SplyraKernelTargetInfo
+---@field package? string 当前绑定的 Pure-KPM 代理目标包名（未绑定为 nil）
+---@field uid integer 目标包 UID（未绑定为 0）
+---@field pid integer 默认目标 PID（未绑定或未找到为 0）
+---@field isProxy boolean 当前是否处于 Pure-KPM 跨进程代理会话
+
+---@class SplyraKernelVma
+---@field start SplyraPtr 映射段起始虚拟地址
+---@field endAddr SplyraPtr 映射段结束虚拟地址
+---@field size integer 映射段字节大小
+---@field perms string 权限标志（如 `"r-xp"`、`"rw-p"`）
+---@field offset integer 文件偏移
+---@field path string 映射文件路径或匿名段标识（如 `"[anon:...]"`）
+
+---@class SplyraKernelRemoteModule
+---@field name string 模块短文件名（如 `"libc.so"`）
+---@field path string 模块在目标进程 `/proc/<pid>/maps` 中的完整路径
+---@field base SplyraPtr 模块最低映射基址
+---@field endAddr SplyraPtr 模块最高映射结束地址
+---@field size integer 模块总跨度字节大小
+---@field pid integer 所属目标 PID
+local KernelRemoteModule = {}
+
+--- 通过远程 ELF64 动态符号表（`DT_GNU_HASH` / `DT_HASH` + `Kernel.readMem`）解析目标进程内的导出符号地址
+---@param symName string 导出符号名（如 `"open"`、`"_Z..."`）
+---@return SplyraPtr|nil addr, string|nil err
+function KernelRemoteModule:symbol(symName) end
+
+---@class SplyraKernelWaitOpts
+---@field pid? integer 指定目标 PID（默认使用当前代理目标默认 PID）
+---@field timeoutMs? integer 超时毫秒数（默认 15000，上限 120000）
+---@field intervalMs? integer 轮询间隔毫秒数（默认 100，范围 20..1000）
+
 ---@class SplyraKernelClearOpts
 ---@field allUid? boolean 若为 true 则一并清空同 UID 其它进程与 UID 持久规则；默认 false（仅清当前进程）
+
+--- 查询当前 Pure-KPM 代理会话默认绑定的目标上下文（包名、UID、默认 PID）
+---@return SplyraKernelTargetInfo target
+function Kernel.target() end
+
+--- 手动设置或重置当前会话中 `readMem`/`writeMem`/`patch*`/`scanMem`/`watchHw`/`vmas`/`modules` 的默认目标 PID（传 0 或 nil 恢复默认/本进程）
+---@param pid integer|nil
+---@return boolean ok, string|nil err
+function Kernel.setTargetPid(pid) end
+
+--- 查找指定应用包名的全部活跃进程 PID（主进程优先）；省略 `pkg` 时使用当前绑定的代理目标包名
+---@param pkg? string
+---@return integer[]|nil pids, string|nil err
+function Kernel.pids(pkg) end
+
+--- 查找指定应用包名的主进程 PID（找不到返回 nil）；省略 `pkg` 时使用当前绑定的代理目标包名
+---@param pkg? string
+---@return integer|nil pid, string|nil err
+function Kernel.pid(pkg) end
+
+--- 轮询等待目标应用进程出现并返回其首个 PID（支持 `(pkg, timeoutMs, intervalMs)` 或 `(pkg, opts)`；省略 `pkg` 时等待当前绑定目标）
+---@param pkgOrTimeout? string|integer
+---@param timeoutOrOpts? integer|SplyraKernelWaitOpts
+---@param intervalMs? integer
+---@return integer|nil pid, string|nil err
+function Kernel.waitProcess(pkgOrTimeout, timeoutOrOpts, intervalMs) end
+
+--- 读取目标进程 `/proc/<pid>/maps` 真实 VMA 列表（在 Pure-KPM 宿主沙箱中通过 Root 服务跨进程读取，不触发目标进程内 openat）
+---@param pidOrOpts? integer|{ pid?: integer }
+---@return SplyraKernelVma[]|nil vmas, string|nil err
+function Kernel.vmas(pidOrOpts) end
+
+--- 按路径聚合目标进程已映射文件模块（`base` / `endAddr` / `size` / `:symbol()`）
+---@param pidOrOpts? integer|{ pid?: integer }
+---@return SplyraKernelRemoteModule[]|nil modules, string|nil err
+function Kernel.modules(pidOrOpts) end
+
+--- 按文件名或路径关键字查找目标进程内已加载模块，并返回带 `:symbol(symName)` 的远程模块对象
+---@param name string 模块名或路径后缀/子串（如 `"libc.so"`、`"libil2cpp.so"`）
+---@param pidOrOpts? integer|{ pid?: integer }
+---@return SplyraKernelRemoteModule|nil mod, string|nil err
+function Kernel.module(name, pidOrOpts) end
+
+--- 轮询等待目标进程加载指定模块并立即返回其远程模块对象
+---@param name string 模块名或路径子串
+---@param timeoutOrOpts? integer|SplyraKernelWaitOpts
+---@return SplyraKernelRemoteModule|nil mod, string|nil err
+function Kernel.waitModule(name, timeoutOrOpts) end
 
 --- 清空当前进程在 `splyra_bridge.kpm` 中的规则、策略与事件回调（传 `{ allUid = true }` 时清空整 UID）
 ---@param opts? SplyraKernelClearOpts

@@ -36,6 +36,17 @@ class KpmBridgeStatusTest {
     }
 
     @Test
+    fun isProxyVersionSupported_checksMinimumVersion090() {
+        assertFalse(KpmBridgeController.isProxyVersionSupported(null))
+        assertFalse(KpmBridgeController.isProxyVersionSupported(""))
+        assertFalse(KpmBridgeController.isProxyVersionSupported("0.8.0"))
+        assertFalse(KpmBridgeController.isProxyVersionSupported("0.8.1"))
+        assertTrue(KpmBridgeController.isProxyVersionSupported("0.9.0"))
+        assertTrue(KpmBridgeController.isProxyVersionSupported("v0.9.1-dirty"))
+        assertTrue(KpmBridgeController.isProxyVersionSupported("1.0.0"))
+    }
+
+    @Test
     fun extractTargetPackageFromRemoteName_handlesBundlesScriptsAndMarkers() {
         assertEquals(
             "com.ad2001.frida0x8",

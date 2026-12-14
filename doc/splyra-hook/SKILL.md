@@ -632,6 +632,7 @@ end
 | `Kernel.isAvailable()` 返回 `false` | 设备未加载 `splyra_bridge.kpm`、Splyra 未开启 Root 模式，或 Token 未完成自动下发 | 在 APatch 加载对应 KPM、Splyra 设置页开启 Root，并重推或 `scripts resume` 重新签发 Token；或用 `Kernel.setToken(...)` 手动注入 |
 | `Kernel.pollEvents()` 报错或返回 `nil, err` | 传入非整数或超出 `1..64` 范围的 `maxCount` | 省略 / 传 `nil`（默认 64），或传入 `1..64` 的正整数；用 `Kernel.ringStats()` 看积压与丢包 |
 | `Kernel.*` 规则在 Termux 子进程 / 多进程 App 中不生效 | 规则默认 `scope = "process"` 仅匹配注册时的 TGID | 传 `{ scope = "uid" }` 或 `{ allUid = true }` 对同 UID 全进程生效；清理用 `h:unhook()` 或 `Kernel.clear({ allUid = true })` |
+| 目标禁用了 LSPosed/注入检测极严，需要彻底无注入控制 | 普通 Hook 需注入 `.so` 到目标进程 | 使用 Pure-KPM 代理模式：`./splyra kpm attach -p <pkg> --launch` + `./splyra kpm eval -p <pkg> ...`（需 `splyra_bridge.kpm v0.9.0+`），脚本仅跑在 Splyra 宿主沙箱内，配合 `Kernel.waitModule` / `mod:symbol` / `readMem` / `patchHex` / `watchHw` 对目标零注入生效 |
 | Flutter `libapp.so` 用 `Native.hook` 崩溃（`x15`/`x28` 异常）或 `onLoad` 重复 hook 报错 | Dart AOT 使用非标准寄存器（`x15`=SP、`x28`=HEAP），`Native.hook` 调 `orig()` 会与 LuaJIT VM 寄存器冲突；`onLoad` 可能多次回调 | 改用 `Native.attach`（ARM64 全寄存器保全）配合 `ctx:reg("dart_sp"\|"pp"\|"heap")`，并在 `onLoad` 内加布尔标志去重 |
 | `Emu` / `Ebpf` / `Trace` 等插件报 `not installed` 或需要免目标快速验证 | 未安装对应插件 `.so`，或未使用 Host Sandbox 本地实验室 | 用 `require("<Name>").isAvailable()` 检查可用性；可在「设置 → 原生插件」下载并导入 `.so`/`.zip`，或执行 `./splyra plugin install emu` / `./splyra plugin list`；无需目标进程测试时新建 `"mode": "sandbox"` 项目或选「本地沙箱运行」 |
 | Logcat 里日志被截断 | logcat 单条约 940 B 上限 | 用 `./splyra logs show -p <pkg>` 看完整原文 |

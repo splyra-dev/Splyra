@@ -113,7 +113,7 @@ pub fn enumerateModules(allocator: std.mem.Allocator, filter: ?[]const u8) ![]El
     return try ctx.list.toOwnedSlice(allocator);
 }
 
-fn gnuHash(name: []const u8) u32 {
+pub fn gnuHash(name: []const u8) u32 {
     var h: u32 = 5381;
     for (name) |c| {
         h = (h << 5) +% h +% c;
@@ -121,7 +121,7 @@ fn gnuHash(name: []const u8) u32 {
     return h;
 }
 
-fn sysvHash(name: []const u8) u32 {
+pub fn sysvHash(name: []const u8) u32 {
     var h: u32 = 0;
     for (name) |c| {
         h = (h << 4) +% c;
@@ -754,6 +754,8 @@ pub fn dumpRangeToBuffer(
 }
 
 test "memory.elf findSymbol on libc" {
+    try std.testing.expectEqual(@as(u32, 0x0f8d491f), gnuHash("malloc"));
+    try std.testing.expectEqual(@as(u32, 0x0748a8e3), sysvHash("malloc"));
     // 兼容 Linux 宿主机 (libc.so.6) 与 Android (libc.so)
     const sym_addr = findSymbol("libc.so.6", "fopen") orelse findSymbol("libc.so", "fopen") orelse return error.LibcSymbolNotFound;
     const expected = @intFromPtr(bionic.dlsym(bionic.RTLD_DEFAULT, "fopen").?);

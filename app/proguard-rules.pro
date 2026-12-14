@@ -39,8 +39,16 @@
 -keep class com.android.apksig.** { *; }
 -dontwarn com.android.apksig.**
 
-# Keep libsu RootService & KpmNative JNI entrypoints
+# Keep libsu RootService & KpmNative / HostSandboxNative / KpmBridgeController JNI entrypoints
 -keep class com.kulipai.splyra.runtime.KpmRootService { *; }
 -keep class com.kulipai.splyra.runtime.KpmNative {
     native <methods>;
+}
+-keep class com.kulipai.splyra.runtime.HostSandboxNative {
+    native <methods>;
+}
+-keep class com.kulipai.splyra.runtime.KpmBridgeController {
+    public static int[] nativeBridgeFindPids(java.lang.String, int);
+    public static java.lang.String nativeBridgeReadProcMaps(int);
+    public static int[] nativeBridgeListTids(int);
 }

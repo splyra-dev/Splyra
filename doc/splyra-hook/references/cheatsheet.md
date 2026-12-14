@@ -518,6 +518,15 @@ Kernel.scanMem("libfoo.so", "FD 7B ?? A9", { limit = 64 }) -- FOLL_FORCE 扫描�
 Kernel.watchHw(addr, { mode="x"|"w"|"r"|"rw", size=4, allThreads=true, once=true, setRegs={x0=1,pc="lr"} }, cb)
 -- allThreads 会枚举 /proc/self/task 存量 TID；枚举失败/空结果返回 nil, err 并回滚
 Kernel.listRules() / Kernel.clear([{ allUid = true }])
+
+-- 无注入 Pure-KPM 代理自省 (v0.9.0+, 宿主 Sandbox 内跨 UID 控制目标进程)
+-- CLI: ./splyra kpm status | attach -p <pkg> --launch | eval -p <pkg> "..." | run -p <pkg> -s <file> | detach
+Kernel.target() / Kernel.setTargetPid(pid)       -- 查询或切换默认目标 PID (readMem/watchHw/vmas 自动继承)
+Kernel.pid([pkg]) / Kernel.pids([pkg]) / Kernel.waitProcess([pkg], [timeoutMs])
+Kernel.vmas([pid]) / Kernel.modules([pid])       -- 宿主 Root 读 /proc/<pid>/maps (目标内零 syscall)
+local m = assert(Kernel.waitModule("libtarget.so", 10000)) -- 等待模块加载; mod:symbol() 远程读 ELF64 导出表
+local fn = assert(m:symbol("check_sig"))
+Kernel.retBool(fn, true)                         -- 无痕 COW 跨进程篡改，无需注入任何 .so / 无需 LSPosed
 ```
 
 ## 可直接运行的示例脚本

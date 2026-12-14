@@ -63,6 +63,7 @@
   - [12.2 文件路径伪装、Maps 过滤与反反调试策略](#122-文件路径伪装maps-过滤与反反调试策略)
   - [12.3 通用 Syscall 追踪/拦截引擎与 RingBuffer 监控](#123-通用-syscall-追踪拦截引擎与-ringbuffer-监控)
   - [12.4 无痕内存读写与 ARM64 硬件断点](#124-无痕内存读写与-arm64-硬件断点)
+  - [12.5 无注入 Pure-KPM 代理模式与远程自省](#125-无注入-pure-kpm-代理模式与远程自省)
 
 ---
 
@@ -1428,3 +1429,37 @@ function onNativeInit()
     end)
 end
 ```
+
+### 12.5 无注入 Pure-KPM 代理模式与远程自省
+
+当目标具备强反注入/完整性检测（连 LSPosed/Xposed 或宿主模块加载都不能进入目标进程）时，可使用 **Pure-KPM 代理模式**：脚本仅运行在 Splyra 宿主进程自己的 `Host Sandbox` 中，通过 `splyra_bridge.kpm`（`v0.9.0+`）的 **Proxy Session** 跨 UID 对目标应用生效，**目标应用无需加入 LSPosed 作用域，也不加载任何 `.so`**：
+
+| 接口 | 说明 | 返回值 |
+| :--- | :--- | :--- |
+| `Kernel.target()` | 返回当前代理绑定的目标上下文 `{ package, uid, pid, isProxy }` | `table` |
+| `Kernel.setTargetPid(pid)` | 设置当前默认目标 PID（传 `nil` 或 `0` 清除）；绑定后 `readMem`/`writeMem`/`patch*`/`scanMem`/`watchHw`/`vmas`/`modules` 省略 `pid` 时自动指向该目标 | `boolean, [err]` |
+| `Kernel.pids([pkg])` / `Kernel.pid([pkg])` | 查询包名对应的全部活跃 PID（主进程优先）或首个 PID；省略 `pkg` 使用当前绑定的代理目标 | `integer[] \| nil, err` / `integer \| nil` |
+| `Kernel.waitProcess([pkg], [timeoutMs], [intervalMs])` | 轮询等待目标应用进程启动（也支持 `(pkg, { timeoutMs, intervalMs })`） | `integer \| nil, err` |
+| `Kernel.vmas([pid])` | 读取目标进程真实 `/proc/<pid>/maps` 段列表（宿主 Root 读取，不惊动目标内部 syscalls，绕过 `hideMaps`） | `Vma[] \| nil, err` |
+| `Kernel.modules([pid])` / `Kernel.module(name, [pid])` | 枚举或按文件名查找目标进程内已加载 `.so`，返回 `{ name, path, base, endAddr, size, pid, symbol }` | `RemoteModule \| nil, err` |
+| `mod:symbol(symName)` | 纯通过 `Kernel.readMem` 解析目标远程进程内 ELF64 动态符号表（`DT_GNU_HASH` / `DT_HASH`）并返回虚拟地址 `Ptr` | `Ptr \| nil, err` |
+| `Kernel.waitModule(name, [opts])` | 轮询等待目标进程加载指定 `.so`（`opts = { timeoutMs = 15000, intervalMs = 100, pid }`） | `RemoteModule \| nil, err` |
+
+**CLI 工作流（免作用域 / 免目标重启注入）**：
+
+```bash
+./splyra kpm status                              # 检查 KPM 代理支持状态与当前附着目标
+./splyra kpm attach -p com.example.target --launch
+./splyra kpm eval -p com.example.target '
+    local pid = assert(Kernel.waitProcess(5000))
+    local libc = assert(Kernel.waitModule("libc.so", 5000))
+    local sym = assert(libc:symbol("open"))
+    return string.format("pid=%d libc=%s open=%s magic=%q",
+        pid, tostring(libc.base), tostring(sym), Kernel.readMem(libc.base, 4))
+'
+./splyra kpm run -p com.example.target -s ./pure_kpm.lua
+./splyra kpm detach -p com.example.target        # 释放目标 UID 全部代理规则与 Token
+```
+
+- 在代理会话中调用 `Kernel.hidePath` / `hideMaps` / `hideFd` / `spoofUname` / `traceSyscall` / `hookSyscall` /反调试策略等规则自动按目标 UID 作用域下发到目标进程，无需 `{ allUid = true }`。
+- `Kernel.watchHw(addr, { mode = "x", allThreads = true }, cb)` 在代理模式下会自动填充目标默认 `pid` 并通过宿主 Root 枚举 `/proc/<pid>/task` 覆盖存量与后续新建线程。

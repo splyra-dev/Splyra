@@ -36,6 +36,9 @@ object HostSandboxNative {
     external fun nativeSetSandboxKernelToken(tokenHex: String?): Boolean
 
     @JvmStatic
+    external fun nativeSetSandboxKernelTarget(pkg: String?, targetUid: Int, targetPid: Int)
+
+    @JvmStatic
     external fun nativeListPluginsJson(): String
 
     @JvmStatic

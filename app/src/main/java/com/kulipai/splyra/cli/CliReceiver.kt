@@ -38,6 +38,7 @@ class CliReceiver : BroadcastReceiver() {
         const val ACTION_SCRIPT = "com.kulipai.splyra.ACTION_SCRIPT"
         const val ACTION_SANDBOX = "com.kulipai.splyra.ACTION_SANDBOX"
         const val ACTION_PLUGIN = "com.kulipai.splyra.ACTION_PLUGIN"
+        const val ACTION_KPM = "com.kulipai.splyra.ACTION_KPM"
         private val VALID_REMOTE_NAME = Regex("[A-Za-z0-9._-]+")
 
         private fun isValidRemoteName(name: String?): Boolean {
@@ -71,6 +72,10 @@ class CliReceiver : BroadcastReceiver() {
         }
         if (intent.action == ACTION_PLUGIN) {
             handlePluginAction(context, intent)
+            return
+        }
+        if (intent.action == ACTION_KPM) {
+            handleKpmAction(context, intent)
             return
         }
         // 等待 Service 绑定 (如果当前进程刚冷启动)
@@ -338,6 +343,30 @@ class CliReceiver : BroadcastReceiver() {
                 }
                 else -> error("Unknown plugin operation: $operation")
             }
+        }
+    }
+
+    private fun handleKpmAction(context: Context, intent: Intent) {
+        val operation = intent.getStringExtra("op")
+        val appContext = context.applicationContext
+        val pkg = intent.getStringExtra("package")
+        val code = intent.getStringExtra("code")
+        val codeB64 = intent.getStringExtra("code_b64")
+        val stagePath = intent.getStringExtra("stage_path")
+        val launch = intent.getStringExtra("launch")?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
+        val reset = intent.getStringExtra("reset")?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
+
+        runAsyncBroadcast("SplyraKpmCli") {
+            KpmCliDispatcher.execute(
+                appContext = appContext,
+                operation = operation,
+                pkg = pkg,
+                code = code,
+                codeB64 = codeB64,
+                stagePath = stagePath,
+                launch = launch,
+                reset = reset,
+            )
         }
     }
 

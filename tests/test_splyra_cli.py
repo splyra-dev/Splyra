@@ -1860,6 +1860,178 @@ class SplyraCliTests(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(res["removed"]["module"], "Emu")
 
+    def test_proguard_keeps_kpm_jni_bridge_methods(self):
+        repo_root = pathlib.Path(__file__).resolve().parents[1]
+        rules = (repo_root / "app/proguard-rules.pro").read_text(encoding="utf-8")
+        self.assertIn("com.kulipai.splyra.runtime.KpmBridgeController", rules)
+        self.assertIn("nativeBridgeFindPids", rules)
+        self.assertIn("nativeBridgeReadProcMaps", rules)
+        self.assertIn("nativeBridgeListTids", rules)
+        self.assertIn("com.kulipai.splyra.runtime.HostSandboxNative", rules)
+
+    def test_kpm_cli_status_attach_eval_run_detach(self):
+        import base64
+
+        def b64_bundle(code, payload_obj):
+            raw = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8") if isinstance(payload_obj, dict) else str(payload_obj).encode("utf-8")
+            b64 = base64.b64encode(raw).decode("ascii")
+            return f"Result: Bundle[{{code={code}, data=B64:{b64}}}]", ""
+
+        def b64_broadcast(code, payload_obj):
+            raw = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8") if isinstance(payload_obj, dict) else str(payload_obj).encode("utf-8")
+            b64 = base64.b64encode(raw).decode("ascii")
+            return f'Broadcast completed: result={code}, data="B64:{b64}"', ""
+
+        try:
+            # 1) status --json via ContentProvider call("kpm", "status")
+            status_args = argparse.Namespace(kpm_command="status", timeout=15.0, json=True)
+            with patch.object(splyra, "ensure_device"), \
+                 patch.object(splyra, "adb_shell_argv", return_value=b64_bundle(0, {
+                     "ok": True,
+                     "rootAvailable": True,
+                     "kpmLoaded": True,
+                     "kpmVersion": "0.9.0",
+                     "proxySupported": True,
+                     "controllerUid": 10333,
+                     "controllerPid": 2048,
+                     "activeSession": None,
+                 })) as mock_status:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_kpm(status_args)
+                res = json.loads(buf.getvalue())
+                self.assertTrue(res["proxySupported"])
+                self.assertEqual(res["kpmVersion"], "0.9.0")
+                self.assertEqual(mock_status.call_args[0][:6], ("content", "call", "--uri", "content://com.kulipai.splyra.cli", "--method", "kpm"))
+
+            # 2) attach --launch (resolves partial package purely from installed packages without scope)
+            attach_args = argparse.Namespace(kpm_command="attach", package="demo", launch=True, timeout=20.0, json=True)
+            captured_calls = []
+
+            def fake_attach_adb(*a, **kw):
+                captured_calls.append(a)
+                return b64_bundle(0, {"ok": True, "package": "com.example.demo", "uid": 10510, "pid": 9999})
+
+            with patch.object(splyra, "ensure_device"), \
+                 patch.object(splyra, "get_scope_packages", side_effect=AssertionError("kpm mode must not query scope")), \
+                 patch.object(splyra, "get_installed_packages", return_value=["com.example.demo"]), \
+                 patch.object(splyra, "adb_shell_argv", side_effect=fake_attach_adb):
+                splyra._PKG_RESOLVE_CACHE.pop("demo", None)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_kpm(attach_args)
+                res = json.loads(buf.getvalue())
+                self.assertEqual(res["package"], "com.example.demo")
+                self.assertIn("launch:s:1", captured_calls[0])
+
+            # 3) eval inline code uses code_b64 in content call, and falls back cleanly on Result: null
+            eval_inline_args = argparse.Namespace(
+                kpm_command="eval", package="com.example.demo", code="return Kernel.ping()",
+                file=None, launch=False, reset=False, timeout=15.0, json=True,
+            )
+            with patch.object(splyra, "ensure_device"), \
+                 patch.object(splyra, "adb_shell_argv", return_value=b64_bundle(0, "splyra-bridge 0.9.0")) as mock_shell:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_kpm(eval_inline_args)
+                res = json.loads(buf.getvalue())
+                self.assertTrue(res["ok"])
+                self.assertIn("splyra-bridge", res["result"])
+                self.assertTrue(any(str(a).startswith("code_b64:s:") for a in mock_shell.call_args[0]))
+
+            # fallback path when old APK returns "Result: null"
+            fallback_calls = []
+
+            def fake_fallback(*a, **kw):
+                fallback_calls.append(a)
+                if a[:2] == ("content", "call"):
+                    return "Result: null", ""
+                return b64_broadcast(0, "FALLBACK_OK")
+
+            with patch.object(splyra, "ensure_device"), \
+                 patch.object(splyra, "adb_shell_argv", side_effect=fake_fallback):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_kpm(eval_inline_args)
+                res = json.loads(buf.getvalue())
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["result"], "FALLBACK_OK")
+                self.assertEqual(fallback_calls[1][:2], ("am", "broadcast"))
+
+            # empty frozen broadcast result=0 without data must fail (not return ok=True)
+            ok_empty, _, matched_empty = None, None, None
+            with patch.object(splyra, "adb_shell_argv", return_value=("Broadcast completed: result=0", "")):
+                ok_empty, _, matched_empty = splyra._decode_splyra_broadcast("com.kulipai.splyra.ACTION_KPM", [("op", "status")])
+            self.assertFalse(ok_empty)
+            self.assertFalse(matched_empty)
+
+            # 4) eval large file (>16 KiB) stages via adb push + stage_path and cleans up
+            with tempfile.NamedTemporaryFile("w", suffix=".lua", delete=False, encoding="utf-8") as tf:
+                tf.write("-- " + ("A" * 20000) + "\nreturn 'LARGE_KPM_OK'\n")
+                big_path = tf.name
+            try:
+                eval_file_args = argparse.Namespace(
+                    kpm_command="eval", package="com.example.demo", code=None,
+                    file=big_path, launch=False, reset=True, timeout=15.0, json=True,
+                )
+                shell_cmds = []
+
+                def fake_large_shell(*a, **kw):
+                    shell_cmds.append(a)
+                    if a[:2] == ("content", "call"):
+                        return b64_bundle(0, "LARGE_KPM_OK")
+                    return "", ""
+
+                with patch.object(splyra, "ensure_device"), \
+                     patch.object(splyra, "adb_cmd", return_value=("pushed", "")) as mock_push, \
+                     patch.object(splyra, "adb_shell_argv", side_effect=fake_large_shell):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        splyra.cmd_kpm(eval_file_args)
+                    res = json.loads(buf.getvalue())
+                    self.assertEqual(res["result"], "LARGE_KPM_OK")
+                    self.assertTrue(mock_push.called)
+                    call_cmd = next(c for c in shell_cmds if c[:2] == ("content", "call"))
+                    self.assertTrue(any(str(x).startswith("stage_path:s:") for x in call_cmd))
+                    self.assertIn("reset:s:1", call_cmd)
+                    self.assertTrue(any(c[:2] == ("rm", "-f") for c in shell_cmds))
+
+                # 5) run defaults launch=1 unless --no-launch
+                run_args = argparse.Namespace(
+                    kpm_command="run", package="com.example.demo", code=None,
+                    script=big_path, file=None, no_launch=False, reset=False, timeout=15.0, json=False,
+                )
+                run_cmds = []
+
+                def fake_run_shell(*a, **kw):
+                    run_cmds.append(a)
+                    if a[:2] == ("content", "call"):
+                        return b64_bundle(0, "OK")
+                    return "", ""
+
+                with patch.object(splyra, "ensure_device"), \
+                     patch.object(splyra, "adb_cmd", return_value=("pushed", "")), \
+                     patch.object(splyra, "adb_shell_argv", side_effect=fake_run_shell), \
+                     redirect_stdout(io.StringIO()):
+                    splyra.cmd_kpm(run_args)
+                call_cmd = next(c for c in run_cmds if c[:2] == ("content", "call"))
+                self.assertIn("launch:s:1", call_cmd)
+            finally:
+                if os.path.exists(big_path):
+                    os.unlink(big_path)
+
+            # 6) detach --json
+            detach_args = argparse.Namespace(kpm_command="detach", package="com.example.demo", timeout=15.0, json=True)
+            with patch.object(splyra, "ensure_device"), \
+                 patch.object(splyra, "adb_shell_argv", return_value=b64_bundle(0, {"ok": True, "message": "Detached proxy session"})):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_kpm(detach_args)
+                res = json.loads(buf.getvalue())
+                self.assertTrue(res["ok"])
+        finally:
+            splyra.set_json_mode(False)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
