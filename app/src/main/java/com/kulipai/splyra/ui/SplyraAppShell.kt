@@ -55,6 +55,7 @@ import com.kulipai.splyra.ui.screen.logs.LogViewerTarget
 import com.kulipai.splyra.ui.screen.logs.LogsScreen
 import com.kulipai.splyra.ui.screen.projects.ProjectsScreen
 import com.kulipai.splyra.ui.screen.settings.AboutScreen
+import com.kulipai.splyra.ui.screen.settings.PluginsScreen
 import com.kulipai.splyra.ui.screen.settings.SettingsScreen
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop as kyantLayerBackdrop
@@ -76,6 +77,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 private sealed interface SplyraOverlayRoute {
     data class Editor(val projectId: String) : SplyraOverlayRoute
     data class LogViewer(val target: LogViewerTarget) : SplyraOverlayRoute
+    data object Plugins : SplyraOverlayRoute
     data object About : SplyraOverlayRoute
 }
 
@@ -96,6 +98,8 @@ fun SplyraAppShell(
     var logsRefreshTick by remember { mutableIntStateOf(0) }
     var editingProjectId by rememberSaveable { mutableStateOf<String?>(null) }
     var activeLogTarget by remember { mutableStateOf<LogViewerTarget?>(null) }
+    var showPluginsScreen by rememberSaveable { mutableStateOf(false) }
+    var pluginsRefreshTick by remember { mutableIntStateOf(0) }
     var showAboutScreen by rememberSaveable { mutableStateOf(false) }
     val toastState = rememberSplyraToastState()
 
@@ -160,6 +164,7 @@ fun SplyraAppShell(
     val activeOverlay: SplyraOverlayRoute? = when {
         editingProjectId != null -> SplyraOverlayRoute.Editor(editingProjectId!!)
         activeLogTarget != null -> SplyraOverlayRoute.LogViewer(activeLogTarget!!)
+        showPluginsScreen -> SplyraOverlayRoute.Plugins
         showAboutScreen -> SplyraOverlayRoute.About
         else -> null
     }
@@ -271,6 +276,10 @@ fun SplyraAppShell(
                                             logsRefreshTick++
                                             refreshTick++
                                         },
+                                        pluginsRefreshTick = pluginsRefreshTick,
+                                        onOpenPlugins = {
+                                            showPluginsScreen = true
+                                        },
                                         onOpenAbout = {
                                             showAboutScreen = true
                                         },
@@ -320,6 +329,13 @@ fun SplyraAppShell(
                             onLogDeleted = {
                                 activeLogTarget = null
                                 logsRefreshTick++
+                            },
+                        )
+
+                        SplyraOverlayRoute.Plugins -> PluginsScreen(
+                            onBack = {
+                                showPluginsScreen = false
+                                pluginsRefreshTick++
                             },
                         )
 

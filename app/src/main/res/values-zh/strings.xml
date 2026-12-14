@@ -591,4 +591,17 @@
     <string name="settings_plugins_import_fail">插件导入失败：%1$s</string>
     <string name="settings_plugins_removed">插件已移除：%1$s</string>
     <string name="settings_plugins_remove_fail">移除插件失败</string>
+    <string name="plugins_page_title">原生插件管理</string>
+    <string name="plugins_overview_title">Splyra 原生插件运行时（ABI v1）</string>
+    <string name="plugins_overview_meta">目标架构：%1$s · 已安装 %2$d 个</string>
+    <string name="plugins_cli_hint">CLI 快捷安装：./splyra plugin install emu</string>
+    <string name="plugins_import_action">导入 .so / .zip</string>
+    <string name="plugins_reinstall_action">更新 / 重装</string>
+    <string name="plugins_download_releases">前往 Releases 下载</string>
+    <string name="plugins_releases_btn">Releases</string>
+    <string name="plugins_section_official">官方扩展插件</string>
+    <string name="plugins_section_other">已检测 / 自定义插件</string>
+    <string name="plugins_other_empty">暂未检测到其它运行时或自定义 .so 插件。</string>
+    <string name="plugins_emu_fallback_desc">基于 Unicorn 的 ARM64 离线 .so 模拟插件（支持 loadElf / stubImport / uc:call），免注入直接运行。</string>
+    <string name="plugins_open_url_fail">无法打开浏览器链接</string>
 </resources>

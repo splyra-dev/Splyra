@@ -7,6 +7,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class PluginManagerAndSandboxTest {
 
@@ -96,5 +101,59 @@ class PluginManagerAndSandboxTest {
             "boom",
             CliReceiver.formatSandboxEvalOutput(SandboxEvalResult(ok = false, error = "boom")),
         )
+    }
+
+    @Test
+    fun officialCatalog_containsEmuSpec() {
+        val emu = PluginManager.OFFICIAL_CATALOG.firstOrNull { it.alias == "emu" }
+        assertTrue(emu != null)
+        assertEquals("Emu", emu!!.moduleName)
+        assertEquals("splyra-emu", emu.pluginId)
+        assertEquals("splyra-dev/splyra-emu", emu.repo)
+        assertTrue(emu.releasesUrl.startsWith("https://github.com/splyra-dev/splyra-emu/releases"))
+    }
+
+    @Test
+    fun extractSoFromZip_prefersPreferredAbiAndSplyraLib_andRejectsTraversal() {
+        val tmpDir = Files.createTempDirectory("splyra_plugin_zip_test").toFile()
+        try {
+            val zipFile = File(tmpDir, "emu.zip")
+            val elfDummy = ByteArray(128) { 0x41 }
+            elfDummy[0] = 0x7F
+            elfDummy[1] = 'E'.code.toByte()
+            elfDummy[2] = 'L'.code.toByte()
+            elfDummy[3] = 'F'.code.toByte()
+
+            val arm64Bytes = elfDummy.copyOf().also { it[64] = 0x64 }
+            ZipOutputStream(FileOutputStream(zipFile)).use { zos ->
+                zos.putNextEntry(ZipEntry("../evil/libsplyra_bad.so"))
+                zos.write(elfDummy)
+                zos.closeEntry()
+
+                zos.putNextEntry(ZipEntry("armeabi-v7a/libsplyra_emu.so"))
+                zos.write(elfDummy)
+                zos.closeEntry()
+
+                zos.putNextEntry(ZipEntry("arm64-v8a/libsplyra_emu.so"))
+                zos.write(arm64Bytes)
+                zos.closeEntry()
+            }
+
+            val outSo = File(tmpDir, "out.so")
+            assertTrue(PluginManager.extractSoFromZip(zipFile, outSo, preferredAbi = "arm64-v8a"))
+            assertEquals(128L, outSo.length())
+            assertEquals(0x64.toByte(), outSo.readBytes()[64])
+
+            val emptyZip = File(tmpDir, "no_so.zip")
+            ZipOutputStream(FileOutputStream(emptyZip)).use { zos ->
+                zos.putNextEntry(ZipEntry("README.md"))
+                zos.write("hello".toByteArray())
+                zos.closeEntry()
+            }
+            val outNone = File(tmpDir, "none.so")
+            assertFalse(PluginManager.extractSoFromZip(emptyZip, outNone, preferredAbi = "arm64-v8a"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }

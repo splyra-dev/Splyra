@@ -442,6 +442,46 @@ def push_via_remote_file(raw_bytes, name, stale_name=None, stale_names=None):
             adb_shell_argv("rm", "-f", stage_remote, check=False)
 
 
+OFFICIAL_PLUGINS = {
+    "emu": {
+        "module": "Emu",
+        "alias": "emu",
+        "plugin_id": "splyra-emu",
+        "repo": "splyra-dev/splyra-emu",
+        "so_name": "libsplyra_emu.so",
+        "releases_url": "https://github.com/splyra-dev/splyra-emu/releases",
+        "aliases": ("emu", "splyra-emu"),
+    }
+}
+
+
+def _resolve_official_plugin(name):
+    needle = str(name or "").strip().lower()
+    for spec in OFFICIAL_PLUGINS.values():
+        if needle == spec["module"].lower() or needle in spec["aliases"]:
+            return spec
+    return None
+
+
+def _decode_splyra_broadcast(action, extra_pairs=None, timeout=60.0):
+    extras = ["--receiver-foreground", "-a", action, "-n", RECEIVER]
+    for k, v in (extra_pairs or []):
+        extras.extend(["--es", str(k), str(v)])
+    out, err = adb_shell_argv("am", "broadcast", *extras, check=False, timeout=timeout + 5)
+    raw = "\n".join(part for part in (out, err) if part).strip()
+    match = re.search(r'data="((?:[^"\\]|\\.)*)"', raw, re.DOTALL)
+    response = match.group(1) if match else raw
+    response = response.replace('\\n', '\n').replace('\\"', '"').replace('\\\\', '\\')
+    if response.startswith("B64:"):
+        try:
+            response = base64.b64decode(response[4:], validate=True).decode("utf-8")
+        except (ValueError, UnicodeError):
+            abort_cli("Invalid Splyra IPC response encoding")
+    result_match = re.search(r"result=(\d+)", raw)
+    ok = result_match is not None and result_match.group(1) == "0"
+    return ok, response, match is not None
+
+
 def list_remote_scripts():
     res = send_module_broadcast("com.kulipai.splyra.ACTION_SCRIPT", {"op": "list"})
     if not res:
@@ -2916,27 +2956,17 @@ def cmd_sandbox(args):
     ensure_device()
     if operation == "eval" and len(code.encode("utf-8")) > 24 * 1024:
         abort_cli("Sandbox eval code exceeds the 24 KiB Android broadcast limit; use a smaller script or a future file-transfer path")
-    extras = ["--receiver-foreground", "-a", "com.kulipai.splyra.ACTION_SANDBOX",
-              "-n", RECEIVER, "--es", "op", operation]
+    pairs = [("op", operation)]
     if code:
-        extras.extend(["--es", "code", code])
-    out, err = adb_shell_argv("am", "broadcast", *extras, check=False, timeout=args.timeout + 5)
-    raw = "\n".join(part for part in (out, err) if part).strip()
-    match = re.search(r'data="((?:[^"\\]|\\.)*)"', raw, re.DOTALL)
-    response = match.group(1) if match else raw
-    response = response.replace('\\n', '\n').replace('\\"', '"').replace('\\\\', '\\')
-    if response.startswith("B64:"):
-        try:
-            response = base64.b64decode(response[4:], validate=True).decode("utf-8")
-        except (ValueError, UnicodeError):
-            abort_cli("Invalid Sandbox IPC response encoding")
-    if operation == "status" and match:
+        pairs.append(("code", code))
+    ok, response, matched = _decode_splyra_broadcast(
+        "com.kulipai.splyra.ACTION_SANDBOX", pairs, timeout=args.timeout
+    )
+    if operation == "status" and matched:
         try:
             response = json.loads(response)
         except json.JSONDecodeError:
             pass
-    result_match = re.search(r"result=(\d+)", raw)
-    ok = result_match is not None and result_match.group(1) == "0"
     if getattr(args, "json", False):
         emit_json({"ok": ok, "operation": operation, "result": response,
                    "error": None if ok else response}, exit_code=0 if ok else 1)
@@ -2944,6 +2974,248 @@ def cmd_sandbox(args):
         print(response)
     else:
         abort_cli(response or "Sandbox IPC failed")
+
+
+def _select_plugin_release_asset(assets, spec, abi="arm64-v8a"):
+    by_name = {a.get("name"): a for a in assets if isinstance(a, dict) and a.get("name")}
+    so_name = spec["so_name"]
+    if so_name in by_name and by_name[so_name].get("browser_download_url"):
+        return so_name, by_name[so_name]["browser_download_url"]
+    zip_cands = [
+        (name, a.get("browser_download_url"))
+        for name, a in sorted(by_name.items())
+        if name.lower().endswith(".zip") and a.get("browser_download_url")
+    ]
+    for name, url in zip_cands:
+        if abi.lower() in name.lower():
+            return name, url
+    if zip_cands:
+        return zip_cands[0]
+    so_cands = [
+        (name, a.get("browser_download_url"))
+        for name, a in sorted(by_name.items())
+        if name.lower().endswith(".so") and a.get("browser_download_url")
+    ]
+    if so_cands:
+        return so_cands[0]
+    return None, None
+
+
+def _download_official_plugin(spec, version=None, repo_override=None, abi="arm64-v8a", timeout=30.0, quiet=False):
+    repo = (repo_override or spec["repo"]).strip()
+    if version:
+        tag = version if str(version).startswith("v") else f"v{version}"
+        api_url = f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}"
+    else:
+        api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+
+    try:
+        raw = _http_get_bytes(api_url, timeout=timeout, headers=_github_headers())
+        rel = json.loads(raw.decode("utf-8"))
+    except RuntimeError as exc:
+        msg = str(exc)
+        if "HTTP 404" in msg:
+            abort_cli(
+                f"仓库 `{repo}` 尚无可用的 GitHub Release"
+                + (f" ({version})" if version else "")
+                + f"。请先发版或从本地产物安装：./splyra plugin install /path/to/{spec['so_name']}\n"
+                + f"Releases: {spec['releases_url']}"
+            )
+        abort_cli(msg)
+    except Exception as exc:
+        abort_cli(f"解析插件 Release 元数据失败: {exc}")
+
+    if not isinstance(rel, dict):
+        abort_cli(f"GitHub Release 响应格式异常: {api_url}")
+
+    assets = rel.get("assets") or []
+    asset_name, download_url = _select_plugin_release_asset(assets, spec, abi=abi)
+    if not asset_name or not download_url:
+        abort_cli(
+            f"Release `{rel.get('tag_name', 'latest')}` 中未找到 `{spec['so_name']}` 或 `.zip` 产物\n"
+            f"Releases: {rel.get('html_url') or spec['releases_url']}"
+        )
+
+    sha_asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == "SHA256SUMS.txt"), None)
+    sha_url = sha_asset.get("browser_download_url") if sha_asset else None
+    checksums = _fetch_release_checksums(sha_url, timeout=timeout) if sha_url else {}
+    expected_sha = checksums.get(asset_name)
+    if sha_url and not expected_sha:
+        abort_cli(f"SHA256SUMS.txt 中缺少 `{asset_name}` 的校验值")
+
+    ext = os.path.splitext(asset_name)[1] or ".so"
+    tmp_dir = os.path.join(tempfile.gettempdir(), "splyra_plugin_dl")
+    if not quiet:
+        log_info(f"正在下载插件 {spec['module']} ({rel.get('tag_name', '')}): {asset_name} ...")
+    tmp_path, nbytes = _download_verified_temp(
+        download_url,
+        target_dir=tmp_dir,
+        asset_name=asset_name,
+        expected_sha256=expected_sha,
+        prefix="splyra_plugin_",
+        suffix=ext,
+        timeout=max(timeout, 60.0),
+    )
+    return tmp_path, {
+        "tag": rel.get("tag_name") or "",
+        "asset": asset_name,
+        "bytes": nbytes,
+        "sha256": expected_sha,
+    }
+
+
+def _merge_official_catalog(device_payload):
+    raw_plugins = device_payload.get("plugins") if isinstance(device_payload, dict) else []
+    if not isinstance(raw_plugins, list):
+        raw_plugins = []
+    merged = [dict(p) for p in raw_plugins if isinstance(p, dict)]
+    by_mod = {str(p.get("module", "")).lower(): p for p in merged}
+
+    for spec in OFFICIAL_PLUGINS.values():
+        key = spec["module"].lower()
+        if key in by_mod:
+            by_mod[key].setdefault("repo", spec["repo"])
+            by_mod[key].setdefault("releasesUrl", spec["releases_url"])
+            by_mod[key].setdefault("official", True)
+        else:
+            merged.append({
+                "module": spec["module"],
+                "pluginId": spec["plugin_id"],
+                "version": "",
+                "description": f"Official {spec['module']} plugin ({spec['repo']})",
+                "abiVersion": 1,
+                "loaded": False,
+                "available": False,
+                "installed": False,
+                "source": "official",
+                "path": "",
+                "error": "not installed",
+                "official": True,
+                "repo": spec["repo"],
+                "releasesUrl": spec["releases_url"],
+            })
+    return merged
+
+
+def cmd_plugin(args):
+    """Manage Splyra native plugins on the connected device."""
+    sub = args.plugin_command
+    json_mode = bool(getattr(args, "json", False))
+    timeout = float(getattr(args, "timeout", 60.0))
+    ensure_device()
+
+    if sub == "list":
+        ok, response, _ = _decode_splyra_broadcast(
+            "com.kulipai.splyra.ACTION_PLUGIN", [("op", "list")], timeout=timeout
+        )
+        if not ok:
+            abort_cli(response or "查询设备插件列表失败")
+        try:
+            payload = json.loads(response)
+        except json.JSONDecodeError:
+            abort_cli(f"设备返回了非 JSON 插件列表: {response}")
+        merged = _merge_official_catalog(payload)
+        abi = payload.get("abi", "arm64-v8a")
+        pdir = payload.get("pluginsDir", "")
+        if json_mode:
+            emit_json({"ok": True, "abi": abi, "pluginsDir": pdir, "plugins": merged})
+            return
+        print(f"设备架构: {abi}  插件目录: {pdir or '(sandbox)'}")
+        if not merged:
+            print("(未检测到插件)")
+            return
+        for p in merged:
+            mod = p.get("module", "?")
+            pid = p.get("pluginId", mod)
+            ver = p.get("version") or "-"
+            if p.get("loaded"):
+                status = "loaded"
+            elif p.get("installed"):
+                status = "installed"
+            else:
+                status = "not-installed"
+            src = p.get("source") or "none"
+            extra = p.get("path") or p.get("repo") or p.get("error") or ""
+            print(f"  - {mod:8s} ({pid})  ver={ver:8s}  status={status:13s}  abi=v{p.get('abiVersion', 1)}  src={src:8s}  {extra}")
+        return
+
+    if sub == "install":
+        target = args.target
+        temp_download = None
+        dl_meta = None
+        if os.path.isfile(target):
+            local_file = target
+        else:
+            spec = _resolve_official_plugin(target)
+            if spec is None or os.path.sep in target or target.lower().endswith((".so", ".zip")):
+                abort_cli(f"本地插件文件不存在且未匹配官方插件别名（支持 emu）: {target}")
+            local_file, dl_meta = _download_official_plugin(
+                spec,
+                version=getattr(args, "version", None),
+                repo_override=getattr(args, "repo", None),
+                timeout=timeout,
+                quiet=json_mode,
+            )
+            temp_download = local_file
+
+        ext = os.path.splitext(local_file)[1] or ".so"
+        stage_dir = f"/sdcard/Android/media/{MODULE_PKG}"
+        stage_remote = f"{stage_dir}/.plugin_stage_{os.getpid()}_{int(time.time() * 1000)}{ext}"
+        try:
+            adb_shell_argv("mkdir", "-p", stage_dir, check=False)
+            out, err = adb_cmd("push", local_file, stage_remote)
+            if out is None:
+                abort_cli(f"ADB 推送插件临时文件失败: {err}")
+            ok, response, _ = _decode_splyra_broadcast(
+                "com.kulipai.splyra.ACTION_PLUGIN",
+                [("op", "install"), ("stage_path", stage_remote)],
+                timeout=timeout,
+            )
+            if not ok:
+                abort_cli(response or "设备端安装插件失败")
+            try:
+                res_obj = json.loads(response)
+            except json.JSONDecodeError:
+                abort_cli(f"设备端返回异常响应: {response}")
+            plugin = res_obj.get("plugin") or {}
+            if dl_meta:
+                res_obj["download"] = dl_meta
+            if json_mode:
+                emit_json(res_obj)
+                return
+            log_success(
+                f"插件已安装: {plugin.get('module')} ({plugin.get('pluginId')}) "
+                f"v{plugin.get('version', '?')} [ABI v{plugin.get('abiVersion', 1)}]"
+            )
+            if plugin.get("path"):
+                print(f"  路径: {plugin['path']}")
+        finally:
+            adb_shell_argv("rm", "-f", stage_remote, check=False)
+            if temp_download and os.path.exists(temp_download):
+                try:
+                    os.unlink(temp_download)
+                except OSError:
+                    pass
+        return
+
+    if sub == "remove":
+        ok, response, _ = _decode_splyra_broadcast(
+            "com.kulipai.splyra.ACTION_PLUGIN",
+            [("op", "remove"), ("name", args.name)],
+            timeout=timeout,
+        )
+        if not ok:
+            abort_cli(response or f"移除插件失败: {args.name}")
+        try:
+            res_obj = json.loads(response)
+        except json.JSONDecodeError:
+            abort_cli(f"设备端返回异常响应: {response}")
+        if json_mode:
+            emit_json(res_obj)
+            return
+        removed = res_obj.get("removed") or {}
+        log_success(f"插件已移除: {removed.get('module', args.name)} ({removed.get('pluginId', '')})")
+        return
 
 
 def cmd_eval(args):
@@ -5415,6 +5687,22 @@ def main():
     p_sandbox_reset.add_argument("--timeout", type=float, default=15.0, help="IPC 超时秒数")
     p_sandbox_reset.add_argument("--json", action="store_true", help="输出 JSON")
 
+    p_plugin = subparsers.add_parser("plugin", help="管理设备端原生插件 (如 Emu / 自定义 .so)")
+    plugin_sub = p_plugin.add_subparsers(dest="plugin_command", required=True)
+    p_plugin_list = plugin_sub.add_parser("list", help="列出设备端已安装及官方可下载插件")
+    p_plugin_list.add_argument("--timeout", type=float, default=15.0, help="IPC 超时秒数")
+    p_plugin_list.add_argument("--json", action="store_true", help="输出 JSON")
+    p_plugin_install = plugin_sub.add_parser("install", help="安装插件（传入官方名如 emu，或本地 .so/.zip 路径）")
+    p_plugin_install.add_argument("target", help="官方插件名（如 emu）或本地 .so / .zip 路径")
+    p_plugin_install.add_argument("--version", default=None, help="指定官方 Release tag（如 v0.1.0，默认 latest）")
+    p_plugin_install.add_argument("--repo", default=None, help="覆盖官方插件 GitHub 仓库（owner/repo）")
+    p_plugin_install.add_argument("--timeout", type=float, default=60.0, help="下载/安装超时秒数")
+    p_plugin_install.add_argument("--json", action="store_true", help="输出 JSON")
+    p_plugin_remove = plugin_sub.add_parser("remove", help="移除已导入的原生插件")
+    p_plugin_remove.add_argument("name", help="插件模块名或别名（如 emu / Emu / splyra-emu）")
+    p_plugin_remove.add_argument("--timeout", type=float, default=15.0, help="IPC 超时秒数")
+    p_plugin_remove.add_argument("--json", action="store_true", help="输出 JSON")
+
     p_repl = subparsers.add_parser("repl", help="进入类似 Frida 的交互式 Lua 终端")
     p_repl.add_argument("-p", "--package", default=argparse.SUPPRESS, help="目标应用包名或片段 (自动匹配并拉起)")
     p_repl.add_argument("-s", "-l", "--script", "--lua", default=argparse.SUPPRESS, help="进入 REPL 前先推送 Lua/.luac 脚本")
@@ -5471,7 +5759,7 @@ def main():
         cmd_uninstall(args)
         return
 
-    if args.subcommand in ("info", "reload", "scope", "push", "scripts", "log", "logs", "run", "eval", "repl", "watch", "sandbox") or args.top_eval or args.package or args.script or getattr(args, "project", None):
+    if args.subcommand in ("info", "reload", "scope", "push", "scripts", "log", "logs", "run", "eval", "repl", "watch", "sandbox", "plugin") or args.top_eval or args.package or args.script or getattr(args, "project", None):
         ensure_device()
 
     if args.subcommand == "info":
@@ -5496,6 +5784,8 @@ def main():
         cmd_eval(args)
     elif args.subcommand == "sandbox":
         cmd_sandbox(args)
+    elif args.subcommand == "plugin":
+        cmd_plugin(args)
     elif args.subcommand == "repl":
         cmd_repl(args)
     elif args.subcommand == "watch":

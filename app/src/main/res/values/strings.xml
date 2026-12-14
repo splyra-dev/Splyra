@@ -591,4 +591,17 @@
     <string name="settings_plugins_import_fail">Plugin import failed: %1$s</string>
     <string name="settings_plugins_removed">Plugin removed: %1$s</string>
     <string name="settings_plugins_remove_fail">Failed to remove plugin</string>
+    <string name="plugins_page_title">Native Plugins</string>
+    <string name="plugins_overview_title">Splyra Plugin Runtime (ABI v1)</string>
+    <string name="plugins_overview_meta">ABI: %1$s · Installed: %2$d</string>
+    <string name="plugins_cli_hint">CLI quick install: ./splyra plugin install emu</string>
+    <string name="plugins_import_action">Import .so / .zip</string>
+    <string name="plugins_reinstall_action">Update / Reinstall</string>
+    <string name="plugins_download_releases">Download Releases</string>
+    <string name="plugins_releases_btn">Releases</string>
+    <string name="plugins_section_official">Official Extensions</string>
+    <string name="plugins_section_other">Detected / Custom Plugins</string>
+    <string name="plugins_other_empty">No other runtime or custom plugins detected.</string>
+    <string name="plugins_emu_fallback_desc">Unicorn ARM64 offline .so emulator plugin (loadElf / stubImport / uc:call) without target app injection.</string>
+    <string name="plugins_open_url_fail">Unable to open browser link</string>
 </resources>

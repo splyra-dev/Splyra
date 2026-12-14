@@ -44,6 +44,7 @@
                 <action android:name="com.kulipai.splyra.ACTION_SCOPE" />
                 <action android:name="com.kulipai.splyra.ACTION_SCRIPT" />
                 <action android:name="com.kulipai.splyra.ACTION_SANDBOX" />
+                <action android:name="com.kulipai.splyra.ACTION_PLUGIN" />
             </intent-filter>
         </receiver>
 

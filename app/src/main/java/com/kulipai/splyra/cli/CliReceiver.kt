@@ -37,6 +37,7 @@ class CliReceiver : BroadcastReceiver() {
         const val ACTION_SCOPE = "com.kulipai.splyra.ACTION_SCOPE"
         const val ACTION_SCRIPT = "com.kulipai.splyra.ACTION_SCRIPT"
         const val ACTION_SANDBOX = "com.kulipai.splyra.ACTION_SANDBOX"
+        const val ACTION_PLUGIN = "com.kulipai.splyra.ACTION_PLUGIN"
         private val VALID_REMOTE_NAME = Regex("[A-Za-z0-9._-]+")
 
         private fun isValidRemoteName(name: String?): Boolean {
@@ -66,6 +67,10 @@ class CliReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == ACTION_SANDBOX) {
             handleSandboxAction(context, intent)
+            return
+        }
+        if (intent.action == ACTION_PLUGIN) {
+            handlePluginAction(context, intent)
             return
         }
         // 等待 Service 绑定 (如果当前进程刚冷启动)
@@ -220,61 +225,35 @@ class CliReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun handleSandboxAction(context: Context, intent: Intent) {
+    private fun encodeB64(text: String): String =
+        "B64:" + Base64.encodeToString(text.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+
+    private fun runAsyncBroadcast(
+        workerName: String,
+        timeoutMs: Long = 55_000L,
+        block: () -> Pair<Int, String>,
+    ) {
         val pending = goAsync()
-        val operation = intent.getStringExtra("op")
-        val source = intent.getStringExtra("code") ?: ""
-        if (operation == "eval" && source.isBlank()) {
-            pending.resultCode = 1
-            pending.resultData = "B64:" + Base64.encodeToString("ERROR: Empty Lua source".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-            pending.finish()
-            return
-        }
-        if (operation == "eval" && source.toByteArray(Charsets.UTF_8).size > 24 * 1024) {
-            pending.resultCode = 1
-            pending.resultData = "B64:" + Base64.encodeToString("ERROR: Lua source exceeds the 24 KiB broadcast limit".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-            pending.finish()
-            return
-        }
-        val appContext = context.applicationContext
         val responseCode = AtomicInteger(1)
-        val responseText = AtomicReference("Sandbox operation failed")
+        val responseText = AtomicReference(encodeB64("ERROR: Operation failed"))
         Thread({
             val worker = Thread({
                 try {
-                    when (operation) {
-                        "eval" -> {
-                            val res = runBlocking { HostSandboxRunner.evalDetailed(appContext, source) }
-                            responseCode.set(if (res.ok) 0 else 1)
-                            val payload = formatSandboxEvalOutput(res)
-                            responseText.set("B64:" + Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
-                        }
-                        "reset" -> {
-                            runBlocking { HostSandboxRunner.reset(appContext) }
-                            responseCode.set(0)
-                            responseText.set("B64:" + Base64.encodeToString("Sandbox reset".toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
-                        }
-                        "status" -> {
-                            check(PluginManager.ensureSandboxReady(appContext)) { "Host Sandbox initialization failed" }
-                            val plugins = HostSandboxNative.nativeListPluginsJson()
-                            responseCode.set(0)
-                            responseText.set("B64:" + Base64.encodeToString(plugins.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
-                        }
-                        else -> error("Unknown sandbox operation: $operation")
-                    }
+                    val (code, payload) = block()
+                    responseCode.set(code)
+                    responseText.set(encodeB64(payload))
                 } catch (t: Throwable) {
                     responseCode.set(1)
-                    val error = "ERROR: ${t.message ?: t.javaClass.simpleName}"
-                    responseText.set("B64:" + Base64.encodeToString(error.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+                    responseText.set(encodeB64("ERROR: ${t.message ?: t.javaClass.simpleName}"))
                 }
-            }, "SplyraSandboxCliWorker").apply { isDaemon = true }
+            }, "${workerName}Worker").apply { isDaemon = true }
             worker.start()
             try {
-                worker.join(55_000L)
+                worker.join(timeoutMs)
                 if (worker.isAlive) {
                     worker.interrupt()
                     pending.resultCode = 2
-                    pending.resultData = "B64:" + Base64.encodeToString("ERROR: Sandbox operation timed out".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                    pending.resultData = encodeB64("ERROR: Operation timed out")
                 } else {
                     pending.resultCode = responseCode.get()
                     pending.resultData = responseText.get()
@@ -282,11 +261,84 @@ class CliReceiver : BroadcastReceiver() {
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 pending.resultCode = 2
-                pending.resultData = "B64:" + Base64.encodeToString("ERROR: Sandbox operation interrupted".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                pending.resultData = encodeB64("ERROR: Operation interrupted")
             } finally {
                 pending.finish()
             }
-        }, "SplyraSandboxCliSupervisor").apply { isDaemon = true }.start()
+        }, "${workerName}Supervisor").apply { isDaemon = true }.start()
+    }
+
+    private fun handleSandboxAction(context: Context, intent: Intent) {
+        val operation = intent.getStringExtra("op")
+        val source = intent.getStringExtra("code") ?: ""
+        if (operation == "eval" && source.isBlank()) {
+            setResultCode(1)
+            setResultData(encodeB64("ERROR: Empty Lua source"))
+            return
+        }
+        if (operation == "eval" && source.toByteArray(Charsets.UTF_8).size > 24 * 1024) {
+            setResultCode(1)
+            setResultData(encodeB64("ERROR: Lua source exceeds the 24 KiB broadcast limit"))
+            return
+        }
+        val appContext = context.applicationContext
+        runAsyncBroadcast("SplyraSandboxCli") {
+            when (operation) {
+                "eval" -> {
+                    val res = runBlocking { HostSandboxRunner.evalDetailed(appContext, source) }
+                    val code = if (res.ok) 0 else 1
+                    code to formatSandboxEvalOutput(res)
+                }
+                "reset" -> {
+                    runBlocking { HostSandboxRunner.reset(appContext) }
+                    0 to "Sandbox reset"
+                }
+                "status" -> {
+                    check(PluginManager.ensureSandboxReady(appContext)) { "Host Sandbox initialization failed" }
+                    0 to HostSandboxNative.nativeListPluginsJson()
+                }
+                else -> error("Unknown sandbox operation: $operation")
+            }
+        }
+    }
+
+    private fun handlePluginAction(context: Context, intent: Intent) {
+        val operation = intent.getStringExtra("op")
+        val appContext = context.applicationContext
+        runAsyncBroadcast("SplyraPluginCli") {
+            when (operation) {
+                "list" -> {
+                    0 to PluginManager.listPluginsPayloadJson(appContext)
+                }
+                "install" -> {
+                    val stagePath = intent.getStringExtra("stage_path")?.trim().orEmpty()
+                    require(stagePath.isNotEmpty()) { "Missing 'stage_path' extra" }
+                    val stageFile = File(stagePath)
+                    try {
+                        val installed = PluginManager.importPluginFromFile(appContext, stageFile).getOrThrow()
+                        val payload = JSONObject().apply {
+                            put("ok", true)
+                            put("abi", PluginManager.primaryAbi())
+                            put("plugin", installed.toJsonObject())
+                        }.toString()
+                        0 to payload
+                    } finally {
+                        runCatching { if (stageFile.exists()) stageFile.delete() }
+                    }
+                }
+                "remove" -> {
+                    val name = intent.getStringExtra("name")?.trim().orEmpty()
+                    require(name.isNotEmpty()) { "Missing 'name' extra" }
+                    val removed = PluginManager.removePluginByName(appContext, name).getOrThrow()
+                    val payload = JSONObject().apply {
+                        put("ok", true)
+                        put("removed", removed.toJsonObject())
+                    }.toString()
+                    0 to payload
+                }
+                else -> error("Unknown plugin operation: $operation")
+            }
+        }
     }
 
     private fun handleScriptAction(receiverContext: Context, service: XposedService, intent: Intent) {
