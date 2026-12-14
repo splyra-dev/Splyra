@@ -5,11 +5,14 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -88,6 +91,9 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.kulipai.splyra.R
 import com.kulipai.splyra.project.DeploymentRepository
 import com.kulipai.splyra.project.ProjectFileNode
@@ -112,15 +118,24 @@ import com.kulipai.splyra.ui.components.motion.SplyraBlurText
 import com.kulipai.splyra.ui.components.motion.SplyraBlurTransitions
 import com.kulipai.splyra.ui.components.rememberGlassMenuState
 import com.kulipai.splyra.ui.editor.CodeFormatter
+import com.kulipai.splyra.ui.editor.LuaContextAnalyzer
+import com.kulipai.splyra.ui.editor.LuaSyntaxChecker
+import com.kulipai.splyra.ui.editor.LuaSyntaxIssue
+import com.kulipai.splyra.ui.editor.SignatureHelpInfo
 import com.kulipai.splyra.ui.editor.SoraTextMateManager
+import com.kulipai.splyra.ui.editor.SplyraCompletionAdapter
+import com.kulipai.splyra.ui.editor.SplyraCompletionLayout
 import com.kulipai.splyra.ui.editor.SplyraLuaCompletionCatalog
 import com.kulipai.splyra.ui.theme.LocalSplyraDarkTheme
 import io.github.libxposed.service.XposedService
 import io.github.rosemoe.sora.event.ContentChangeEvent
+import io.github.rosemoe.sora.event.SelectionChangeEvent
 import io.github.rosemoe.sora.text.Content
 import io.github.rosemoe.sora.widget.CodeEditor
 import io.github.rosemoe.sora.widget.EditorSearcher.SearchOptions
 import io.github.rosemoe.sora.widget.component.EditorAutoCompletion
+import io.github.rosemoe.sora.widget.component.EditorDiagnosticTooltipWindow
+import io.github.rosemoe.sora.widget.style.DiagnosticIndicatorStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -163,10 +178,12 @@ import java.io.File
 private class OpenFileTab(
     val file: File,
     val relativePath: String,
-    val content: Content,
+    var content: Content,
+    lastSavedText: String = content.toString(),
     isDirty: Boolean = false,
 ) {
     var isDirty by mutableStateOf(isDirty)
+    var lastSavedText: String = lastSavedText
 }
 
 private data class QuickSymbol(
@@ -269,6 +286,23 @@ fun ProjectEditorScreen(
     var appliedTabPath by remember(projectId) { mutableStateOf<String?>(null) }
     var isApplyingProgrammaticChange by remember { mutableStateOf(false) }
 
+    val editorPrefs = remember(context) {
+        context.applicationContext.getSharedPreferences("splyra_editor_prefs", android.content.Context.MODE_PRIVATE)
+    }
+    var syntaxCheckEnabled by remember {
+        mutableStateOf(editorPrefs.getBoolean("syntax_check_enabled", false))
+    }
+    var signatureHelpEnabled by remember {
+        mutableStateOf(editorPrefs.getBoolean("signature_help_enabled", false))
+    }
+
+    var syntaxIssue by remember { mutableStateOf<LuaSyntaxIssue?>(null) }
+    val latestSyntaxIssueRef = remember { java.util.concurrent.atomic.AtomicReference<LuaSyntaxIssue?>(null) }
+    var syntaxRevision by remember { mutableIntStateOf(0) }
+    var cursorPos by remember { mutableStateOf(0 to 0) }
+    var signatureHelp by remember { mutableStateOf<SignatureHelpInfo?>(null) }
+    var dismissedSigCallKey by remember { mutableStateOf<String?>(null) }
+
     val menuState = rememberGlassMenuState()
     val shaderSupported = isRuntimeShaderSupported()
     val menuBackdrop = if (shaderSupported) rememberKyantLayerBackdrop() else null
@@ -327,11 +361,42 @@ fun ProjectEditorScreen(
         activeTabIndex = openTabs.lastIndex
     }
 
+    fun syncActiveTabContent(commitComposing: Boolean = false) {
+        val ed = editorRef ?: return
+        val tab = openTabs.getOrNull(activeTabIndex) ?: return
+        if (appliedTabPath != tab.file.absolutePath) return
+        if (commitComposing && ed.hasComposingText()) {
+            runCatching { ed.restartInput() }
+        }
+        if (ed.text !== tab.content) {
+            tab.content = ed.text
+            tab.isDirty = true
+        }
+    }
+
     fun saveTab(tab: OpenFileTab): Boolean {
+        if (appliedTabPath == tab.file.absolutePath) {
+            syncActiveTabContent(commitComposing = true)
+        }
+        val text = tab.content.toString()
         return runCatching {
-            tab.file.parentFile?.mkdirs()
-            tab.file.writeText(tab.content.toString(), Charsets.UTF_8)
+            val parent = tab.file.parentFile
+            parent?.mkdirs()
+            val tmpFile = if (parent != null) File(parent, ".${tab.file.name}.splyra.tmp") else null
+            if (tmpFile != null) {
+                tmpFile.writeText(text, Charsets.UTF_8)
+                if (!tmpFile.renameTo(tab.file)) {
+                    tmpFile.delete()
+                    tab.file.writeText(text, Charsets.UTF_8)
+                }
+            } else {
+                tab.file.writeText(text, Charsets.UTF_8)
+            }
+            tab.lastSavedText = text
             tab.isDirty = false
+            if (syntaxCheckEnabled) {
+                syntaxRevision++
+            }
             true
         }.onFailure { err ->
             toast.error(context.getString(R.string.editor_save_failed, tab.file.name, err.message ?: ""))
@@ -339,9 +404,11 @@ fun ProjectEditorScreen(
     }
 
     fun saveAllDirtyTabs(showFeedback: Boolean = false): Int {
+        syncActiveTabContent(commitComposing = true)
         var saved = 0
         for (tab in openTabs) {
-            if (tab.isDirty && saveTab(tab)) {
+            val currentText = tab.content.toString()
+            if ((tab.isDirty || currentText != tab.lastSavedText) && saveTab(tab)) {
                 saved++
             }
         }
@@ -439,15 +506,77 @@ fun ProjectEditorScreen(
         val tab = activeTab ?: return@LaunchedEffect
         isApplyingProgrammaticChange = true
         try {
-            SoraTextMateManager.applyThemeAndLanguage(ed, tab.file, isDark)
+            SoraTextMateManager.applyThemeAndLanguage(ed, tab.file, isDark, activeProject.dir)
             if (appliedTabPath != tab.file.absolutePath || ed.text !== tab.content) {
                 ed.setText(tab.content, true, null)
                 appliedTabPath = tab.file.absolutePath
             }
             canUndo = ed.canUndo()
             canRedo = ed.canRedo()
+            syntaxRevision++
         } finally {
             isApplyingProgrammaticChange = false
+        }
+    }
+
+    LaunchedEffect(activeTab?.file?.absolutePath, syntaxRevision, syntaxCheckEnabled) {
+        val tab = activeTab
+        if (!syntaxCheckEnabled || tab == null || !tab.file.name.endsWith(".lua", ignoreCase = true)) {
+            latestSyntaxIssueRef.set(null)
+            syntaxIssue = null
+            editorRef?.let { ed ->
+                runCatching {
+                    ed.getComponent(EditorDiagnosticTooltipWindow::class.java).apply {
+                        dismiss()
+                        isEnabled = false
+                    }
+                }
+                ed.invalidateDiagnostics()
+                ed.invalidate()
+            }
+            return@LaunchedEffect
+        }
+        editorRef?.let { ed ->
+            runCatching {
+                ed.getComponent(EditorDiagnosticTooltipWindow::class.java).isEnabled = true
+            }
+        }
+        delay(120L)
+        val snapshot = editorRef?.takeIf { appliedTabPath == tab.file.absolutePath }?.text?.toString()
+            ?: tab.content.toString()
+        val issue = withContext(Dispatchers.Default) {
+            LuaSyntaxChecker.check(snapshot)
+        }
+        val prevIssue = latestSyntaxIssueRef.getAndSet(issue)
+        syntaxIssue = issue
+        editorRef?.let { ed ->
+            if (issue == null || prevIssue?.line != issue.line || prevIssue.message != issue.message) {
+                runCatching { ed.getComponent(EditorDiagnosticTooltipWindow::class.java).dismiss() }
+            }
+            ed.invalidateDiagnostics()
+            ed.invalidate()
+        }
+    }
+
+    LaunchedEffect(activeTab?.file?.absolutePath, cursorPos, syntaxRevision, signatureHelpEnabled) {
+        val tab = activeTab
+        if (!signatureHelpEnabled || tab == null || !tab.file.name.endsWith(".lua", ignoreCase = true)) {
+            signatureHelp = null
+            return@LaunchedEffect
+        }
+        delay(60L)
+        val snapshot = editorRef?.takeIf { appliedTabPath == tab.file.absolutePath }?.text?.toString()
+            ?: tab.content.toString()
+        val (line, col) = cursorPos
+        val sig = withContext(Dispatchers.Default) {
+            LuaContextAnalyzer.resolveSignatureHelp(snapshot, line, col)
+        }
+        val callKey = sig?.let { "${it.ownerName.orEmpty()}.${it.functionName}" }
+        if (callKey == null || callKey != dismissedSigCallKey) {
+            if (callKey == null) dismissedSigCallKey = null
+            signatureHelp = sig
+        } else {
+            signatureHelp = null
         }
     }
 
@@ -498,8 +627,22 @@ fun ProjectEditorScreen(
         }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                saveAllDirtyTabs(showFeedback = false)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            saveAllDirtyTabs(showFeedback = false)
             editorRef?.release()
             editorRef = null
         }
@@ -699,11 +842,17 @@ fun ProjectEditorScreen(
                                             val tab = activeTab
                                             val ed = editorRef
                                             if (tab != null && ed != null) {
-                                                CodeFormatter.formatCode(tab.file.name, ed.text.toString())
+                                                val currentText = ed.text.toString()
+                                                CodeFormatter.formatCode(tab.file.name, currentText)
                                                     .onSuccess { formatted ->
-                                                        if (formatted != ed.text.toString()) {
-                                                            ed.setText(formatted)
+                                                        if (formatted != currentText) {
+                                                            if (ed.text !== tab.content) {
+                                                                tab.content = ed.text
+                                                            }
+                                                            ed.text.replace(0, ed.text.length, formatted)
                                                             tab.isDirty = true
+                                                            canUndo = ed.canUndo()
+                                                            canRedo = ed.canRedo()
                                                             toast.success(context.getString(R.string.editor_formatted, tab.file.name))
                                                         } else {
                                                             toast.info(context.getString(R.string.editor_format_ok))
@@ -722,6 +871,35 @@ fun ProjectEditorScreen(
                                         icon = SplyraEditorIcons.WordWrap,
                                         selected = wordWrap,
                                         onClick = { wordWrap = !wordWrap },
+                                    ),
+                                    GlassMenuItem(
+                                        id = "syntax_check",
+                                        label = context.getString(R.string.editor_syntax_check),
+                                        summary = context.getString(if (syntaxCheckEnabled) R.string.editor_on else R.string.editor_off),
+                                        icon = MiuixIcons.Edit,
+                                        selected = syntaxCheckEnabled,
+                                        onClick = {
+                                            val next = !syntaxCheckEnabled
+                                            syntaxCheckEnabled = next
+                                            editorPrefs.edit().putBoolean("syntax_check_enabled", next).apply()
+                                            if (next) syntaxRevision++
+                                        },
+                                    ),
+                                    GlassMenuItem(
+                                        id = "signature_help",
+                                        label = context.getString(R.string.editor_signature_help),
+                                        summary = context.getString(if (signatureHelpEnabled) R.string.editor_on else R.string.editor_off),
+                                        icon = MiuixIcons.Regular.Notes,
+                                        selected = signatureHelpEnabled,
+                                        onClick = {
+                                            val next = !signatureHelpEnabled
+                                            signatureHelpEnabled = next
+                                            editorPrefs.edit().putBoolean("signature_help_enabled", next).apply()
+                                            if (!next) {
+                                                dismissedSigCallKey = null
+                                                signatureHelp = null
+                                            }
+                                        },
                                     ),
                                     GlassMenuItem(
                                         id = "log_file",
@@ -750,6 +928,7 @@ fun ProjectEditorScreen(
                                                         isApplyingProgrammaticChange = true
                                                         try {
                                                             manifestTab.content.replace(0, manifestTab.content.length, newText)
+                                                            manifestTab.lastSavedText = newText
                                                             manifestTab.isDirty = false
                                                             if (activeTab?.file?.absolutePath == manifestTab.file.absolutePath) {
                                                                 editorRef?.setText(manifestTab.content, true, null)
@@ -1023,11 +1202,25 @@ fun ProjectEditorScreen(
 
                                         isApplyingProgrammaticChange = true
                                         try {
-                                            SoraTextMateManager.applyThemeAndLanguage(this, initialTab.file, isDark)
+                                            SoraTextMateManager.applyThemeAndLanguage(this, initialTab.file, isDark, activeProject.dir)
                                             setText(initialTab.content, true, null)
                                             appliedTabPath = initialTab.file.absolutePath
                                         } finally {
                                             isApplyingProgrammaticChange = false
+                                        }
+
+                                        getComponent(EditorAutoCompletion::class.java).apply {
+                                            setLayout(SplyraCompletionLayout())
+                                            setAdapter(SplyraCompletionAdapter(SoraTextMateManager.monoTypeface(ctx)))
+                                            setCompletionWndPositionMode(EditorAutoCompletion.WINDOW_POS_MODE_FULL_WIDTH_ALWAYS)
+                                            setMaxHeight((240 * ctx.resources.displayMetrics.density).toInt())
+                                        }
+                                        diagnosticIndicatorStyle = DiagnosticIndicatorStyle.WAVY_LINE
+                                        runCatching {
+                                            getComponent(EditorDiagnosticTooltipWindow::class.java).isEnabled = syntaxCheckEnabled
+                                        }
+                                        registerDiagnosticProvider { container ->
+                                            latestSyntaxIssueRef.get()?.let { container.addDiagnostic(LuaSyntaxChecker.toDiagnosticRegion(it)) }
                                         }
 
                                         subscribeEvent(ContentChangeEvent::class.java) { event, _ ->
@@ -1035,7 +1228,18 @@ fun ProjectEditorScreen(
                                                 currentActiveTab?.isDirty = true
                                                 if (event.action == ContentChangeEvent.ACTION_INSERT) {
                                                     val ch = event.changedText.toString()
-                                                    if (ch.endsWith(".") || ch.endsWith(":")) {
+                                                    val shouldTrigger = ch.endsWith(".") || ch.endsWith(":") ||
+                                                        (
+                                                            (ch.endsWith("\"") || ch.endsWith("'")) &&
+                                                                run {
+                                                                    val curLine = this.cursor.leftLine
+                                                                    val curCol = this.cursor.leftColumn
+                                                                    val lineStr = this.text.getLineString(curLine)
+                                                                    val before = lineStr.substring(0, curCol.coerceIn(0, lineStr.length))
+                                                                    LuaContextAnalyzer.detectStringContext(before) != null
+                                                                }
+                                                            )
+                                                    if (shouldTrigger) {
                                                         post {
                                                             runCatching {
                                                                 getComponent(EditorAutoCompletion::class.java).requireCompletion()
@@ -1044,8 +1248,13 @@ fun ProjectEditorScreen(
                                                     }
                                                 }
                                             }
+                                            syntaxRevision++
+                                            cursorPos = this.cursor.leftLine to this.cursor.leftColumn
                                             canUndo = this.canUndo()
                                             canRedo = this.canRedo()
+                                        }
+                                        subscribeEvent(SelectionChangeEvent::class.java) { event, _ ->
+                                            cursorPos = event.left.line to event.left.column
                                         }
                                         editorRef = this
                                     }
@@ -1067,6 +1276,21 @@ fun ProjectEditorScreen(
                                     }
                                 },
                         )
+
+                        // Floating live parameter signature help card
+                        signatureHelp?.let { sig ->
+                            SignatureHelpOverlayCard(
+                                info = sig,
+                                isDark = isDark,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                onDismiss = {
+                                    dismissedSigCallKey = "${sig.ownerName.orEmpty()}.${sig.functionName}"
+                                    signatureHelp = null
+                                },
+                            )
+                        }
                     }
 
                         if (showSandboxConsole) {
@@ -1165,6 +1389,23 @@ fun ProjectEditorScreen(
                                 },
                             )
                         }
+                    }
+
+                    syntaxIssue?.let { issue ->
+                        HorizontalDivider()
+                        DiagnosticStatusStrip(
+                            issue = issue,
+                            onJumpToIssue = {
+                                editorRef?.let { ed ->
+                                    val targetLine = (issue.line - 1).coerceIn(0, (ed.lineCount - 1).coerceAtLeast(0))
+                                    runCatching {
+                                        ed.setSelection(targetLine, 0)
+                                        ed.ensureSelectionVisible()
+                                        ed.requestFocus()
+                                    }
+                                }
+                            },
+                        )
                     }
 
                     HorizontalDivider()
@@ -2377,4 +2618,165 @@ private fun SandboxConsoleLineRow(
         fontFamily = FontFamily.Monospace,
         modifier = Modifier.fillMaxWidth(),
     )
+}
+
+@Composable
+private fun DiagnosticStatusStrip(
+    issue: LuaSyntaxIssue,
+    onJumpToIssue: () -> Unit,
+) {
+    val colors = MiuixTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.error.copy(alpha = 0.08f))
+            .clickable(onClick = onJumpToIssue)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(colors.error),
+        )
+        Text(
+            text = "${issue.line}: ${issue.message}",
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            color = colors.error,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun SignatureHelpOverlayCard(
+    info: SignatureHelpInfo,
+    isDark: Boolean,
+    modifier: Modifier = Modifier,
+    onDismiss: () -> Unit,
+) {
+    val colors = MiuixTheme.colorScheme
+    val cardBg = if (isDark) Color(0xF51E212B) else Color(0xFAFAFAFC)
+    val borderColor = if (isDark) Color(0xFF353B4B) else Color(0xFFD8DCE6)
+    val activeParamColor = if (isDark) Color(0xFF93B4FF) else Color(0xFF3B5BDB)
+    val primaryText = if (isDark) Color(0xFFE6EAF2) else Color(0xFF1F2329)
+    val mutedText = if (isDark) Color(0xFF9BA3B4) else Color(0xFF646D7A)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(cardBg)
+            .border(1.dp, borderColor, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        val visibleSigs = info.signatures.take(4)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                for (sig in visibleSigs) {
+                    val paramCount = sig.params.size
+                    val activeHighlightIdx = if (paramCount > 0 && sig.params.last() == "..." && info.activeParamIndex >= paramCount - 1) {
+                        paramCount - 1
+                    } else {
+                        info.activeParamIndex
+                    }
+                    val sigText = buildAnnotatedString {
+                        withStyle(SpanStyle(color = primaryText)) {
+                            append(info.functionName)
+                            append("(")
+                        }
+                        sig.params.forEachIndexed { idx, p ->
+                            if (idx > 0) {
+                                withStyle(SpanStyle(color = mutedText)) {
+                                    append(", ")
+                                }
+                            }
+                            if (idx == activeHighlightIdx) {
+                                withStyle(SpanStyle(color = activeParamColor, fontWeight = FontWeight.Bold)) {
+                                    append(p)
+                                }
+                            } else {
+                                withStyle(SpanStyle(color = primaryText)) {
+                                    append(p)
+                                }
+                            }
+                        }
+                        withStyle(SpanStyle(color = primaryText)) {
+                            append(")")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = sigText,
+                            fontSize = 12.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val meta = buildString {
+                            if (sig.returnType.isNotEmpty()) append(sig.returnType)
+                            if (paramCount > 0) {
+                                if (isNotEmpty()) append(" · ")
+                                append("${(activeHighlightIdx + 1).coerceIn(1, paramCount)}/$paramCount")
+                            }
+                        }
+                        if (meta.isNotEmpty()) {
+                            Text(
+                                text = meta,
+                                fontSize = 11.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = mutedText,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onDismiss),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = MiuixIcons.Basic.Close,
+                    contentDescription = "dismiss signature",
+                    modifier = Modifier.size(13.dp),
+                    tint = colors.onSurfaceVariantSummary,
+                )
+            }
+        }
+        val leadDoc = visibleSigs.firstOrNull()?.doc.orEmpty()
+        if (leadDoc.isNotEmpty()) {
+            Text(
+                text = leadDoc,
+                fontSize = 11.sp,
+                color = mutedText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
 }

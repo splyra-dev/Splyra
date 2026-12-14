@@ -43,4 +43,7 @@ object HostSandboxNative {
 
     @JvmStatic
     external fun nativeProbePluginSo(soPath: String): String
+
+    @JvmStatic
+    external fun nativeCheckLuaSyntax(codeUtf8: ByteArray): ByteArray?
 }

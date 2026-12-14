@@ -382,6 +382,8 @@
     <string name="editor_format_ok">代码格式已整洁</string>
     <string name="editor_format_failed">格式化失败</string>
     <string name="editor_word_wrap">自动换行</string>
+    <string name="editor_syntax_check">实时语法检查</string>
+    <string name="editor_signature_help">函数参数提示</string>
     <string name="editor_on">已开启</string>
     <string name="editor_off">已关闭</string>
     <string name="editor_save_all">保存全部文件</string>

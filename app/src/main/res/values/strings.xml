@@ -382,6 +382,8 @@
     <string name="editor_format_ok">Code formatting is clean</string>
     <string name="editor_format_failed">Formatting failed</string>
     <string name="editor_word_wrap">Word wrap</string>
+    <string name="editor_syntax_check">Syntax check</string>
+    <string name="editor_signature_help">Parameter hints</string>
     <string name="editor_on">On</string>
     <string name="editor_off">Off</string>
     <string name="editor_save_all">Save all files</string>

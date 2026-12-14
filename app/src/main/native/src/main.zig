@@ -28,6 +28,7 @@ const syscall_lib = @import("lua_api/syscall_lib.zig");
 const memory_lib = @import("lua_api/memory_lib.zig");
 const repl_server = @import("repl/server.zig");
 const memory = @import("memory/mod.zig");
+const sync = @import("core/sync.zig");
 
 const TAG: [*:0]const u8 = "Splyra";
 const FLAG_ENABLE_REPL: jni.jint = 1;
@@ -1084,6 +1085,52 @@ fn hostSandboxNativeProbePluginSo(
     return newOwnedJsonJString(env, json);
 }
 
+var g_syntax_check_lock: sync.SpinLock = .{};
+var g_syntax_check_L: ?*lua.lua_State = null;
+
+fn hostSandboxNativeCheckLuaSyntax(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    code_bytes: jni.jbyteArray,
+) callconv(.c) jni.jbyteArray {
+    _ = cls;
+    if (code_bytes == null) return null;
+
+    const arr_len = env.*.*.GetArrayLength.?(env, @ptrCast(code_bytes));
+    const byte_len: usize = if (arr_len > 0) @intCast(arr_len) else 0;
+    const elems = env.*.*.GetByteArrayElements.?(env, code_bytes, null) orelse return null;
+    defer env.*.*.ReleaseByteArrayElements.?(env, code_bytes, elems, 2);
+
+    g_syntax_check_lock.lock();
+    defer g_syntax_check_lock.unlock();
+
+    if (g_syntax_check_L == null) {
+        g_syntax_check_L = lua.luaL_newstate();
+    }
+    const L = g_syntax_check_L orelse return null;
+    lua.lua_settop(L, 0);
+    defer lua.lua_settop(L, 0);
+
+    const code_ptr: [*]const u8 = @ptrCast(elems);
+    if (lua.luaL_loadbuffer(L, code_ptr, byte_len, "@check") == lua.LUA_OK) {
+        return null;
+    }
+
+    var err_len: usize = 0;
+    const err_ptr = lua.lua_tolstring(L, -1, &err_len);
+    if (err_ptr == null or err_len == 0) {
+        const fallback = "syntax error";
+        const j_arr = env.*.*.NewByteArray.?(env, @intCast(fallback.len)) orelse return null;
+        env.*.*.SetByteArrayRegion.?(env, j_arr, 0, @intCast(fallback.len), @ptrCast(fallback.ptr));
+        return j_arr;
+    }
+
+    const out_len: jni.jsize = @intCast(@min(err_len, 4096));
+    const j_arr = env.*.*.NewByteArray.?(env, out_len) orelse return null;
+    env.*.*.SetByteArrayRegion.?(env, j_arr, 0, out_len, @ptrCast(err_ptr));
+    return j_arr;
+}
+
 // ==================== 4. JNI 动态注册入口 (JNI_OnLoad) ====================
 const splyra_module_methods = [_]jni.JNINativeMethod{
     .{
@@ -1272,6 +1319,11 @@ const host_sandbox_methods = [_]jni.JNINativeMethod{
         .name = "nativeProbePluginSo",
         .signature = "(Ljava/lang/String;)Ljava/lang/String;",
         .fnPtr = @ptrCast(@constCast(&hostSandboxNativeProbePluginSo)),
+    },
+    .{
+        .name = "nativeCheckLuaSyntax",
+        .signature = "([B)[B",
+        .fnPtr = @ptrCast(@constCast(&hostSandboxNativeCheckLuaSyntax)),
     },
 };
 
