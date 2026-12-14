@@ -67,12 +67,22 @@ class SplyraCliTests(unittest.TestCase):
 
         self.assertNotIn("attachExistingThreadGroup", syscall_impl)
         self.assertIn("if ((req.flags & HW_FLAG_ALL_THREADS) != 0)", watch_impl)
-        self.assertIn("attachExistingThreadGroup(L, rid, &skipped_threads)", watch_impl)
+        self.assertIn("attachExistingThreadGroup(L, rid, &skipped_threads, &enumerated_threads)", watch_impl)
         self.assertIn("CMD_HWBP_ATTACH_TID", source)
         self.assertIn("allThreads cannot be combined with an explicit tid", watch_impl)
         self.assertIn('std.mem.eql(u8, std.mem.span(msg), "OPNOTSUPP")', source)
         self.assertIn('"allThreadsComplete"', watch_impl)
         self.assertIn('"threadsSkipped"', watch_impl)
+        attach_start = source.index("fn attachExistingThreadGroup(")
+        attach_end = source.index("/// Kernel.watchHw", attach_start)
+        attach_impl = source[attach_start:attach_end]
+        self.assertNotIn("std.os.linux.getdents64", attach_impl)
+        self.assertIn("bionic.opendir(path)", attach_impl)
+        self.assertIn("bionic.readdir(dir)", attach_impl)
+        self.assertIn("bionic.__errno()", attach_impl)
+        self.assertIn("enumerated += 1", attach_impl)
+        self.assertIn("if (enumerated == 0)", attach_impl)
+        self.assertIn("enumerated_threads > 0 and skipped_threads == 0", watch_impl)
 
     def test_native_hook_normalizes_c_prototype_to_ffi_function_pointer(self):
         source = (pathlib.Path(__file__).resolve().parents[1] / "app/src/main/native/src/lua_api/native_lib.zig").read_text(encoding="utf-8")
@@ -1736,6 +1746,119 @@ class SplyraCliTests(unittest.TestCase):
             self.assertIn("splyra.json", p_snap)
             self.assertIn("src/main.lua", p_snap)
             self.assertIn("src/sub/util.lua", p_snap)
+
+    def test_plugin_list_install_and_remove_cli(self):
+        import base64
+
+        def b64_result(code, obj):
+            raw = base64.b64encode(json.dumps(obj).encode("utf-8")).decode("ascii")
+            return f'Broadcasting: Intent {{ ... }}\nBroadcast completed: result={code}, data="B64:{raw}"', ""
+
+        # 1) plugin list merges uninstalled official Emu catalog entry
+        list_args = argparse.Namespace(plugin_command="list", timeout=15.0, json=True)
+        with patch.object(splyra, "ensure_device"), \
+             patch.object(splyra, "adb_shell_argv", return_value=b64_result(0, {
+                 "abi": "arm64-v8a", "abiVersion": 1,
+                 "pluginsDir": "/data/user/0/com.kulipai.splyra/files/plugins/arm64-v8a",
+                 "plugins": [],
+             })):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                splyra.cmd_plugin(list_args)
+            listed = json.loads(buf.getvalue())
+            self.assertTrue(listed["ok"])
+            emu_entries = [p for p in listed["plugins"] if p["module"] == "Emu"]
+            self.assertEqual(len(emu_entries), 1)
+            self.assertFalse(emu_entries[0]["installed"])
+            self.assertEqual(emu_entries[0]["repo"], "splyra-dev/splyra-emu")
+
+        # 2) plugin install <local.so> stages via adb push and installs
+        with tempfile.TemporaryDirectory() as tmpd:
+            so_path = os.path.join(tmpd, "libsplyra_emu.so")
+            with open(so_path, "wb") as f:
+                f.write(b"\x7fELF" + b"\x00" * 128)
+            install_args = argparse.Namespace(plugin_command="install", target=so_path, version=None, repo=None, timeout=30.0, json=True)
+            adb_calls = []
+
+            def fake_adb_cmd(*args, **kwargs):
+                adb_calls.append(args)
+                return "pushed", ""
+
+            def fake_adb_shell(*args, **kwargs):
+                if args[:2] == ("am", "broadcast"):
+                    return b64_result(0, {
+                        "ok": True,
+                        "abi": "arm64-v8a",
+                        "plugin": {
+                            "module": "Emu", "pluginId": "splyra-emu",
+                            "version": "0.1.0", "abiVersion": 1,
+                            "installed": True, "source": "imported",
+                            "path": "/data/user/0/com.kulipai.splyra/files/plugins/arm64-v8a/libsplyra_emu.so",
+                        },
+                    })
+                return "", ""
+
+            with patch.object(splyra, "ensure_device"), \
+                 patch.object(splyra, "adb_cmd", side_effect=fake_adb_cmd), \
+                 patch.object(splyra, "adb_shell_argv", side_effect=fake_adb_shell):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_plugin(install_args)
+                res = json.loads(buf.getvalue())
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["plugin"]["module"], "Emu")
+                self.assertEqual(adb_calls[0][0], "push")
+                self.assertEqual(adb_calls[0][1], so_path)
+
+        # 3) plugin install emu downloads GitHub release asset and verifies SHA-256
+        so_bytes = b"\x7fELF" + b"\x01" * 128
+        so_sha = hashlib.sha256(so_bytes).hexdigest()
+        release_json = json.dumps({
+            "tag_name": "v0.1.0",
+            "html_url": "https://github.com/splyra-dev/splyra-emu/releases/tag/v0.1.0",
+            "assets": [
+                {"name": "libsplyra_emu.so", "browser_download_url": "https://example.invalid/libsplyra_emu.so"},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/SHA256SUMS.txt"},
+            ],
+        }).encode("utf-8")
+
+        def fake_http(url, timeout=15.0, headers=None):
+            if "api.github.com/repos/splyra-dev/splyra-emu/releases/latest" in url:
+                return release_json
+            if url.endswith("/SHA256SUMS.txt"):
+                return f"{so_sha}  libsplyra_emu.so\n".encode("utf-8")
+            if url.endswith("/libsplyra_emu.so"):
+                return so_bytes
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        emu_args = argparse.Namespace(plugin_command="install", target="emu", version=None, repo=None, timeout=30.0, json=True)
+        with patch.object(splyra, "ensure_device"), \
+             patch.object(splyra, "_http_get_bytes", side_effect=fake_http), \
+             patch.object(splyra, "adb_cmd", return_value=("pushed", "")), \
+             patch.object(splyra, "adb_shell_argv", side_effect=lambda *a, **kw: b64_result(0, {
+                 "ok": True,
+                 "plugin": {"module": "Emu", "pluginId": "splyra-emu", "version": "0.1.0", "abiVersion": 1, "installed": True},
+             }) if a[:2] == ("am", "broadcast") else ("", "")):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                splyra.cmd_plugin(emu_args)
+            res = json.loads(buf.getvalue())
+            self.assertEqual(res["download"]["tag"], "v0.1.0")
+            self.assertEqual(res["download"]["sha256"], so_sha)
+
+        # 4) plugin remove emu
+        rm_args = argparse.Namespace(plugin_command="remove", name="emu", timeout=15.0, json=True)
+        with patch.object(splyra, "ensure_device"), \
+             patch.object(splyra, "adb_shell_argv", return_value=b64_result(0, {
+                 "ok": True,
+                 "removed": {"module": "Emu", "pluginId": "splyra-emu", "installed": False},
+             })):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                splyra.cmd_plugin(rm_args)
+            res = json.loads(buf.getvalue())
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["removed"]["module"], "Emu")
 
 
 if __name__ == "__main__":

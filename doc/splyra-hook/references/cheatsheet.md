@@ -427,6 +427,7 @@ print(...)                      -- 输出到 Splyra tag + REPL 缓冲
 Splyra.runtimeMode()            -- "inject" | "sandbox"（宿主本地实验室模式）
 Splyra.plugins()                -- 列出原生插件状态 (Emu / Ebpf / Trace / 自定义 .so)
 Splyra.loadPlugin(name, [path]) -- 显式加载 C ABI v1 插件；缺失时返回 isAvailable()==false 桩表
+-- CLI 插件管理: ./splyra plugin list | ./splyra plugin install emu|<path.so|zip> | ./splyra plugin remove emu
 ```
 
 ## 脚本骨架
@@ -514,6 +515,16 @@ Kernel.writeMem(addr, data, [{ pid, force }])    -- 无痕内存写 + flush_icac
 Kernel.patchBytes(addr, "\x1f\x20\x03\xd5")      -- 无痕 COW 原始二进制补丁（写 16 进制文本请用 patchHex(addr, "1F 20 03 D5")）
 Kernel.patchHex(addr, "1F 20 03 D5")             -- 无痕 COW 十六进制补丁（同样提供 nop/retBool/retInt）
 Kernel.scanMem("libfoo.so", "FD 7B ?? A9", { limit = 64 }) -- FOLL_FORCE 扫描（未指定 perms 时含 ---p 段）
-Kernel.watchHw(addr, { mode="x"|"w"|"r"|"rw", size=4, once=true, setRegs={x0=1,pc="lr"} }, cb)
+Kernel.watchHw(addr, { mode="x"|"w"|"r"|"rw", size=4, allThreads=true, once=true, setRegs={x0=1,pc="lr"} }, cb)
+-- allThreads 会枚举 /proc/self/task 存量 TID；枚举失败/空结果返回 nil, err 并回滚
 Kernel.listRules() / Kernel.clear([{ allUid = true }])
 ```
+
+## 可直接运行的示例脚本
+
+```text
+references/examples/kpm_recipes.lua     -- KPM/Kernel：诊断、反检测、trace/hook、setArgs、补丁、硬件断点、内存读写
+references/examples/syscall_recipes.lua -- Syscall：hidePath、回调/数值过滤、raw、HookHandle 切换、watchWrite 路由
+```
+
+运行方式：`./splyra eval -p <pkg> -f references/examples/<file>.lua`（在 skill 包目录内）。

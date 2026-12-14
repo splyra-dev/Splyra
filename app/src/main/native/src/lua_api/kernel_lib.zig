@@ -3687,49 +3687,42 @@ fn parseHwModeStr(s: []const u8) ?u32 {
     return null;
 }
 
-fn attachExistingThreadGroup(L: ?*lua.lua_State, rule_id: u32, skipped_out: *usize) ?[*:0]const u8 {
-    const flags = std.os.linux.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true };
+fn attachExistingThreadGroup(L: ?*lua.lua_State, rule_id: u32, skipped_out: *usize, enumerated_out: *usize) ?[*:0]const u8 {
+    // Use Bionic's directory stream API instead of calling getdents64 directly.
+    // Some Android 4.19 processes can open /proc/self/task but the raw syscall
+    // path does not enumerate reliably under their runtime syscall environment.
     const path: [*:0]const u8 = "/proc/self/task";
-    const rc = std.os.linux.openat(std.os.linux.AT.FDCWD, path, flags, 0);
-    if (std.os.linux.errno(rc) != .SUCCESS) return "allThreads could not enumerate /proc/self/task";
-    const fd: i32 = @intCast(rc);
-    defer _ = std.os.linux.close(fd);
+    const dir = bionic.opendir(path) orelse return "allThreads could not enumerate /proc/self/task";
+    defer _ = bionic.closedir(dir);
 
-    var buf: [8192]u8 align(@alignOf(std.os.linux.dirent64)) = undefined;
+    const errno_ptr = bionic.__errno();
+    var enumerated: usize = 0;
     while (true) {
-        const nread = std.os.linux.getdents64(fd, &buf, buf.len);
-        const derr = std.os.linux.errno(nread);
-        if (derr == .INTR) continue;
-        if (derr != .SUCCESS) return "allThreads failed while reading /proc/self/task";
-        if (nread == 0) break;
-        var pos: usize = 0;
-        while (pos < nread) {
-            const ent: *const std.os.linux.dirent64 = @ptrCast(@alignCast(&buf[pos]));
-            if (ent.reclen == 0 or pos + ent.reclen > nread) return "invalid /proc/self/task directory entry";
-            const name = std.mem.sliceTo(&ent.name, 0);
-            if (name.len > 0) {
-                if (std.fmt.parseInt(i32, name, 10)) |tid| {
-                    var attach: HwbpAttachTidReq = .{ .rule_id = rule_id, .tid = tid };
-                    switch (callBridgePrctlRaw(CMD_HWBP_ATTACH_TID, @intFromPtr(&attach), 0)) {
-                        .ok => {},
-                        .err => |msg| {
-                            // A thread can exit after getdents; ESRCH is benign and KPM
-                            // reports it as success/no-op. Some kernels expose get_pid_task
-                            // but not a usable put_task_struct, so cross-thread registration
-                            // is unsupported there. Keep the supported bindings and report
-                            // the partial coverage rather than rolling the rule back.
-                            if (std.mem.eql(u8, std.mem.span(msg), "OPNOTSUPP")) {
-                                skipped_out.* += 1;
-                            } else {
-                                return msg;
-                            }
-                        },
-                    }
-                } else |_| {}
-            }
-            pos += ent.reclen;
+        errno_ptr.* = 0;
+        const ent = bionic.readdir(dir) orelse {
+            if (errno_ptr.* != 0) return "allThreads failed while reading /proc/self/task";
+            break;
+        };
+        const name = std.mem.sliceTo(&ent.d_name, 0);
+        if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        const tid = std.fmt.parseInt(i32, name, 10) catch continue;
+        enumerated += 1;
+        var attach: HwbpAttachTidReq = .{ .rule_id = rule_id, .tid = tid };
+        switch (callBridgePrctlRaw(CMD_HWBP_ATTACH_TID, @intFromPtr(&attach), 0)) {
+            .ok => {},
+            .err => |msg| {
+                // A thread may exit between readdir and attach. Unsupported
+                // cross-thread task references are partial coverage, not fatal.
+                if (std.mem.eql(u8, std.mem.span(msg), "OPNOTSUPP")) {
+                    skipped_out.* += 1;
+                } else {
+                    return msg;
+                }
+            },
         }
     }
+    if (enumerated == 0) return "allThreads found no thread IDs in /proc/self/task";
+    enumerated_out.* = enumerated;
     _ = L;
     return null;
 }
@@ -3948,8 +3941,9 @@ fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
         .ok => |rid_raw| {
             const rid: u32 = @intCast(rid_raw);
             var skipped_threads: usize = 0;
+            var enumerated_threads: usize = 0;
             if ((req.flags & HW_FLAG_ALL_THREADS) != 0) {
-                if (attachExistingThreadGroup(L, rid, &skipped_threads)) |err_msg| {
+                if (attachExistingThreadGroup(L, rid, &skipped_threads, &enumerated_threads)) |err_msg| {
                     _ = callBridgePrctlRaw(CMD_HWBP_DEL, rid, 0);
                     lua.lua_pop(L, 1);
                     lua.lua_pushnil(L);
@@ -3974,7 +3968,7 @@ fn l_watch_hw(L: ?*lua.lua_State) callconv(.c) c_int {
             lua.lua_createtable(L, 0, 13);
             const h = lua.lua_gettop(L);
             if ((req.flags & HW_FLAG_ALL_THREADS) != 0) {
-                lua.lua_pushboolean(L, if (skipped_threads == 0) 1 else 0);
+                lua.lua_pushboolean(L, if (enumerated_threads > 0 and skipped_threads == 0) 1 else 0);
                 lua.lua_setfield(L, h, "allThreadsComplete");
                 lua.lua_pushinteger(L, @intCast(skipped_threads));
                 lua.lua_setfield(L, h, "threadsSkipped");

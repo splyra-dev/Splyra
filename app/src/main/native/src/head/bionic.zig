@@ -47,6 +47,21 @@ pub extern fn open(pathname: [*:0]const u8, flags: c_int, ...) callconv(.c) c_in
 pub extern fn read(fd: c_int, buf: [*]u8, count: usize) callconv(.c) isize;
 pub extern fn write(fd: c_int, buf: [*]const u8, count: usize) callconv(.c) isize;
 pub extern fn close(fd: c_int) callconv(.c) c_int;
+
+// Bionic dirent ABI (also identical to dirent64 on Android): ino/off are
+// always 64-bit, followed by reclen, type, and a 256-byte NUL-terminated name.
+pub const DirStream = opaque {};
+pub const Dirent = extern struct {
+    d_ino: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+    d_name: [256]u8,
+};
+pub extern fn opendir(path: [*:0]const u8) callconv(.c) ?*DirStream;
+pub extern fn readdir(dir: *DirStream) callconv(.c) ?*Dirent;
+pub extern fn closedir(dir: *DirStream) callconv(.c) c_int;
+pub extern fn __errno() callconv(.c) *c_int;
 pub extern fn lseek(fd: c_int, offset: isize, whence: c_int) callconv(.c) isize;
 pub extern fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: isize) callconv(.c) ?*anyopaque;
 pub extern fn munmap(addr: *anyopaque, len: usize) callconv(.c) c_int;

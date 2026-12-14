@@ -1227,6 +1227,11 @@ end
 - **插件生命周期与句柄集成**：插件通过 `SplyraHostApi` 共享宿主 `lua_*`、`log_msg`、`lock_lua/unlock_lua`、`push_ptr/try_read_ptr`、`try_read_bytes/free_bytes`、`register_reset_cb` 与 `register_handle`，在 `Splyra.reset()` 时自动逆序触发插件重置回调。
 - **Host Sandbox（宿主本地实验室）**：在项目 `splyra.json` 中配置 `"mode": "sandbox"`（或在「新建项目」选择「本地实验室 / Host Sandbox」模板，或在编辑器右上菜单选择「本地沙箱运行」），即可直接在 Splyra 宿主进程内执行 Lua 脚本与 REPL 表达式（`runtimeMode() == "sandbox"`）。该模式**不依赖 LSPosed 或目标应用进程**，开放 `Sys`/`Log`/`Json`/`Crypto`/`Fs`/`Protobuf`/`Bundle`/`Kernel` 与原生插件模块，并自动向当前宿主 UID 签发 KPM Token（若 Root + `splyra_bridge.kpm` 可用）。
 
+- **插件管理（App 页面 & CLI）**：
+  - **App 内管理**：进入「设置 → 原生插件」，在独立管理页查看 `ABI v1` 兼容状态与已安装插件（含版本与来源），未安装 `Emu` 等官方扩展时可一键跳转对应 GitHub Releases 页面下载，并直接导入 `.so` 或含 `.so` 的 `.zip` 发行包。
+  - **CLI 管理**：`./splyra plugin list` 列出设备端已安装插件及官方扩展；`./splyra plugin install emu`（自动从 `splyra-dev/splyra-emu` Releases 下载校验并推送安装，亦支持传入本地 `.so` / `.zip` 路径）；`./splyra plugin remove emu` 移除已导入插件。
+- **官方 `Emu` 插件 (`splyra-emu`)**：独立以 `libsplyra_emu.so` 外部导入分发（基于 Unicorn ARM64），免目标注入即可在 Host Sandbox 中模拟运行 `.so`：支持 `Emu.new("arm64")`、`alloc`/`map`/`read`/`write`/`reg`/`setReg`/`run`、`loadElf`/`loadElfFile`、`stubImport`（固定返回或 Lua 回调）、`symbol`/`call`。详细 API 与发布包见 `splyra-dev/splyra-emu`（`Stage 4` 稳定并打 tag 后主仓将同步 `Emu` 类型存根）。
+
 ```lua
 local Emu = require("Emu")
 print("mode=", Splyra.runtimeMode(), "emu=", Emu.isAvailable())
@@ -1390,7 +1395,7 @@ end
   - **入口零字节篡改返回值语义**：在函数入口（第一条指令）命中执行断点时，`x0` 尚为入参而非返回值；若只改 `x0` 而不改 `pc`，函数体会继续执行并覆盖 `x0`。零字节篡改返回值请使用 `setRegs = { x0 = 1, pc = "lr" }`（`pc = "lr"` 直接跳回调用方，跳过整个函数体）。
   - **TBI / MTE 高位地址**：Android ARM64 Scudo 堆分配的带 tag 指针（如 `0xb4000072...`）已由 KPM 自动去标签；Lua 侧传参请务必直接传入 `Ptr`（`Native.ptr` / FFI cdata）或 `"0x..."` 十六进制字符串，切勿使用 `tonumber(ffi.cast("uintptr_t", p))`（LuaJIT `number` 为 double，超过 $2^{53}$ 会丢失低位精度）。
   - **设备内核兼容性**：部分 OEM 或定制内核（如启动参数含 `nodebugmon` 或内核 perf 硬件断点事件层未上报调试异常）虽可正常写入 `DBGBVR`/`DBGWVR` 寄存器，但可能不会产生命中事件；使用 `Kernel.watchHw` 前建议先用 `Kernel.pollEvents()` 自测是否触发，并可通过 `dmesg | grep splyra_bridge` 查看 `mdscr`/`b0`/`w0` 与命中诊断日志。
-  - 省略 `tid` 或传 `0` 时至少挂载当前线程；若内核提供安全获取/释放其他线程引用所需的符号，也会一并尝试挂载进程主线程，但主线程的可选挂载失败不会回滚当前线程规则。显式设置 `allThreads = true` 会先安装 `wake_up_new_task` 继承路径，再枚举 `/proc/self/task` 并挂载存量线程，竞态重复挂载会幂等去重。规则上限为每进程 16 条，线程绑定池全局 256 个。返回句柄的 `allThreadsComplete` 表示存量线程是否全部挂载，`threadsSkipped` 为因内核能力不支持而跳过的线程数；部分 4.19 内核未导出可用的 `put_task_struct` 时，存量非当前线程会被跳过，但当前线程规则保留，新线程继承路径仍可运行，并由句柄和 WARN 日志报告部分覆盖。新增线程超过容量或设备内核未导出 `wake_up_new_task` Hook 时仍无法完整覆盖。`allThreads = true` 不可与非零 `tid` 同时使用。`:enable([bool])` / `:unhook()` / `Splyra.reset()` / 线程与进程退出时由内核自动停用或反注册回收。
+  - 省略 `tid` 或传 `0` 时至少挂载当前线程；若内核提供安全获取/释放其他线程引用所需的符号，也会一并尝试挂载进程主线程，但主线程的可选挂载失败不会回滚当前线程规则。显式设置 `allThreads = true` 会先安装 `wake_up_new_task` 继承路径，再通过 Bionic `opendir/readdir` 枚举 `/proc/self/task` 并挂载存量线程，竞态重复挂载会幂等去重；目录打开/读取失败或没有枚举到有效 TID 时返回 `nil, err` 并回滚规则。规则上限为每进程 16 条，线程绑定池全局 256 个。返回句柄的 `allThreadsComplete` 表示存量线程是否全部挂载，`threadsSkipped` 为因内核能力不支持而跳过的线程数；部分 4.19 内核未导出可用的 `put_task_struct` 时，存量非当前线程会被跳过，但当前线程规则保留，新线程继承路径仍可运行，并由句柄和 WARN 日志报告部分覆盖。新增线程超过容量或设备内核未导出 `wake_up_new_task` Hook 时仍无法完整覆盖。`allThreads = true` 不可与非零 `tid` 同时使用。`:enable([bool])` / `:unhook()` / `Splyra.reset()` / 线程与进程退出时由内核自动停用或反注册回收。
   - `poc_client` 调试命令说明：`mem-read`/`mem-write` 传 `pid=0` 时读写 `poc_client` 自身内存，跨进程调试需传入目标 `pid`；运行 `mem-read`/`mem-write`/`hwbp-add`/`ring-stats`/`sc-*` 等数据面命令时需切到目标 UID 执行（如 `su <uid> -c "/data/local/tmp/poc_client <token> ring-stats"`），否则会因 UID 与 Token 不匹配返回 `EINVAL`。
 - **`hwbp` 事件字段**：`kind = "hwbp"`、`mode`、`size`、`pc`（`Ptr`）、`addr`（`Ptr`）、`lr`（`Ptr`）、`sp`（`Ptr`）、`hits`、`args`（1 起始 `x0..x5`）、`regs`（`{ x0..x5, sp, lr, pc }`）、`tid`、`ruleId`。
 

@@ -255,7 +255,7 @@ function KernelPolicyHandle:isEnabled() end
 ---@field mode? '"r"'|'"w"'|'"rw"'|'"x"' 断点模式：`"x"` 执行断点，`"w"` 写观察点，`"r"` 读观察点，`"rw"` 读写观察点（默认 `"x"`）
 ---@field size? integer|1|2|4|8 监控字节长度（`"x"` 固定为 4；地址需对齐到 size，默认 4）
 ---@field tid? integer 目标线程 TID（默认 0：挂载当前调用线程及主线程）
----@field allThreads? boolean 是否覆盖当前线程组全部线程（先安装新线程继承 Hook，再枚举 `/proc/self/task` 存量 TID；规则上限 16、全局绑定上限 256；不可与非零 tid 同用）
+---@field allThreads? boolean 是否覆盖当前线程组全部线程（先安装新线程继承 Hook，再通过 Bionic opendir/readdir 枚举 `/proc/self/task`；枚举失败或空结果返回 nil, err 并回滚；规则上限 16、全局绑定上限 256；不可与非零 tid 同用）
 ---@field once? boolean 命中一次后自动静默/回收，避免重复回调（默认 false）
 ---@field setReg? SplyraKernelSetRegOpts 命中瞬间修改单个 CPU 寄存器（兼容旧写法）
 ---@field setRegs? table<string|integer, integer|SplyraPtr|string> 命中瞬间同时修改最多 4 个寄存器，如 `{ x0 = 1, pc = "lr" }`
@@ -266,7 +266,7 @@ function KernelPolicyHandle:isEnabled() end
 ---@field addr SplyraPtr 监视地址
 ---@field mode '"r"'|'"w"'|'"rw"'|'"x"' 断点模式
 ---@field size integer 监控长度
----@field allThreadsComplete? boolean allThreads 是否完整覆盖存量线程；false 表示有线程因内核能力限制被跳过
+---@field allThreadsComplete? boolean allThreads 是否完整覆盖成功枚举的存量线程；false 表示有线程因内核能力限制被跳过
 ---@field threadsSkipped? integer allThreads 枚举时因内核能力限制跳过的线程数
 local KernelHwWatchHandle = {}
 
