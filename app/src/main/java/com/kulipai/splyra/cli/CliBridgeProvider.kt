@@ -14,6 +14,7 @@ import android.system.OsConstants
 import android.util.Log
 import com.kulipai.splyra.app.App
 import com.kulipai.splyra.project.DeploymentRepository
+import com.kulipai.splyra.project.ProjectRepository
 import io.github.libxposed.service.XposedService
 import java.io.FileNotFoundException
 
@@ -64,11 +65,89 @@ class CliBridgeProvider : ContentProvider() {
         return service
     }
 
+    private fun awaitServiceOrNull(maxWaitMs: Long = 1500L): XposedService? {
+        var waitMs = 0L
+        while (App.mService == null && waitMs < maxWaitMs) {
+            try {
+                Thread.sleep(50)
+            } catch (_: InterruptedException) {
+                break
+            }
+            waitMs += 50
+        }
+        return App.mService
+    }
+
     override fun onCreate(): Boolean = true
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         checkCaller()
         val segs = uri.pathSegments
+        val writeMode = mode.contains('w') || mode.contains('t')
+
+        if (segs.size == 3 && segs[0] == "project" && segs[2] == "archive") {
+            if (writeMode) throw FileNotFoundException("Project archive URI is read-only: $uri")
+            val appCtx = context?.applicationContext ?: throw FileNotFoundException("Context unavailable")
+            val ident = Binder.clearCallingIdentity()
+            return try {
+                val proj = ProjectCliDispatcher.resolveProject(appCtx, segs[1])
+                val outFile = ProjectCliDispatcher.exportArchiveFileFor(appCtx, proj.id)
+                ProjectRepository.packProjectArchiveToFile(proj, outFile)
+                ParcelFileDescriptor.open(outFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            } catch (t: Throwable) {
+                throw FileNotFoundException("Failed to export project archive: ${t.message}")
+            } finally {
+                Binder.restoreCallingIdentity(ident)
+            }
+        }
+
+        if (segs.size == 3 && segs[0] == "project" && segs[2] == "file") {
+            val appCtx = context?.applicationContext ?: throw FileNotFoundException("Context unavailable")
+            val relPath = uri.getQueryParameter("path")?.trim().orEmpty()
+            val ident = Binder.clearCallingIdentity()
+            return try {
+                val proj = ProjectCliDispatcher.resolveProject(appCtx, segs[1])
+                val target = ProjectRepository.resolveSafeProjectFile(proj.dir, relPath)
+                if (writeMode) {
+                    target.parentFile?.mkdirs()
+                    ParcelFileDescriptor.open(
+                        target,
+                        ParcelFileDescriptor.MODE_READ_WRITE or
+                            ParcelFileDescriptor.MODE_CREATE or
+                            ParcelFileDescriptor.MODE_TRUNCATE,
+                    )
+                } else {
+                    if (!target.isFile) throw FileNotFoundException("Project file not found: $relPath")
+                    ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY)
+                }
+            } catch (e: FileNotFoundException) {
+                throw e
+            } catch (t: Throwable) {
+                throw FileNotFoundException("Project file error: ${t.message}")
+            } finally {
+                Binder.restoreCallingIdentity(ident)
+            }
+        }
+
+        if (segs.size == 2 && segs[0] == "project_stage") {
+            if (!writeMode) throw FileNotFoundException("Stage URI is write-only: $uri")
+            val appCtx = context?.applicationContext ?: throw FileNotFoundException("Context unavailable")
+            val ident = Binder.clearCallingIdentity()
+            return try {
+                val stageFile = ProjectCliDispatcher.stageFileFor(appCtx, segs[1])
+                ParcelFileDescriptor.open(
+                    stageFile,
+                    ParcelFileDescriptor.MODE_READ_WRITE or
+                        ParcelFileDescriptor.MODE_CREATE or
+                        ParcelFileDescriptor.MODE_TRUNCATE,
+                )
+            } catch (t: Throwable) {
+                throw FileNotFoundException("Project stage error: ${t.message}")
+            } finally {
+                Binder.restoreCallingIdentity(ident)
+            }
+        }
+
         if (segs.size != 2 || segs[0] != "remote") {
             throw FileNotFoundException("Invalid CLI URI path: $uri")
         }
@@ -78,7 +157,6 @@ class CliBridgeProvider : ContentProvider() {
         }
 
         val service = awaitService()
-        val writeMode = mode.contains('w') || mode.contains('t')
 
         if (writeMode) {
             val staleParam = uri.getQueryParameter("stale")
@@ -144,34 +222,65 @@ class CliBridgeProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         checkCaller()
-        if (method != "kpm") return null
         val appCtx = context?.applicationContext ?: return Bundle().apply {
             putInt("code", 1)
             putString("data", KpmCliDispatcher.encodeB64("ERROR: Provider context unavailable"))
         }
         val op = arg?.trim()?.takeIf { it.isNotEmpty() } ?: extras?.getString("op")?.trim()
-        val pkg = extras?.getString("package")
-        val code = extras?.getString("code")
-        val codeB64 = extras?.getString("code_b64")
-        val stagePath = extras?.getString("stage_path")
-        val launch = isTruthyExtra(extras, "launch")
-        val reset = isTruthyExtra(extras, "reset")
 
-        val ident = Binder.clearCallingIdentity()
-        val (rc, payload) = try {
-            KpmCliDispatcher.execute(
-                appContext = appCtx,
-                operation = op,
-                pkg = pkg,
-                code = code,
-                codeB64 = codeB64,
-                stagePath = stagePath,
-                launch = launch,
-                reset = reset,
-            )
-        } finally {
-            Binder.restoreCallingIdentity(ident)
+        val (rc, payload) = when (method) {
+            "kpm" -> {
+                val pkg = extras?.getString("package")
+                val code = extras?.getString("code")
+                val codeB64 = extras?.getString("code_b64")
+                val stagePath = extras?.getString("stage_path")
+                val launch = isTruthyExtra(extras, "launch")
+                val reset = isTruthyExtra(extras, "reset")
+                val ident = Binder.clearCallingIdentity()
+                try {
+                    KpmCliDispatcher.execute(
+                        appContext = appCtx,
+                        operation = op,
+                        pkg = pkg,
+                        code = code,
+                        codeB64 = codeB64,
+                        stagePath = stagePath,
+                        launch = launch,
+                        reset = reset,
+                    )
+                } finally {
+                    Binder.restoreCallingIdentity(ident)
+                }
+            }
+            "projects" -> {
+                val ident = Binder.clearCallingIdentity()
+                try {
+                    ProjectCliDispatcher.executeProjects(
+                        appContext = appCtx,
+                        service = awaitServiceOrNull(1200L),
+                        op = op,
+                        extras = extras,
+                    )
+                } finally {
+                    Binder.restoreCallingIdentity(ident)
+                }
+            }
+            "scripts" -> {
+                val ident = Binder.clearCallingIdentity()
+                try {
+                    ProjectCliDispatcher.executeScripts(
+                        appContext = appCtx,
+                        service = awaitServiceOrNull(1500L),
+                        op = op,
+                        extras = extras,
+                    )
+                } finally {
+                    Binder.restoreCallingIdentity(ident)
+                }
+            }
+            else -> return null
         }
+
         return Bundle().apply {
             putInt("code", rc)
             putString("data", KpmCliDispatcher.encodeB64(payload))

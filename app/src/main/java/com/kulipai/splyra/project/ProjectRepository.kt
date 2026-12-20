@@ -282,6 +282,214 @@ object ProjectRepository {
         }
     }
 
+    internal fun resolveSafeProjectFile(projectDir: File, relativePath: String): File {
+        val norm = relativePath.replace('\\', '/').trim()
+        require(norm.isNotEmpty()) { "Empty relative path" }
+        require(!norm.startsWith("/")) { "Absolute path not allowed: $relativePath" }
+        val segments = norm.split('/')
+        require(segments.none { it.isEmpty() || it == "." || it == ".." }) {
+            "Unsafe relative path: $relativePath"
+        }
+        val rootCanonical = projectDir.canonicalPath
+        val target = File(projectDir, norm)
+        val targetCanonical = target.canonicalPath
+        require(targetCanonical.startsWith(rootCanonical + File.separator)) {
+            "Path escapes project root: $relativePath"
+        }
+        return target
+    }
+
+    fun packProjectArchiveToFile(project: SplyraProject, outFile: File) {
+        outFile.parentFile?.mkdirs()
+        writeZipStored(outFile, collectArchiveEntries(project.dir))
+    }
+
+    internal fun listProjectFiles(projectDir: File): List<File> {
+        if (!projectDir.isDirectory) return emptyList()
+        return projectDir.walkTopDown()
+            .onEnter { d -> d.name !in SKIP_DIRS && d.name != ".git" }
+            .filter { f -> f.isFile && f.name !in SKIP_FILES }
+            .sortedBy { it.relativeTo(projectDir).invariantSeparatorsPath }
+            .toList()
+    }
+
+    fun importOrUpdateProjectFromZip(
+        context: Context,
+        zipFile: File,
+        targetId: String? = null,
+        nameOverride: String? = null,
+        targetPackageOverride: String? = null,
+        modeOverride: ProjectMode? = null,
+    ): SplyraProject = importOrUpdateProjectFromZipIntoRoot(
+        rootDir = projectsRoot(context),
+        zipFile = zipFile,
+        targetId = targetId,
+        nameOverride = nameOverride,
+        targetPackageOverride = targetPackageOverride,
+        modeOverride = modeOverride,
+    )
+
+    internal fun unpackProjectZipSafely(zipFile: File, destDir: File): Int {
+        destDir.mkdirs()
+        val destCanonical = destDir.canonicalPath
+        var entryCount = 0
+        java.io.FileInputStream(zipFile).use { input ->
+            ZipInputStream(input).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    val rel = entry.name.replace('\\', '/').trimStart('/')
+                    if (rel.isNotEmpty() && !entry.isDirectory) {
+                        val segs = rel.split('/')
+                        if (segs.any { it == ".." || it == "." || it.isEmpty() }) {
+                            throw SecurityException("Unsafe zip entry path: ${entry.name}")
+                        }
+                        val outFile = File(destDir, rel)
+                        if (!outFile.canonicalPath.startsWith(destCanonical + File.separator)) {
+                            throw SecurityException("Unsafe zip entry path: ${entry.name}")
+                        }
+                        outFile.parentFile?.mkdirs()
+                        FileOutputStream(outFile).use { fos ->
+                            zis.copyTo(fos)
+                        }
+                        entryCount++
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+        }
+        return entryCount
+    }
+
+    internal fun importOrUpdateProjectFromZipIntoRoot(
+        rootDir: File,
+        zipFile: File,
+        targetId: String? = null,
+        nameOverride: String? = null,
+        targetPackageOverride: String? = null,
+        modeOverride: ProjectMode? = null,
+    ): SplyraProject {
+        require(zipFile.isFile) { "Archive file not found: ${zipFile.name}" }
+        rootDir.mkdirs()
+
+        val cleanId = targetId?.trim()?.takeIf { it.isNotEmpty() }
+        val isUpdatingExisting: Boolean
+        val targetDir: File
+        if (cleanId != null) {
+            require(
+                cleanId != "." &&
+                    cleanId != ".." &&
+                    !cleanId.contains('/') &&
+                    !cleanId.contains('\\') &&
+                    Regex("^[A-Za-z0-9._-]+$").matches(cleanId),
+            ) { "Invalid project id: $cleanId" }
+            targetDir = File(rootDir, cleanId)
+            isUpdatingExisting = targetDir.isDirectory
+        } else {
+            val inferredName = nameOverride?.trim()?.takeIf { it.isNotEmpty() }
+                ?: readManifestNameFromZip(zipFile)
+                ?: "imported"
+            val slugBase = inferredName.lowercase()
+                .replace(Regex("[^a-z0-9._-]+"), "-")
+                .trim('-')
+                .ifEmpty { "project" }
+            var candidate = File(rootDir, slugBase)
+            var suffix = 2
+            while (candidate.exists()) {
+                candidate = File(rootDir, "${slugBase}_$suffix")
+                suffix++
+            }
+            targetDir = candidate
+            isUpdatingExisting = false
+        }
+
+        // Unpack into a temp sibling directory first so Zip-Slip or corrupt archives never wipe existing project data.
+        val tempDir = File(rootDir, ".import_tmp_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(8)}")
+        tempDir.mkdirs()
+        try {
+            val entryCount = unpackProjectZipSafely(zipFile, tempDir)
+            require(entryCount > 0) { "Empty project archive" }
+
+            val manifestFile = File(tempDir, "splyra.json")
+            val hasOverrides = !nameOverride?.trim().isNullOrEmpty() || modeOverride != null || targetPackageOverride != null
+            if (!manifestFile.isFile || hasOverrides) {
+                val manifest = runCatching {
+                    if (manifestFile.isFile) JSONObject(manifestFile.readText(Charsets.UTF_8)) else JSONObject()
+                }.getOrElse { JSONObject() }
+                if (!manifestFile.isFile) {
+                    manifest.put("name", nameOverride?.trim()?.takeIf { it.isNotEmpty() } ?: targetDir.name)
+                    manifest.put("version", "1.0.0")
+                    manifest.put("package", "")
+                    manifest.put("entry", "src/main.lua")
+                    manifest.put("luac", false)
+                    manifest.put("description", "Imported project")
+                    manifest.put("scope", JSONArray())
+                }
+                nameOverride?.trim()?.takeIf { it.isNotEmpty() }?.let { manifest.put("name", it) }
+                modeOverride?.let { manifest.put("mode", it.id) }
+                if (targetPackageOverride != null) {
+                    val cleanPkg = targetPackageOverride.trim()
+                    manifest.put("package", cleanPkg)
+                    val effectiveMode = modeOverride ?: ProjectMode.fromRaw(manifest.optString("mode", ""))
+                    manifest.put(
+                        "scope",
+                        JSONArray().apply {
+                            if (effectiveMode != ProjectMode.SANDBOX && cleanPkg.isNotEmpty()) put(cleanPkg)
+                        },
+                    )
+                }
+                manifestFile.writeText(manifest.toString(2) + "\n", Charsets.UTF_8)
+            }
+
+            listOf("src", "assets", "dex", "libs").forEach { sub ->
+                File(tempDir, sub).mkdirs()
+            }
+
+            if (isUpdatingExisting) {
+                targetDir.listFiles()?.forEach { child ->
+                    if (child.name != ".git") {
+                        child.deleteRecursively()
+                    }
+                }
+                tempDir.listFiles()?.forEach { child ->
+                    val dest = File(targetDir, child.name)
+                    if (!child.renameTo(dest)) {
+                        child.copyRecursively(dest, overwrite = true)
+                    }
+                }
+                tempDir.deleteRecursively()
+            } else {
+                if (!tempDir.renameTo(targetDir)) {
+                    tempDir.copyRecursively(targetDir, overwrite = true)
+                    tempDir.deleteRecursively()
+                }
+            }
+
+            return parseProject(targetDir)
+                ?: throw IllegalStateException("Failed to parse imported project: ${targetDir.name}")
+        } catch (t: Throwable) {
+            tempDir.deleteRecursively()
+            throw t
+        }
+    }
+
+    private fun readManifestNameFromZip(zipFile: File): String? = runCatching {
+        java.io.FileInputStream(zipFile).use { input ->
+            ZipInputStream(input).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory && entry.name.replace('\\', '/').trimStart('/') == "splyra.json") {
+                        val txt = zis.readBytes().toString(Charsets.UTF_8)
+                        return@runCatching JSONObject(txt).optString("name", "").trim().takeIf { it.isNotEmpty() }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+        }
+        null
+    }.getOrNull()
+
     data class SandboxPackedBundle(
         val codeBytes: ByteArray,
         val resBytes: ByteArray?,

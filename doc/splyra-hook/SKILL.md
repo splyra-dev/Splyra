@@ -683,14 +683,25 @@ sleep 8
 > **测完务必暂停或清理残留脚本，否则会污染后续测试。** `-s` / `-P` 推送的脚本会在**下次启动进程时自动执行**，建议优先用 `scripts` 统一管理：
 >
 > ```bash
-> # ① 统一查看 / 暂停 / 清除 RemoteFile 与 Android/media 持久化脚本
-> ./splyra scripts                              # 列出所有持久化目标与运行/暂停状态
-> ./splyra scripts pause -p <pkg>               # 软暂停该包名自动注入（保留脚本与 res.sly 缓存）
-> ./splyra scripts resume -p <pkg>              # 恢复自动注入（重新推送也会自动恢复）
-> ./splyra scripts rm -p <pkg>                  # 彻底移除该包名 RemoteFile 与 Android/media 脚本
-> ./splyra scripts clear --all                  # 清空全部 RemoteFile 与 Android/media 持久化脚本
+> # ① 统一查看 / 暂停 / 清除 RemoteFile 与 Android/media 持久化脚本及多项目槽位
+> ./splyra scripts                              # 列出所有持久化脚本与 App 已部署多项目（含 slot/暂停状态）
+> ./splyra scripts pause -p <pkg> [--slot <s>]  # 软暂停该包名（或指定槽位）自动注入
+> ./splyra scripts resume -p <pkg> [--slot <s>] # 恢复自动注入（重新推送也会自动恢复）
+> ./splyra scripts rm -p <pkg> [--slot <s>]     # 彻底移除该包名（或指定槽位）RemoteFile 与 Android/media 部署
+> ./splyra scripts clear --all                  # 清空全部 RemoteFile 与 Android/media 持久化脚本与项目
 >
-> # ② /data/local/tmp 兜底路径（--tmp 模式或 RemoteFile/media 不可用时）
+> # ② 查看与操作 App 内自建项目（支持 --json，双向流式读写）
+> ./splyra projects list                        # 列出 App 内全部项目及部署状态
+> ./splyra projects info <id> / files <id>      # 查看项目元数据、manifest 与文件清单
+> ./splyra projects read <id> src/main.lua      # 直接读取项目文件内容（支持 -o <outFile>）
+> ./splyra projects write <id> src/main.lua [localFile | --code "..."]
+> ./splyra projects pull <id> [outDir]          # 拉取整项目到本地目录
+> ./splyra projects push <localDir> [--id <id>] # 将本地目录同步/导入回 App 内项目
+> ./splyra projects create <name> [-p <pkg>] [--template basic|ui|dex|il2cpp|sandbox]
+> ./splyra projects deploy <id> [--launch]      # 部署注入项目（或直接运行 sandbox 项目）
+> ./splyra projects rm <id> [--keep-deployments]
+>
+> # ③ /data/local/tmp 兜底路径（--tmp 模式或 RemoteFile/media 不可用时）
 > adb shell rm -f /data/local/tmp/splyra_<pkg>.lua /data/local/tmp/splyra_<pkg>.luac
 > ```
 >

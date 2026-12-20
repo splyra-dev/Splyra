@@ -1283,9 +1283,10 @@ class SplyraCliTests(unittest.TestCase):
         self.assertFalse(by_pkg["com.media.app"]["paused"])
         self.assertEqual(by_pkg["com.media.app"]["channels"], ["Android/media"])
 
-        # cmd_scripts list --json
+        # cmd_scripts list --json (legacy fallback when provider unavailable)
         buf = io.StringIO()
-        with patch.object(splyra, "list_remote_scripts", return_value=(remote_files, None)), \
+        with patch.object(splyra, "_call_cli_provider", return_value=(False, "", False)), \
+             patch.object(splyra, "list_remote_scripts", return_value=(remote_files, None)), \
              patch.object(splyra, "list_media_deployments", return_value=(media_deps, None)), \
              redirect_stdout(buf):
             splyra.cmd_scripts(argparse.Namespace(scripts_action="list", package=None, json=True, media=False, all=False))
@@ -1295,7 +1296,8 @@ class SplyraCliTests(unittest.TestCase):
 
         # cmd_scripts pause & resume sync both RemoteFile and Android/media when present
         buf_pause = io.StringIO()
-        with patch.object(splyra, "pause_remote_script", return_value=(True, "OK: paused")) as p_rf, \
+        with patch.object(splyra, "_call_cli_provider", return_value=(False, "", False)), \
+             patch.object(splyra, "pause_remote_script", return_value=(True, "OK: paused")) as p_rf, \
              patch.object(splyra, "list_media_deployments", return_value=(media_deps, None)), \
              patch.object(splyra, "set_media_paused", return_value=(True, ".disabled")) as p_m, \
              redirect_stdout(buf_pause):
@@ -1305,7 +1307,8 @@ class SplyraCliTests(unittest.TestCase):
         self.assertTrue(json.loads(buf_pause.getvalue())["paused"])
 
         buf_resume = io.StringIO()
-        with patch.object(splyra, "resume_remote_script", return_value=(True, "OK: resumed")) as r_rf, \
+        with patch.object(splyra, "_call_cli_provider", return_value=(False, "", False)), \
+             patch.object(splyra, "resume_remote_script", return_value=(True, "OK: resumed")) as r_rf, \
              patch.object(splyra, "list_media_deployments", return_value=(media_deps, None)), \
              patch.object(splyra, "set_media_paused", return_value=(True, ".disabled")) as r_m, \
              redirect_stdout(buf_resume):
@@ -2029,6 +2032,213 @@ class SplyraCliTests(unittest.TestCase):
                     splyra.cmd_kpm(detach_args)
                 res = json.loads(buf.getvalue())
                 self.assertTrue(res["ok"])
+        finally:
+            splyra.set_json_mode(False)
+
+    def test_scripts_multiproject_summary_and_provider_merge(self):
+        remote_files = [
+            {"name": "splyra_idx_com.example.app.json", "size": 120},
+            {"name": "splyra_pcode_com.example.app__mod-a.sly", "size": 1024},
+            {"name": "splyra_pres_com.example.app__mod-a.sly", "size": 512},
+            {"name": "splyra_com.example.legacy.lua", "size": 64},
+            {"name": "splyra_kp_token_com.example.app", "size": 64},
+            {"name": "splyra_config.json", "size": 32},
+        ]
+        media_deps = [
+            {
+                "package": "com.example.app",
+                "slot": "mod-a",
+                "project_id": "mod-a-id",
+                "project_name": "Mod Alpha",
+                "project_version": "1.0.0",
+                "paused": True,
+                "is_bundle": True,
+                "has_res_bundle": True,
+                "files": [{"name": "pcode_mod-a.sly", "size": 1024}],
+                "total_bytes": 1024,
+            }
+        ]
+        summary = splyra.build_deployment_summary(remote_files, media_deps)
+        self.assertEqual(len(summary), 2)
+        legacy = next(s for s in summary if s["package"] == "com.example.legacy")
+        self.assertIsNone(legacy["slot"])
+        proj = next(s for s in summary if s["package"] == "com.example.app")
+        self.assertEqual(proj["slot"], "mod-a")
+        self.assertEqual(proj["project_name"], "Mod Alpha")
+        self.assertTrue(proj["paused"])
+        self.assertEqual(proj["channels"], ["RemoteFile", "Android/media"])
+        self.assertEqual(proj["total_bytes"], 2560)
+
+        merged = splyra.merge_app_and_media_deployments(
+            [
+                {
+                    "package": "com.example.app",
+                    "default": False,
+                    "slot": "mod-a",
+                    "projectId": "mod-a-id",
+                    "projectName": "Mod Alpha",
+                    "isBundle": True,
+                    "paused": False,
+                    "channels": ["RemoteFile"],
+                    "remoteFiles": ["splyra_pcode_com.example.app__mod-a.sly"],
+                    "mediaFiles": [],
+                    "totalBytes": 1024,
+                }
+            ],
+            media_deps,
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["channels"], ["RemoteFile", "Android/media"])
+        self.assertTrue(merged[0]["paused"])
+        self.assertEqual(merged[0]["total_bytes"], 2048)
+
+    def test_scripts_provider_commands_and_slot_filtering(self):
+        import base64
+
+        def b64_bundle(code, obj):
+            raw = json.dumps(obj) if isinstance(obj, (dict, list)) else str(obj)
+            b64 = base64.b64encode(raw.encode("utf-8")).decode("ascii")
+            return f"Result: Bundle[{{code={code}, data=B64:{b64}}}]", ""
+
+        try:
+            list_args = argparse.Namespace(
+                scripts_action="list", package=None, slot=None, target=None,
+                media=False, all=False, json=True,
+            )
+            payload = {
+                "ok": True,
+                "hasRemote": True,
+                "deployments": [
+                    {
+                        "package": "com.example.app",
+                        "default": False,
+                        "slot": "my-mod",
+                        "projectId": "my-mod",
+                        "projectName": "My Mod",
+                        "isBundle": True,
+                        "paused": False,
+                        "channels": ["RemoteFile"],
+                        "remoteFiles": ["splyra_pcode_com.example.app__my-mod.sly"],
+                        "mediaFiles": [],
+                        "totalBytes": 2048,
+                    }
+                ],
+            }
+            with patch.object(splyra, "list_media_deployments", return_value=([], None)), \
+                 patch.object(splyra, "adb_shell_argv", return_value=b64_bundle(0, payload)):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_scripts(list_args)
+                out = json.loads(buf.getvalue())
+                self.assertEqual(out["source"], "provider")
+                self.assertEqual(out["deployments"][0]["slot"], "my-mod")
+                self.assertEqual(out["deployments"][0]["project_name"], "My Mod")
+
+            pause_args = argparse.Namespace(
+                scripts_action="pause", package="com.example.app", slot="my-mod",
+                target=None, media=False, all=False, json=True,
+            )
+            seen_cmds = []
+
+            def fake_pause(*a, **kw):
+                seen_cmds.append(a)
+                return b64_bundle(0, {"ok": True, "affected": 1})
+
+            with patch.object(splyra, "resolve_package", return_value="com.example.app"), \
+                 patch.object(splyra, "adb_shell_argv", side_effect=fake_pause):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_scripts(pause_args)
+                out = json.loads(buf.getvalue())
+                self.assertTrue(out["ok"])
+                self.assertEqual(out["slot"], "my-mod")
+                self.assertIn("slot:s:my-mod", seen_cmds[0])
+        finally:
+            splyra.set_json_mode(False)
+
+    def test_projects_cli_end_to_end_mocked(self):
+        import base64
+
+        def b64_bundle(code, obj):
+            raw = json.dumps(obj) if isinstance(obj, (dict, list)) else str(obj)
+            b64 = base64.b64encode(raw.encode("utf-8")).decode("ascii")
+            return f"Result: Bundle[{{code={code}, data=B64:{b64}}}]", ""
+
+        try:
+            # 1) list --json
+            list_args = argparse.Namespace(projects_action="list", json=True)
+            list_resp = {
+                "ok": True,
+                "count": 1,
+                "projects": [
+                    {
+                        "id": "demo-mod",
+                        "name": "Demo Mod",
+                        "version": "1.0.0",
+                        "mode": "sandbox",
+                        "package": "",
+                        "fileCount": 3,
+                        "deployed": False,
+                        "deployedPaused": False,
+                    }
+                ],
+            }
+            with patch.object(splyra, "adb_shell_argv", return_value=b64_bundle(0, list_resp)):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_projects(list_args)
+                res = json.loads(buf.getvalue())
+                self.assertEqual(res["count"], 1)
+                self.assertEqual(res["projects"][0]["id"], "demo-mod")
+
+            # 2) read / write / pull / push
+            read_args = argparse.Namespace(projects_action="read", project_ref="demo-mod", rel_path="src/main.lua", json=True)
+            with patch.object(splyra, "_stream_read_provider", return_value=(b"print('hi')\n", None)):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_projects(read_args)
+                res = json.loads(buf.getvalue())
+                self.assertEqual(res["content"], "print('hi')\n")
+
+            write_args = argparse.Namespace(
+                projects_action="write", project_ref="demo-mod", rel_path="src/main.lua",
+                code="print('updated')\n", src=None, json=True,
+            )
+            with patch.object(splyra, "_stream_write_provider", return_value=(True, None)) as mock_write:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_projects(write_args)
+                res = json.loads(buf.getvalue())
+                self.assertTrue(res["ok"])
+                self.assertIn("src%2Fmain.lua", mock_write.call_args[0][0])
+
+            with tempfile.TemporaryDirectory() as tmpd:
+                zip_buf = io.BytesIO()
+                with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+                    zf.writestr("splyra.json", json.dumps({"name": "Demo Mod", "version": "1.0.0"}))
+                    zf.writestr("src/main.lua", "print('pulled')\n")
+                pull_dir = os.path.join(tmpd, "pulled")
+                pull_args = argparse.Namespace(projects_action="pull", project_ref="demo-mod", rel_path=pull_dir, force=True, json=True)
+                with patch.object(splyra, "_stream_read_provider", return_value=(zip_buf.getvalue(), None)):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        splyra.cmd_projects(pull_args)
+                with open(os.path.join(pull_dir, "src", "main.lua"), "r", encoding="utf-8") as fp:
+                    self.assertEqual(fp.read(), "print('pulled')\n")
+
+                push_args = argparse.Namespace(
+                    projects_action="push", project_ref=pull_dir, id="demo-mod",
+                    name=None, package=None, mode=None, json=True,
+                )
+                import_resp = {"ok": True, "project": {"id": "demo-mod", "name": "Demo Mod", "fileCount": 2}}
+                with patch.object(splyra, "_stream_write_provider", return_value=(True, None)), \
+                     patch.object(splyra, "adb_shell_argv", return_value=b64_bundle(0, import_resp)):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        splyra.cmd_projects(push_args)
+                    res = json.loads(buf.getvalue())
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(res["project"]["id"], "demo-mod")
         finally:
             splyra.set_json_mode(False)
 
