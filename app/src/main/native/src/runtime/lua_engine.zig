@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const lua = @import("../head/luajit.zig");
+const bionic = @import("../head/bionic.zig");
 const log = @import("../libs/log.zig");
 const sync = @import("../core/sync.zig");
 const hook_manager = @import("hook_manager.zig");
@@ -14,6 +15,56 @@ var g_lua_lock: sync.RecursiveMutex = .{};
 var g_L: ?*lua.struct_lua_State = null;
 var g_last_init_error_buf: [512]u8 = @splat(0);
 var g_last_init_error_len: usize = 0;
+
+var g_tls_key: bionic.pthread_key_t = 0;
+var g_tls_key_ready: bool = false;
+var g_retired_lock: sync.SpinLock = .{};
+var g_retired_refs: [1024]c_int = @splat(0);
+var g_retired_len: usize = 0;
+var g_retired_count: usize = 0;
+
+threadlocal var tl_co: ?*lua.lua_State = null;
+threadlocal var tl_co_main: ?*lua.lua_State = null;
+
+fn threadExitDestructor(raw: ?*anyopaque) callconv(.c) void {
+    tl_co = null;
+    tl_co_main = null;
+    const ptr = raw orelse return;
+    const ref_usize = @intFromPtr(ptr);
+    if (ref_usize == 0 or ref_usize > std.math.maxInt(c_int)) return;
+    const ref: c_int = @intCast(ref_usize);
+    if (ref <= 0) return;
+
+    // 严禁在 pthread 退出析构里获取 g_lua_lock，防止与持有 Lua 锁的线程死锁
+    g_retired_lock.lock();
+    if (g_retired_len < g_retired_refs.len) {
+        g_retired_refs[g_retired_len] = ref;
+        g_retired_len += 1;
+        @atomicStore(usize, &g_retired_count, g_retired_len, .release);
+    }
+    g_retired_lock.unlock();
+}
+
+fn drainRetiredThreadsLocked(main_L: *lua.lua_State) void {
+    if (@atomicLoad(usize, &g_retired_count, .acquire) == 0) return;
+    var batch: [64]c_int = undefined;
+    while (true) {
+        var n: usize = 0;
+        g_retired_lock.lock();
+        while (g_retired_len > 0 and n < batch.len) {
+            g_retired_len -= 1;
+            batch[n] = g_retired_refs[g_retired_len];
+            n += 1;
+        }
+        @atomicStore(usize, &g_retired_count, g_retired_len, .release);
+        g_retired_lock.unlock();
+
+        if (n == 0) break;
+        for (batch[0..n]) |ref| {
+            lua.luaL_unref(main_L, lua.LUA_REGISTRYINDEX, ref);
+        }
+    }
+}
 
 fn setLastInitError(err: []const u8) void {
     const n = @min(err.len, g_last_init_error_buf.len);
@@ -45,6 +96,35 @@ pub fn getState() ?*lua.lua_State {
     return g_L;
 }
 
+/// 必须在持有 lock() 时调用；为每个 OS 线程分配独立 LuaJIT 协程，避免跨 unlockAll/relockAll 共享栈与 cframe
+pub fn getThreadState() ?*lua.lua_State {
+    const main_L = g_L orelse return null;
+    drainRetiredThreadsLocked(main_L);
+
+    if (tl_co_main == main_L) {
+        if (tl_co) |co| return co;
+    }
+
+    hook_manager.enterLibcBypass();
+    defer hook_manager.leaveLibcBypass();
+
+    if (!g_tls_key_ready) {
+        g_tls_key_ready = (bionic.pthread_key_create(&g_tls_key, threadExitDestructor) == 0);
+    }
+
+    if (lua.lua_checkstack(main_L, 2) == 0) return main_L;
+    const co = lua.lua_newthread(main_L) orelse return main_L;
+    const ref = lua.luaL_ref(main_L, lua.LUA_REGISTRYINDEX);
+    if (ref == lua.LUA_NOREF or ref == lua.LUA_REFNIL) return main_L;
+
+    tl_co = co;
+    tl_co_main = main_L;
+    if (g_tls_key_ready and ref > 0) {
+        _ = bionic.pthread_setspecific(g_tls_key, @ptrFromInt(@as(usize, @intCast(ref))));
+    }
+    return co;
+}
+
 /// 必须在持有 lock() 时调用；幂等创建全局唯一 LuaJIT 实例并绑定内置 print
 pub fn initStateOnce() ?*lua.lua_State {
     if (g_L != null) return null;
@@ -54,6 +134,9 @@ pub fn initStateOnce() ?*lua.lua_State {
     lua.lua_pushcfunction(L, luaPrint);
     lua.lua_setglobal(L, "print");
     g_L = L;
+    if (!g_tls_key_ready) {
+        g_tls_key_ready = (bionic.pthread_key_create(&g_tls_key, threadExitDestructor) == 0);
+    }
     return L;
 }
 

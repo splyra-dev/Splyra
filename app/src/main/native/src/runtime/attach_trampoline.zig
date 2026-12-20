@@ -299,9 +299,9 @@ fn pruneStaleRetEntries(cur_sp: usize, min_keep: usize) void {
         const stale_ref = top.inv_ctx_ref;
         tl_ret_top -= 1;
         if (stale_ref != lua.LUA_NOREF) {
+            lua_engine.lock();
+            defer lua_engine.unlock();
             if (lua_engine.getState()) |L| {
-                lua_engine.lock();
-                defer lua_engine.unlock();
                 lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, stale_ref);
             }
         }
@@ -388,13 +388,15 @@ fn attachOnEnter(slot_idx: usize, frame: *EnterFrame) callconv(.c) EnterDecision
 
     if (s.has_enter) {
         if (enter_handler_fn) |handler| {
-            if (lua_engine.getState()) |L| {
-                lua_engine.lock();
-                defer lua_engine.unlock();
-                if (s.use_libc_guard) hook_manager.enterLibcBypass();
-                defer if (s.use_libc_guard) hook_manager.leaveLibcBypass();
+            lua_engine.lock();
+            defer lua_engine.unlock();
+            if (lua_engine.getThreadState()) |L| {
+                if (lua.lua_checkstack(L, 16) != 0) {
+                    if (s.use_libc_guard) hook_manager.enterLibcBypass();
+                    defer if (s.use_libc_guard) hook_manager.leaveLibcBypass();
 
-                handler(L, s.slot_ctx_ref, s.has_enter, can_intercept_leave, frame, &inv_ctx_ref, &skip_orig, &skip_ret);
+                    handler(L, s.slot_ctx_ref, s.has_enter, can_intercept_leave, frame, &inv_ctx_ref, &skip_orig, &skip_ret);
+                }
             }
         }
     }
@@ -436,13 +438,15 @@ fn attachOnLeave(frame: *LeaveFrame) callconv(.c) usize {
     const entry = tl_ret_stack[tl_ret_top];
 
     if (leave_handler_fn) |handler| {
-        if (lua_engine.getState()) |L| {
-            lua_engine.lock();
-            defer lua_engine.unlock();
-            if (entry.guarded) hook_manager.enterLibcBypass();
-            defer if (entry.guarded) hook_manager.leaveLibcBypass();
+        lua_engine.lock();
+        defer lua_engine.unlock();
+        if (lua_engine.getThreadState()) |L| {
+            if (lua.lua_checkstack(L, 16) != 0) {
+                if (entry.guarded) hook_manager.enterLibcBypass();
+                defer if (entry.guarded) hook_manager.leaveLibcBypass();
 
-            handler(L, entry.slot_ctx_ref, entry.inv_ctx_ref, frame);
+                handler(L, entry.slot_ctx_ref, entry.inv_ctx_ref, frame);
+            }
         }
     }
     return entry.orig_lr;

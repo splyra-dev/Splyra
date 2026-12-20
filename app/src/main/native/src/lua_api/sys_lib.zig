@@ -45,7 +45,8 @@ pub fn invokeMainCallback(cb_ref: c_int) void {
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = lua_engine.getState() orelse return;
+    const L = lua_engine.getThreadState() orelse return;
+    if (lua.lua_checkstack(L, 16) == 0) return;
     lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, cb_ref);
     lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cb_ref);
 
@@ -333,8 +334,12 @@ fn asyncWorker(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = lua_engine.getState() orelse return null;
+    const L = lua_engine.getThreadState() orelse return null;
     if (epoch != g_async_epoch.load(.acquire)) {
+        lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cb_ref);
+        return null;
+    }
+    if (lua.lua_checkstack(L, 16) == 0) {
         lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cb_ref);
         return null;
     }

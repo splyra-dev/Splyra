@@ -2269,7 +2269,8 @@ fn regNativesProxy(
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = lua_engine.getState() orelse return rc;
+    const L = lua_engine.getThreadState() orelse return rc;
+    if (lua.lua_checkstack(L, 16) == 0) return rc;
     const base_top = lua.lua_gettop(L);
     defer lua.lua_settop(L, base_top);
 
@@ -2586,9 +2587,11 @@ fn onWatchDispatchLua(ev: watchpoint.WatchEvent, cb_ref: c_int) void {
         return;
     }
 
-    const L = lua_engine.getState() orelse return;
     lua_engine.lock();
     defer lua_engine.unlock();
+
+    const L = lua_engine.getThreadState() orelse return;
+    if (lua.lua_checkstack(L, 16) == 0) return;
 
     const base_top = lua.lua_gettop(L);
     defer lua.lua_settop(L, base_top);

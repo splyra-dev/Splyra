@@ -23,6 +23,13 @@ pub extern fn pthread_create(
 
 pub extern fn pthread_detach(thread: usize) callconv(.c) c_int;
 
+pub const pthread_key_t = c_int;
+pub extern fn pthread_key_create(
+    key: *pthread_key_t,
+    destructor: ?*const fn (?*anyopaque) callconv(.c) void,
+) callconv(.c) c_int;
+pub extern fn pthread_setspecific(key: pthread_key_t, value: ?*const anyopaque) callconv(.c) c_int;
+
 // ==================== POSIX Socket & File & Memory ====================
 pub const O_RDONLY: c_int = 0;
 pub const O_WRONLY: c_int = 1;

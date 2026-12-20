@@ -619,7 +619,7 @@ fn kernelPollerThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
         }
 
         lua_engine.lock();
-        if (lua_engine.getState()) |L| {
+        if (lua_engine.getThreadState()) |L| {
             for (batch[0..cnt]) |*ev| {
                 const cb_ref = lookupCallbackRef(ev.rule_id);
                 if (cb_ref == lua.LUA_NOREF) continue;

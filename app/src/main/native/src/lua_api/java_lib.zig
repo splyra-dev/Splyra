@@ -346,24 +346,60 @@ fn requireBridge(L: ?*lua.lua_State) [*c]jni.JNIEnv {
     return env;
 }
 
-fn raiseJavaExceptionIfAny(L: ?*lua.lua_State, env: [*c]jni.JNIEnv) void {
-    if (env.*.*.ExceptionCheck.?(env) == 0) return;
+fn extractPendingJavaExceptionMsg(env: [*c]jni.JNIEnv, buf: *[512]u8) [*:0]const u8 {
     const thr = env.*.*.ExceptionOccurred.?(env);
     env.*.*.ExceptionClear.?(env);
     if (thr != null and mid_throwable_tostring != null) {
-        defer env.*.*.DeleteLocalRef.?(env, thr);
         const jstr: jni.jstring = env.*.*.CallObjectMethod.?(env, thr, mid_throwable_tostring);
         if (env.*.*.ExceptionCheck.?(env) != 0) env.*.*.ExceptionClear.?(env);
         if (jstr != null) {
-            defer env.*.*.DeleteLocalRef.?(env, jstr);
             if (env.*.*.GetStringUTFChars.?(env, jstr, null)) |cstr| {
-                defer env.*.*.ReleaseStringUTFChars.?(env, jstr, cstr);
-                _ = lua.luaL_error(L, "%s", cstr);
-                return;
+                const span = std.mem.span(@as([*:0]const u8, @ptrCast(cstr)));
+                const n = @min(span.len, buf.len - 1);
+                if (n > 0) @memcpy(buf[0..n], span[0..n]);
+                buf[n] = 0;
+                env.*.*.ReleaseStringUTFChars.?(env, jstr, cstr);
+                env.*.*.DeleteLocalRef.?(env, jstr);
+                env.*.*.DeleteLocalRef.?(env, thr);
+                return @ptrCast(buf);
             }
+            env.*.*.DeleteLocalRef.?(env, jstr);
         }
+        env.*.*.DeleteLocalRef.?(env, thr);
+    } else if (thr != null) {
+        env.*.*.DeleteLocalRef.?(env, thr);
     }
-    _ = lua.luaL_error(L, "Java exception thrown");
+    return "Java exception thrown";
+}
+
+fn pushLocalFrameOrErr(L: ?*lua.lua_State, env: [*c]jni.JNIEnv, capacity: jni.jint) void {
+    if (env.*.*.PushLocalFrame.?(env, capacity) != jni.JNI_OK) {
+        if (env.*.*.ExceptionCheck.?(env) != 0) env.*.*.ExceptionClear.?(env);
+        _ = lua.luaL_error(L, "JNI PushLocalFrame failed");
+        unreachable;
+    }
+}
+
+fn failWithPopFrame(L: ?*lua.lua_State, env: [*c]jni.JNIEnv, msg: [*:0]const u8) c_int {
+    _ = env.*.*.PopLocalFrame.?(env, null);
+    return lua.luaL_error(L, "%s", msg);
+}
+
+fn raiseJavaExceptionIfAny(L: ?*lua.lua_State, env: [*c]jni.JNIEnv) void {
+    if (env.*.*.ExceptionCheck.?(env) == 0) return;
+    var msg_buf: [512]u8 = undefined;
+    const msg = extractPendingJavaExceptionMsg(env, &msg_buf);
+    _ = lua.luaL_error(L, "%s", msg);
+    unreachable;
+}
+
+fn raiseJavaExceptionIfAnyPopFrame(L: ?*lua.lua_State, env: [*c]jni.JNIEnv) void {
+    if (env.*.*.ExceptionCheck.?(env) == 0) return;
+    var msg_buf: [512]u8 = undefined;
+    const msg = extractPendingJavaExceptionMsg(env, &msg_buf);
+    _ = env.*.*.PopLocalFrame.?(env, null);
+    _ = lua.luaL_error(L, "%s", msg);
+    unreachable;
 }
 
 // ==================== JavaRef Userdata 与 __gc ====================
@@ -449,6 +485,36 @@ fn ensureJavaRefMetatable(L: ?*lua.lua_State) void {
         lua.lua_setfield(L, mt, "__eq");
     }
     lua.lua_pop(L, 1);
+}
+
+fn pushJavaGlobalRefTracked(L: ?*lua.lua_State, env: [*c]jni.JNIEnv, local_obj: jni.jobject) ?*JavaRefUd {
+    if (local_obj == null) {
+        lua.lua_pushnil(L);
+        return null;
+    }
+    const gref = env.*.*.NewGlobalRef.?(env, local_obj);
+    if (gref == null) {
+        lua.lua_pushnil(L);
+        return null;
+    }
+    const raw = lua.lua_newuserdata(L, @sizeOf(JavaRefUd)) orelse {
+        env.*.*.DeleteGlobalRef.?(env, gref);
+        lua.lua_pushnil(L);
+        return null;
+    };
+    const ud: *JavaRefUd = @ptrCast(@alignCast(raw));
+    ud.* = .{ .ref = gref };
+    _ = lua.luaL_getmetatable(L, JAVA_REF_MT_NAME);
+    _ = lua.lua_setmetatable(L, -2);
+    return ud;
+}
+
+fn releaseJavaRefUd(env: [*c]jni.JNIEnv, maybe_ud: ?*JavaRefUd) void {
+    const ud = maybe_ud orelse return;
+    if (ud.ref != null) {
+        env.*.*.DeleteGlobalRef.?(env, ud.ref);
+        ud.ref = null;
+    }
 }
 
 fn pushJavaGlobalRef(L: ?*lua.lua_State, env: [*c]jni.JNIEnv, local_obj: jni.jobject) c_int {
@@ -731,11 +797,19 @@ pub fn onNativeInvokeHook(env: [*c]jni.JNIEnv, hook_id: i64, chain_ctx: jni.jobj
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = lua_engine.getState() orelse return null;
+    const L = lua_engine.getThreadState() orelse return null;
+    if (lua.lua_checkstack(L, 16) == 0) {
+        log.eThrottled(TAG, "Java hook error", "Lua stack overflow");
+        return null;
+    }
     const top = lua.lua_gettop(L);
     defer lua.lua_settop(L, top);
 
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    if (env.*.*.PushLocalFrame.?(env, 32) != jni.JNI_OK) {
+        if (env.*.*.ExceptionCheck.?(env) != 0) env.*.*.ExceptionClear.?(env);
+        log.eThrottled(TAG, "Java hook error", "JNI PushLocalFrame failed");
+        return null;
+    }
 
     _ = lua.lua_getglobal(L, "__SPLYRA_JAVA_ON_HOOK");
     if (!lua.lua_isfunction(L, -1)) {
@@ -745,7 +819,14 @@ pub fn onNativeInvokeHook(env: [*c]jni.JNIEnv, hook_id: i64, chain_ctx: jni.jobj
     }
 
     lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, @intCast(hook_id));
-    _ = pushJavaGlobalRef(L, env, chain_ctx);
+    const chain_ud = pushJavaGlobalRefTracked(L, env, chain_ctx);
+    if (chain_ctx != null and chain_ud == null) {
+        _ = env.*.*.PopLocalFrame.?(env, null);
+        log.eThrottled(TAG, "Java hook error", "failed to allocate ChainContext GlobalRef");
+        return null;
+    }
+    // ChainContext 在 nativeInvokeHook 返回后即失效，立即显式释放 GlobalRef 避免依赖懒惰 __gc 导致堆积
+    defer releaseJavaRefUd(env, chain_ud);
 
     if (lua.lua_pcall(L, 2, 1, 0) != lua.LUA_OK) {
         var elen: usize = 0;
@@ -768,11 +849,19 @@ pub fn onNativeInvokeProxy(env: [*c]jni.JNIEnv, callback_id: i64, jmethod_name: 
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = lua_engine.getState() orelse return null;
+    const L = lua_engine.getThreadState() orelse return null;
+    if (lua.lua_checkstack(L, 16) == 0) {
+        log.eThrottled(TAG, "Java proxy error", "Lua stack overflow");
+        return null;
+    }
     const top = lua.lua_gettop(L);
     defer lua.lua_settop(L, top);
 
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    if (env.*.*.PushLocalFrame.?(env, 32) != jni.JNI_OK) {
+        if (env.*.*.ExceptionCheck.?(env) != 0) env.*.*.ExceptionClear.?(env);
+        log.eThrottled(TAG, "Java proxy error", "JNI PushLocalFrame failed");
+        return null;
+    }
 
     _ = lua.lua_getglobal(L, "__SPLYRA_JAVA_ON_PROXY");
     if (!lua.lua_isfunction(L, -1)) {
@@ -888,7 +977,8 @@ pub fn onNativePackageLoaded(
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = lua_engine.getState() orelse return;
+    const L = lua_engine.getThreadState() orelse return;
+    if (lua.lua_checkstack(L, 16) == 0) return;
     const top = lua.lua_gettop(L);
     defer lua.lua_settop(L, top);
 
@@ -924,7 +1014,8 @@ pub fn onNativePackageReady(
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = lua_engine.getState() orelse return;
+    const L = lua_engine.getThreadState() orelse return;
+    if (lua.lua_checkstack(L, 16) == 0) return;
     const top = lua.lua_gettop(L);
     defer lua.lua_settop(L, top);
 
@@ -956,7 +1047,8 @@ pub fn onNativeSystemServerStarting(env: [*c]jni.JNIEnv, loader: jni.jobject) vo
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = lua_engine.getState() orelse return;
+    const L = lua_engine.getThreadState() orelse return;
+    if (lua.lua_checkstack(L, 16) == 0) return;
     const top = lua.lua_gettop(L);
     defer lua.lua_settop(L, top);
 
@@ -979,7 +1071,8 @@ pub fn onNativeApplicationCreate(env: [*c]jni.JNIEnv, app: jni.jobject) void {
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = lua_engine.getState() orelse return;
+    const L = lua_engine.getThreadState() orelse return;
+    if (lua.lua_checkstack(L, 16) == 0) return;
     const top = lua.lua_gettop(L);
     defer lua.lua_settop(L, top);
 
@@ -994,7 +1087,8 @@ pub fn onNativePageEvent(env: [*c]jni.JNIEnv, event_name: [*:0]const u8, activit
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = lua_engine.getState() orelse return;
+    const L = lua_engine.getThreadState() orelse return;
+    if (lua.lua_checkstack(L, 16) == 0) return;
     const top = lua.lua_gettop(L);
     defer lua.lua_settop(L, top);
 
@@ -1029,10 +1123,10 @@ fn l_is_ready(L: ?*lua.lua_State) callconv(.c) c_int {
 
 fn l_get_class_loader(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
     const loader = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_app_loader);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, loader);
 }
 
@@ -1046,25 +1140,25 @@ fn l_set_class_loader(L: ?*lua.lua_State) callconv(.c) c_int {
 
 fn l_load_dex(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const jp = optJString(L, env, 1) orelse return lua.luaL_error(L, "dexPath string required");
+    const jp = optJString(L, env, 1) orelse return failWithPopFrame(L, env, "dexPath string required");
     const jopt = optJString(L, env, 2);
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_load_dex, jp, jopt);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, res);
 }
 
 fn l_load_dex_ext(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const jp = optJString(L, env, 1) orelse return lua.luaL_error(L, "dexPath string required");
+    const jp = optJString(L, env, 1) orelse return failWithPopFrame(L, env, "dexPath string required");
     const jopt = optJString(L, env, 2);
     const jlib = optJString(L, env, 3);
     const jparent = extractJavaRef(L, 4);
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_load_dex_ext, jp, jopt, jlib, jparent);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, res);
 }
 
@@ -1157,14 +1251,20 @@ fn l_load_dex_bytes(L: ?*lua.lua_State) callconv(.c) c_int {
     }
     defer bv.deinit(alloc);
 
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
     const jparent = extractJavaRef(L, 2);
     const jlen: jni.jsize = @intCast(bv.data.len);
-    const jarr = env.*.*.NewByteArray.?(env, jlen) orelse return lua.luaL_error(L, "NewByteArray failed");
+    const jarr = env.*.*.NewByteArray.?(env, jlen) orelse {
+        bv.deinit(alloc);
+        return failWithPopFrame(L, env, "NewByteArray failed");
+    };
     env.*.*.SetByteArrayRegion.?(env, jarr, 0, jlen, @ptrCast(bv.data.ptr));
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_load_dex_bytes, jarr, jparent);
-    raiseJavaExceptionIfAny(L, env);
+    if (env.*.*.ExceptionCheck.?(env) != 0) {
+        bv.deinit(alloc);
+        raiseJavaExceptionIfAnyPopFrame(L, env);
+    }
     return pushJavaGlobalRef(L, env, res);
 }
 
@@ -1214,10 +1314,13 @@ fn l_raw_from_bytes(L: ?*lua.lua_State) callconv(.c) c_int {
 
     if (helpers.tryBytes(L, 1, alloc)) |bv| {
         defer bv.deinit(alloc);
-        _ = env.*.*.PushLocalFrame.?(env, 16);
+        pushLocalFrameOrErr(L, env, 16);
         defer _ = env.*.*.PopLocalFrame.?(env, null);
         const jlen: jni.jsize = @intCast(bv.data.len);
-        const jarr = env.*.*.NewByteArray.?(env, jlen) orelse return lua.luaL_error(L, "NewByteArray failed");
+        const jarr = env.*.*.NewByteArray.?(env, jlen) orelse {
+            bv.deinit(alloc);
+            return failWithPopFrame(L, env, "NewByteArray failed");
+        };
         if (bv.data.len > 0) {
             env.*.*.SetByteArrayRegion.?(env, jarr, 0, jlen, @ptrCast(bv.data.ptr));
         }
@@ -1235,10 +1338,13 @@ fn l_raw_from_bytes(L: ?*lua.lua_State) callconv(.c) c_int {
             lua.lua_pop(L, 1);
             tmp[i] = @truncate(@as(u64, @bitCast(iv)));
         }
-        _ = env.*.*.PushLocalFrame.?(env, 16);
+        pushLocalFrameOrErr(L, env, 16);
         defer _ = env.*.*.PopLocalFrame.?(env, null);
         const jlen: jni.jsize = @intCast(len);
-        const jarr = env.*.*.NewByteArray.?(env, jlen) orelse return lua.luaL_error(L, "NewByteArray failed");
+        const jarr = env.*.*.NewByteArray.?(env, jlen) orelse {
+            alloc.free(tmp);
+            return failWithPopFrame(L, env, "NewByteArray failed");
+        };
         if (len > 0) {
             env.*.*.SetByteArrayRegion.?(env, jarr, 0, jlen, @ptrCast(tmp.ptr));
         }
@@ -1361,316 +1467,316 @@ fn l_raw_bytes_preview(L: ?*lua.lua_State) callconv(.c) c_int {
 
 fn l_raw_application(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_application);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, res);
 }
 
 fn l_raw_top_activity(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_top_activity);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, res);
 }
 
 fn l_raw_find_class(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const jname = optJString(L, env, 1) orelse return lua.luaL_error(L, "class name string required");
+    const jname = optJString(L, env, 1) orelse return failWithPopFrame(L, env, "class name string required");
     const jloader = extractJavaRef(L, 2);
     const try_only = lua.lua_toboolean(L, 3) != 0;
     const mid = if (try_only) mid_try_find_class else mid_find_class;
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid, jname, jloader);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, res);
 }
 
 fn l_raw_has_method(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
-    const jname = optJString(L, env, 2) orelse return lua.luaL_error(L, "method name required");
+    const cls = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Class ref");
+    const jname = optJString(L, env, 2) orelse return failWithPopFrame(L, env, "method name required");
     const res = env.*.*.CallStaticBooleanMethod.?(env, g_bridge_cls, mid_has_method_named, cls, jname);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     lua.lua_pushboolean(L, if (res != 0) 1 else 0);
     return 1;
 }
 
 fn l_raw_find_field(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
-    const jname = optJString(L, env, 2) orelse return lua.luaL_error(L, "field name required");
+    const cls = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Class ref");
+    const jname = optJString(L, env, 2) orelse return failWithPopFrame(L, env, "field name required");
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_find_field, cls, jname);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, res);
 }
 
 fn l_raw_find_nested_class(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
-    const jname = optJString(L, env, 2) orelse return lua.luaL_error(L, "nested class name required");
+    const cls = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Class ref");
+    const jname = optJString(L, env, 2) orelse return failWithPopFrame(L, env, "nested class name required");
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_find_nested_class, cls, jname);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, res);
 }
 
 fn l_raw_get_methods(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
+    const cls = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Class ref");
     const jname = optJString(L, env, 2);
     const jret = optJString(L, env, 3);
     const pcount: jni.jint = if (lua.lua_isnoneornil(L, 4)) -1 else @intCast(lua.lua_tointeger(L, 4));
     const stat_f: jni.jint = if (lua.lua_isnoneornil(L, 5)) -1 else (if (lua.lua_toboolean(L, 5) != 0) 1 else 0);
     const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_class_methods, cls, jname, jret, pcount, stat_f);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJObjectArrayToLua(L, env, arr, true);
 }
 
 fn l_raw_get_ctors(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
+    const cls = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Class ref");
     const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_class_ctors, cls);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJObjectArrayToLua(L, env, arr, true);
 }
 
 fn l_raw_get_fields(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
+    const cls = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Class ref");
     const jname = optJString(L, env, 2);
     const jtype = optJString(L, env, 3);
     const stat_f: jni.jint = if (lua.lua_isnoneornil(L, 4)) -1 else (if (lua.lua_toboolean(L, 4) != 0) 1 else 0);
     const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_class_fields, cls, jname, jtype, stat_f);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJObjectArrayToLua(L, env, arr, true);
 }
 
 fn l_raw_get_methods_in_scope(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
+    const cls = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Class ref");
     const scope: jni.jint = if (lua.lua_isnoneornil(L, 2)) 0 else @intCast(lua.lua_tointeger(L, 2));
     const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_methods_in_scope, cls, scope);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJObjectArrayToLua(L, env, arr, true);
 }
 
 fn l_raw_get_fields_in_scope(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
+    const cls = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Class ref");
     const scope: jni.jint = if (lua.lua_isnoneornil(L, 2)) 0 else @intCast(lua.lua_tointeger(L, 2));
     const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_fields_in_scope, cls, scope);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJObjectArrayToLua(L, env, arr, true);
 }
 
 fn l_raw_get_super_chain(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
+    const cls = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Class ref");
     const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_super_chain, cls);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJObjectArrayToLua(L, env, arr, true);
 }
 
 fn l_raw_get_interfaces(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
+    const cls = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Class ref");
     const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_interfaces, cls);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJObjectArrayToLua(L, env, arr, true);
 }
 
 fn l_raw_get_annotations(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const elem = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected AnnotatedElement ref");
+    const elem = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected AnnotatedElement ref");
     const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_annotations, elem);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJObjectArrayToLua(L, env, arr, false);
 }
 
 fn l_raw_regex_matches(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const jpat = optJString(L, env, 1) orelse return lua.luaL_error(L, "regex pattern string required");
-    const jin = optJString(L, env, 2) orelse return lua.luaL_error(L, "input string required");
+    const jpat = optJString(L, env, 1) orelse return failWithPopFrame(L, env, "regex pattern string required");
+    const jin = optJString(L, env, 2) orelse return failWithPopFrame(L, env, "input string required");
     const ok = env.*.*.CallStaticBooleanMethod.?(env, g_bridge_cls, mid_regex_matches, jpat, jin);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     lua.lua_pushboolean(L, if (ok != 0) 1 else 0);
     return 1;
 }
 
 fn l_raw_resolve_overload(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
-    const jname = optJString(L, env, 2) orelse return lua.luaL_error(L, "method name required");
-    const tnames = luaTableToStringArray(L, env, 3) orelse return lua.luaL_error(L, "expected type name array");
+    const cls = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Class ref");
+    const jname = optJString(L, env, 2) orelse return failWithPopFrame(L, env, "method name required");
+    const tnames = luaTableToStringArray(L, env, 3) orelse return failWithPopFrame(L, env, "expected type name array");
     const jloader = extractJavaRef(L, 4);
     const exec = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_resolve_overload, cls, jname, tnames, jloader);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, exec);
 }
 
 fn l_raw_new_instance(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 64);
+    pushLocalFrameOrErr(L, env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
+    const cls = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Class ref");
     const jargs = luaTableToObjectArray(L, env, 2);
     const obj = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_new_instance, cls, jargs);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, obj);
 }
 
 fn l_raw_invoke_method(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 64);
+    pushLocalFrameOrErr(L, env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
     const target = extractJavaRef(L, 1);
-    const cls = extractJavaRef(L, 2) orelse return lua.luaL_error(L, "expected Class ref");
-    const jname = optJString(L, env, 3) orelse return lua.luaL_error(L, "method name required");
+    const cls = extractJavaRef(L, 2) orelse return failWithPopFrame(L, env, "expected Class ref");
+    const jname = optJString(L, env, 3) orelse return failWithPopFrame(L, env, "method name required");
     const jargs = luaTableToObjectArray(L, env, 4);
     const strict_stat: jni.jboolean = if (lua.lua_toboolean(L, 5) != 0) 1 else 0;
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_invoke_method, target, cls, jname, jargs, strict_stat);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaObject(L, env, res, false);
 }
 
 fn l_raw_invoke_exact(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 64);
+    pushLocalFrameOrErr(L, env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const exec = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Executable ref");
+    const exec = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Executable ref");
     const target = extractJavaRef(L, 2);
     const jargs = luaTableToObjectArray(L, env, 3);
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_invoke_exact, exec, target, jargs);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaObject(L, env, res, false);
 }
 
 fn l_raw_get_field(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const fld = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Field ref");
+    const fld = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Field ref");
     const target = extractJavaRef(L, 2);
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_field_val, fld, target);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaObject(L, env, res, false);
 }
 
 fn l_raw_set_field(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const fld = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Field ref");
+    const fld = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Field ref");
     const target = extractJavaRef(L, 2);
     const val = luaToJObject(L, env, 3, 0);
     env.*.*.CallStaticVoidMethod.?(env, g_bridge_cls, mid_set_field_val, fld, target, val);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return 0;
 }
 
 fn l_raw_dump_fields(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 64);
+    pushLocalFrameOrErr(L, env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const target = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Object ref");
+    const target = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Object ref");
     const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_dump_fields, target);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJObjectArrayToLua(L, env, arr, false);
 }
 
 fn l_raw_describe_exec(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const exec = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Executable ref");
+    const exec = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Executable ref");
     const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_describe_exec, exec);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     // 注意元素 6 ([5] 0-based -> [6] 1-based) 为 declaringClass (java.lang.Class)，其余自动拆箱！
     return pushJObjectArrayToLua(L, env, arr, false);
 }
 
 fn l_raw_describe_field(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const fld = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Field ref");
+    const fld = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Field ref");
     const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_describe_field, fld);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJObjectArrayToLua(L, env, arr, false);
 }
 
 fn l_raw_object_class(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const obj = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Java instance");
+    const obj = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Java instance");
     const cls = env.*.*.GetObjectClass.?(env, obj);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, cls);
 }
 
 fn l_raw_object_tostring(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
     const obj = extractJavaRef(L, 1);
     const jstr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_object_tostring, obj);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     pushJStringToLua(L, env, jstr);
     return 1;
 }
 
 fn l_raw_is_instance(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const cls = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Class ref");
+    const cls = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Class ref");
     const obj = extractJavaRef(L, 2);
     const ok = env.*.*.CallStaticBooleanMethod.?(env, g_bridge_cls, mid_is_instance, cls, obj);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     lua.lua_pushboolean(L, if (ok != 0) 1 else 0);
     return 1;
 }
 
 fn l_raw_new_array(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 64);
+    pushLocalFrameOrErr(L, env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const jtype = optJString(L, env, 1) orelse return lua.luaL_error(L, "array element type required");
+    const jtype = optJString(L, env, 1) orelse return failWithPopFrame(L, env, "array element type required");
     const len: jni.jint = @intCast(lua.lua_tointeger(L, 2));
     const init_arr = luaTableToObjectArray(L, env, 3);
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_new_array, jtype, len, init_arr);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, res);
 }
 
@@ -1685,33 +1791,33 @@ fn l_raw_array_len(L: ?*lua.lua_State) callconv(.c) c_int {
 
 fn l_raw_coll_get(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const obj = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Java array/list/map");
+    const obj = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Java array/list/map");
     const jkey = luaToJObject(L, env, 2, 0);
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_collection_get, obj, jkey);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaObject(L, env, res, false);
 }
 
 fn l_raw_coll_set(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const obj = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Java array/list/map");
+    const obj = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Java array/list/map");
     const jkey = luaToJObject(L, env, 2, 0);
     const jval = luaToJObject(L, env, 3, 0);
     env.*.*.CallStaticVoidMethod.?(env, g_bridge_cls, mid_collection_set, obj, jkey, jval);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return 0;
 }
 
 fn l_raw_create_proxy(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 64);
+    pushLocalFrameOrErr(L, env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
     const jloader = extractJavaRef(L, 1);
-    const ifaces = luaTableToStringArray(L, env, 2) orelse return lua.luaL_error(L, "interface name array required");
+    const ifaces = luaTableToStringArray(L, env, 2) orelse return failWithPopFrame(L, env, "interface name array required");
     const keys = luaTableToStringArray(L, env, 3);
 
     var fns: jni.jobjectArray = null;
@@ -1730,42 +1836,42 @@ fn l_raw_create_proxy(L: ?*lua.lua_State) callconv(.c) c_int {
 
     const sam = luaToJObject(L, env, 5, 0);
     const proxy = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_create_proxy, jloader, ifaces, keys, fns, sam);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, proxy);
 }
 
 fn l_raw_new_typed(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const jkind = optJString(L, env, 1) orelse return lua.luaL_error(L, "kind required");
+    const jkind = optJString(L, env, 1) orelse return failWithPopFrame(L, env, "kind required");
     const jval = luaToJObject(L, env, 2, 0);
     const tv = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_new_typed_val, jkind, jval);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaGlobalRef(L, env, tv);
 }
 
 fn l_raw_backtrace(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
     const jtag = if (!lua.lua_isnoneornil(L, 1))
         optJString(L, env, 1)
     else
         env.*.*.NewStringUTF.?(env, TAG);
     env.*.*.CallStaticVoidMethod.?(env, g_bridge_cls, mid_backtrace_log, jtag);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_get_backtrace);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJObjectArrayToLua(L, env, arr, false);
 }
 
 fn l_raw_xposed_info(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
     const arr = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_xposed_info);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     if (arr == null) {
         lua.lua_pushnil(L);
         return 1;
@@ -1797,11 +1903,11 @@ fn l_raw_synchronized(L: ?*lua.lua_State) callconv(.c) c_int {
 
 fn l_raw_hook_exec(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
+    lua.luaL_checktype(L, 2, lua.LUA_TFUNCTION);
+    pushLocalFrameOrErr(L, env, 16);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
 
-    const exec = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Executable ref");
-    lua.luaL_checktype(L, 2, lua.LUA_TFUNCTION);
+    const exec = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Executable ref");
     const priority: jni.jint = if (lua.lua_isnoneornil(L, 3)) 50 else @intCast(lua.lua_tointeger(L, 3));
     const jmode = optJString(L, env, 4);
     const jid = optJString(L, env, 5);
@@ -1811,7 +1917,7 @@ fn l_raw_hook_exec(L: ?*lua.lua_State) callconv(.c) c_int {
     const handle = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_hook_exec, exec, @as(jni.jlong, @intCast(hook_ref)), priority, jmode, jid);
     if (env.*.*.ExceptionCheck.?(env) != 0) {
         lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, hook_ref);
-        raiseJavaExceptionIfAny(L, env);
+        raiseJavaExceptionIfAnyPopFrame(L, env);
         return 0;
     }
     _ = pushJavaGlobalRef(L, env, handle);
@@ -1833,10 +1939,10 @@ fn l_raw_unhook(L: ?*lua.lua_State) callconv(.c) c_int {
 
 fn l_raw_replace_hook(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 16);
-    defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const handle = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "invalid HookHandle");
     lua.luaL_checktype(L, 2, lua.LUA_TFUNCTION);
+    pushLocalFrameOrErr(L, env, 16);
+    defer _ = env.*.*.PopLocalFrame.?(env, null);
+    const handle = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "invalid HookHandle");
     const old_ref_id: c_int = if (!lua.lua_isnoneornil(L, 3)) @intCast(lua.lua_tointeger(L, 3)) else 0;
 
     lua.lua_pushvalue(L, 2);
@@ -1844,7 +1950,7 @@ fn l_raw_replace_hook(L: ?*lua.lua_State) callconv(.c) c_int {
     const new_handle = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_replace_hook_handle, handle, @as(jni.jlong, @intCast(new_ref)));
     if (env.*.*.ExceptionCheck.?(env) != 0) {
         lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, new_ref);
-        raiseJavaExceptionIfAny(L, env);
+        raiseJavaExceptionIfAnyPopFrame(L, env);
         return 0;
     }
     if (old_ref_id > 0) lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, old_ref_id);
@@ -1864,9 +1970,9 @@ fn l_raw_deoptimize(L: ?*lua.lua_State) callconv(.c) c_int {
 
 fn l_raw_invoke_origin(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 64);
+    pushLocalFrameOrErr(L, env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const exec_g = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Executable ref");
+    const exec_g = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Executable ref");
     const target_g = extractJavaRef(L, 2);
     const exec_local = env.*.*.NewLocalRef.?(env, exec_g);
     const target_local = if (target_g != null) env.*.*.NewLocalRef.?(env, target_g) else null;
@@ -1874,21 +1980,21 @@ fn l_raw_invoke_origin(L: ?*lua.lua_State) callconv(.c) c_int {
     const saved_depth = lua_engine.unlockAll();
     const res = env.*.*.CallStaticObjectMethod.?(env, g_bridge_cls, mid_invoke_origin, exec_local, target_local, jargs);
     lua_engine.relockAll(saved_depth);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaObject(L, env, res, false);
 }
 
 fn l_raw_chain_info(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 64);
+    pushLocalFrameOrErr(L, env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const chain = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "Chain expired");
+    const chain = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "Chain expired");
     const exec = env.*.*.CallObjectMethod.?(env, chain, mid_chain_exec);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     const this_obj = env.*.*.CallObjectMethod.?(env, chain, mid_chain_this);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     const args_arr = env.*.*.CallObjectMethod.?(env, chain, mid_chain_args);
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
 
     _ = pushJavaGlobalRef(L, env, exec);
     _ = pushJavaObject(L, env, this_obj, false);
@@ -1900,9 +2006,9 @@ fn l_raw_chain_info(L: ?*lua.lua_State) callconv(.c) c_int {
 
 fn l_raw_chain_proceed(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 64);
+    pushLocalFrameOrErr(L, env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const chain_g = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "Chain expired");
+    const chain_g = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "Chain expired");
     const chain_local = env.*.*.NewLocalRef.?(env, chain_g);
 
     const has_custom_args = !lua.lua_isnoneornil(L, 2);
@@ -1915,16 +2021,16 @@ fn l_raw_chain_proceed(L: ?*lua.lua_State) callconv(.c) c_int {
         env.*.*.CallObjectMethod.?(env, chain_local, mid_chain_proceed_args, jargs);
     lua_engine.relockAll(saved_depth);
 
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaObject(L, env, res, false);
 }
 
 fn l_raw_chain_proceed_with(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 64);
+    pushLocalFrameOrErr(L, env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
-    const chain_g = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "Chain expired");
-    const this_g = extractJavaRef(L, 2) orelse return lua.luaL_error(L, "proceedWith requires Java thisObject");
+    const chain_g = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "Chain expired");
+    const this_g = extractJavaRef(L, 2) orelse return failWithPopFrame(L, env, "proceedWith requires Java thisObject");
     const chain_local = env.*.*.NewLocalRef.?(env, chain_g);
     const this_local = env.*.*.NewLocalRef.?(env, this_g);
     const jargs = luaTableToObjectArray(L, env, 3);
@@ -1933,7 +2039,7 @@ fn l_raw_chain_proceed_with(L: ?*lua.lua_State) callconv(.c) c_int {
     const res = env.*.*.CallObjectMethod.?(env, chain_local, mid_chain_proceed_with, this_local, jargs);
     lua_engine.relockAll(saved_depth);
 
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     return pushJavaObject(L, env, res, false);
 }
 
@@ -1950,10 +2056,10 @@ fn executeNonvirtualFromPack(
     const coerced_arr: jni.jobjectArray = env.*.*.GetObjectArrayElement.?(env, pack_arr, 4);
 
     if (method_obj == null or decl_cls == null or ret_jstr == null) {
-        return lua.luaL_error(L, "callSuper resolution returned invalid metadata");
+        return failWithPopFrame(L, env, "callSuper resolution returned invalid metadata");
     }
     const mid = env.*.*.FromReflectedMethod.?(env, method_obj) orelse {
-        return lua.luaL_error(L, "FromReflectedMethod failed for callSuper");
+        return failWithPopFrame(L, env, "FromReflectedMethod failed for callSuper");
     };
 
     var ret_code: u8 = 'L';
@@ -1978,7 +2084,7 @@ fn executeNonvirtualFromPack(
     else
         0;
     if (arg_count > param_stack.len) {
-        return lua.luaL_error(L, "callSuper supports at most 64 parameters");
+        return failWithPopFrame(L, env, "callSuper supports at most 64 parameters");
     }
 
     var jvals_buf: [64]jni.jvalue = undefined;
@@ -2070,7 +2176,7 @@ fn executeNonvirtualFromPack(
     }
     lua_engine.relockAll(saved_depth);
 
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
 
     switch (ret_code) {
         'V' => {
@@ -2095,14 +2201,14 @@ fn executeNonvirtualFromPack(
 
 fn l_raw_call_super(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 128);
+    pushLocalFrameOrErr(L, env, 128);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
 
-    const target_g = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "Java.callSuper(obj, ...) requires target instance");
+    const target_g = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "Java.callSuper(obj, ...) requires target instance");
     const target_local = env.*.*.NewLocalRef.?(env, target_g);
     const super_g = extractJavaRef(L, 2);
     const super_local: jni.jclass = if (super_g != null) env.*.*.NewLocalRef.?(env, super_g) else null;
-    const jname = optJString(L, env, 3) orelse return lua.luaL_error(L, "Java.callSuper requires method name");
+    const jname = optJString(L, env, 3) orelse return failWithPopFrame(L, env, "Java.callSuper requires method name");
     const jargs = luaTableToObjectArray(L, env, 4);
 
     const pack: jni.jobjectArray = env.*.*.CallStaticObjectMethod.?(
@@ -2114,18 +2220,18 @@ fn l_raw_call_super(L: ?*lua.lua_State) callconv(.c) c_int {
         jname,
         jargs,
     );
-    raiseJavaExceptionIfAny(L, env);
-    if (pack == null) return lua.luaL_error(L, "resolveSuperCall returned null");
+    raiseJavaExceptionIfAnyPopFrame(L, env);
+    if (pack == null) return failWithPopFrame(L, env, "resolveSuperCall returned null");
     return executeNonvirtualFromPack(L, env, target_local, pack);
 }
 
 fn l_raw_call_nonvirtual_exact(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 128);
+    pushLocalFrameOrErr(L, env, 128);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
 
-    const exec_g = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "expected Executable ref");
-    const target_g = extractJavaRef(L, 2) orelse return lua.luaL_error(L, "method:callSuper(obj, ...) requires target instance");
+    const exec_g = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "expected Executable ref");
+    const target_g = extractJavaRef(L, 2) orelse return failWithPopFrame(L, env, "method:callSuper(obj, ...) requires target instance");
     const exec_local = env.*.*.NewLocalRef.?(env, exec_g);
     const target_local = env.*.*.NewLocalRef.?(env, target_g);
     const jargs = luaTableToObjectArray(L, env, 3);
@@ -2138,14 +2244,14 @@ fn l_raw_call_nonvirtual_exact(L: ?*lua.lua_State) callconv(.c) c_int {
         target_local,
         jargs,
     );
-    raiseJavaExceptionIfAny(L, env);
-    if (pack == null) return lua.luaL_error(L, "prepareExactNonvirtualCall returned null");
+    raiseJavaExceptionIfAnyPopFrame(L, env);
+    if (pack == null) return failWithPopFrame(L, env, "prepareExactNonvirtualCall returned null");
     return executeNonvirtualFromPack(L, env, target_local, pack);
 }
 
 fn l_raw_dump_view_tree(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
 
     const target_g = extractJavaRef(L, 1);
@@ -2170,7 +2276,7 @@ fn l_raw_dump_view_tree(L: ?*lua.lua_State) callconv(.c) c_int {
     );
     lua_engine.relockAll(saved_depth);
 
-    raiseJavaExceptionIfAny(L, env);
+    raiseJavaExceptionIfAnyPopFrame(L, env);
     pushJStringToLua(L, env, res);
     return 1;
 }
@@ -2193,10 +2299,10 @@ fn pushOwnedGlobalRef(L: ?*lua.lua_State, env: [*c]jni.JNIEnv, gref: jni.jobject
 
 fn l_raw_choose(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 32);
+    pushLocalFrameOrErr(L, env, 32);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
 
-    const cls_g = extractJavaRef(L, 1) orelse return lua.luaL_error(L, "Java.choose requires JavaClass ref");
+    const cls_g = extractJavaRef(L, 1) orelse return failWithPopFrame(L, env, "Java.choose requires JavaClass ref");
     const cls_local: jni.jclass = env.*.*.NewLocalRef.?(env, cls_g);
     const limit_raw = if (lua.lua_isnoneornil(L, 2)) 64 else lua.lua_tointeger(L, 2);
     const limit: usize = if (limit_raw <= 0) 64 else @intCast(limit_raw);
@@ -2230,7 +2336,7 @@ fn l_raw_choose(L: ?*lua.lua_State) callconv(.c) c_int {
 
 fn l_raw_enum_classloaders(L: ?*lua.lua_State) callconv(.c) c_int {
     const env = requireBridge(L);
-    _ = env.*.*.PushLocalFrame.?(env, 64);
+    pushLocalFrameOrErr(L, env, 64);
     defer _ = env.*.*.PopLocalFrame.?(env, null);
 
     const alloc = std.heap.page_allocator;

@@ -176,7 +176,7 @@ fn evalWithLock(allocator: std.mem.Allocator, code: []const u8) eval.EvalResult 
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = lua_engine.getState() orelse {
+    const L = lua_engine.getThreadState() orelse {
         const msg = allocator.dupe(u8, "LuaJIT state is not initialized") catch return .{ .status = 1, .output = &.{} };
         return .{ .status = 1, .output = msg };
     };

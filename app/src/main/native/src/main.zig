@@ -610,7 +610,7 @@ fn on_library_loaded(cname: ?[*:0]const u8, handle: ?*anyopaque) callconv(.c) vo
 
     lua_engine.lock();
     defer lua_engine.unlock();
-    const L = lua_engine.getState() orelse return;
+    const L = lua_engine.getThreadState() orelse return;
     hook_manager.dispatchSoLoaded(L, so_name, handle);
 }
 
@@ -892,7 +892,8 @@ fn hostSandboxNativeRunBundle(
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = lua_engine.getState() orelse initSandboxLocked("", "") orelse {
+    if (lua_engine.getState() == null) _ = initSandboxLocked("", "");
+    const L = lua_engine.getThreadState() orelse lua_engine.getState() orelse {
         const res = buildSandboxResultJson(false, "", "sandbox LuaJIT init failed");
         defer a.free(res);
         return newOwnedJsonJString(env, res);
@@ -955,7 +956,8 @@ fn hostSandboxNativeEval(
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    const L = lua_engine.getState() orelse initSandboxLocked("", "") orelse {
+    if (lua_engine.getState() == null) _ = initSandboxLocked("", "");
+    const L = lua_engine.getThreadState() orelse lua_engine.getState() orelse {
         const res = buildSandboxResultJson(false, "", "sandbox LuaJIT init failed");
         defer a.free(res);
         return newOwnedJsonJString(env, res);
@@ -983,7 +985,7 @@ fn hostSandboxNativeReset(
     lua_engine.lock();
     defer lua_engine.unlock();
 
-    if (lua_engine.getState()) |L| {
+    if (lua_engine.getThreadState() orelse lua_engine.getState()) |L| {
         callSplyraResetLocked(L);
     }
     bundle.unmountAll();

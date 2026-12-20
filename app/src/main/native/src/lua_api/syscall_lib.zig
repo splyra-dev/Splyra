@@ -200,13 +200,15 @@ fn ensureCtxMetatable(L: ?*lua.lua_State) void {
 
 fn onSyscallLuaDispatch(ctx: *seccomp.TrapContext, cb_ref: c_int) void {
     if (cb_ref == lua.LUA_NOREF) return;
-    const L = lua_engine.getState() orelse return;
 
     hook_manager.enterLibcBypass();
     defer hook_manager.leaveLibcBypass();
 
     lua_engine.lock();
     defer lua_engine.unlock();
+
+    const L = lua_engine.getThreadState() orelse return;
+    if (lua.lua_checkstack(L, 16) == 0) return;
 
     const base_top = lua.lua_gettop(L);
     defer lua.lua_settop(L, base_top);
