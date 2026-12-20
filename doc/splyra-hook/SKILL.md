@@ -388,7 +388,7 @@ adb logcat -d -s Splyra | tail -50 | sed 's/.*Splyra  : //'
 
 用 `--no-log` + 事后 `adb logcat -d` 的好处：脚本崩了也能拿到完整日志；挂前台 logcat 会一直阻塞，得手动 Ctrl-C。
 
-注意 `-s` 会 `force-stop` 再 `monkey` 拉起，**每次都是冷启动**，所以要给足 `sleep`（简单脚本 6~8 秒，跑 Dex 全量扫描给 15 秒以上）。
+注意 `-s` 会 `force-stop` 再通过 `am start`（经 `cmd package resolve-activity` 解析启动入口，不再使用会触发自动旋转的 `monkey`）拉起，**每次都是冷启动**，所以要给足 `sleep`（简单脚本 6~8 秒，跑 Dex 全量扫描给 15 秒以上）。
 
 ### 多文件项目：`init` + `-P`（推荐用于超过一个文件的脚本）
 
@@ -664,7 +664,8 @@ end
 
 # 需要干净进程的用例（Dex 惰性加载类）：先重启，再 eval
 adb shell am force-stop <pkg>
-adb shell monkey -p <pkg> -c android.intent.category.LAUNCHER 1
+COMP=$(adb shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER <pkg> | tail -n 1)
+adb shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$COMP"
 sleep 8
 ./splyra eval -p <pkg> -f references/test_m2_lazy_and_scan.lua
 

@@ -3150,6 +3150,71 @@ def cmd_log(args, proc=None):
             pass
 
 
+def _parse_resolved_activity(output):
+    """从 `cmd package resolve-activity --brief` 输出中提取最后一个 `pkg/Activity` 组件名。"""
+    if not output:
+        return None
+    low = output.lower()
+    if "no activity found" in low or "unknown command" in low:
+        return None
+    candidates = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("priority=") or line.startswith("Error") or line.startswith("Exception"):
+            continue
+        if "/" in line and not any(ch.isspace() for ch in line):
+            pkg_part, act_part = line.split("/", 1)
+            if pkg_part and act_part:
+                candidates.append(line)
+    return candidates[-1] if candidates else None
+
+
+def launch_target_app(pkg):
+    """通过 `cmd package resolve-activity` + `am start` 拉起目标应用，避免 `monkey` 篡改系统自动旋转设置。"""
+    res_out, res_err = adb_shell_argv(
+        "cmd", "package", "resolve-activity", "--brief",
+        "-c", "android.intent.category.LAUNCHER", pkg,
+        check=False,
+    )
+    combined_res = f"{res_out or ''}\n{res_err or ''}"
+    component = _parse_resolved_activity(combined_res)
+
+    if not component and "unknown command" not in combined_res.lower() and "inaccessible or not found" not in combined_res.lower():
+        res_out2, res_err2 = adb_shell_argv(
+            "cmd", "package", "resolve-activity", "--brief", pkg,
+            check=False,
+        )
+        combined_res2 = f"{res_out2 or ''}\n{res_err2 or ''}"
+        component = _parse_resolved_activity(combined_res2)
+        if not component:
+            detail = (res_err or res_out or res_err2 or res_out2 or "No activity found").strip()
+            return False, detail
+
+    if component:
+        am_out, am_err = adb_shell_argv(
+            "am", "start",
+            "-a", "android.intent.action.MAIN",
+            "-c", "android.intent.category.LAUNCHER",
+            "-n", component,
+            check=False,
+        )
+    else:
+        # 旧版 Android 无 `cmd package` 时直接回退到 `am start`（绝不调用 monkey）
+        am_out, am_err = adb_shell_argv(
+            "am", "start",
+            "-a", "android.intent.action.MAIN",
+            "-c", "android.intent.category.LAUNCHER",
+            pkg,
+            check=False,
+        )
+
+    am_comb = f"{am_out or ''}\n{am_err or ''}".strip()
+    am_low = am_comb.lower()
+    if am_out is None or "error:" in am_low or "exception" in am_low or "does not exist" in am_low or "unable to resolve intent" in am_low:
+        return False, am_comb or "am start failed"
+    return True, component or pkg
+
+
 def cmd_run(args):
     """一键运行/热测工作流"""
     project_dir = getattr(args, "project", None)
@@ -3201,16 +3266,14 @@ def cmd_run(args):
         )
 
     log_info(f"正在拉起目标应用: {pkg}")
-    m_out, m_err = adb_shell_argv("monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", check=True)
-    m_comb = f"{m_out or ''}\n{m_err or ''}".lower()
-    if m_out is None or "monkey aborted" in m_comb or "no activities found" in m_comb:
+    launched_ok, launch_detail = launch_target_app(pkg)
+    if not launched_ok:
         if proc is not None:
             try:
                 proc.terminate()
             except Exception:
                 pass
-        detail = (m_err or m_out or "").strip()
-        log_error(f"拉起目标应用失败: {pkg}" + (f" ({detail})" if detail else ""))
+        log_error(f"拉起目标应用失败: {pkg}" + (f" ({launch_detail})" if launch_detail else ""))
         sys.exit(1)
     log_success(f"目标已拉起: {pkg}")
 
@@ -3912,11 +3975,9 @@ def cmd_repl(args):
                 adb_cmd("logcat", "-c", check=False)
                 cleared_during_launch = True
             log_info(f"正在拉起目标应用: {pkg}")
-            m_out, m_err = adb_shell_argv("monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", check=True)
-            m_comb = f"{m_out or ''}\n{m_err or ''}".lower()
-            if m_out is None or "monkey aborted" in m_comb or "no activities found" in m_comb:
-                detail = (m_err or m_out or "").strip()
-                log_error(f"拉起目标应用失败: {pkg}" + (f" ({detail})" if detail else ""))
+            launched_ok, launch_detail = launch_target_app(pkg)
+            if not launched_ok:
+                log_error(f"拉起目标应用失败: {pkg}" + (f" ({launch_detail})" if launch_detail else ""))
                 sys.exit(1)
             log_info("等待目标进程 REPL 监听就绪...")
             if wait_for_repl(port, timeout_sec=5.0, remote=remote):

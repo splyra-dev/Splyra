@@ -233,7 +233,13 @@ class SplyraCliTests(unittest.TestCase):
         def fake_shell(*cmd, **kwargs):
             if cmd[:2] == ("pm", "path"):
                 return ("package:/data/app/com.example.demo/base.apk", "")
-            return ("Events injected: 1", "")
+            if cmd[0] == "monkey":
+                raise AssertionError("cmd_run must never call monkey")
+            if cmd[:3] == ("cmd", "package", "resolve-activity"):
+                return ("com.example.demo/.MainActivity\n", "")
+            if cmd[:2] == ("am", "start"):
+                return ("Starting: Intent { cmp=com.example.demo/.MainActivity }\n", "")
+            return ("", "")
 
         buf = io.StringIO()
         with patch.object(splyra, "adb_shell_argv", side_effect=fake_shell), \
@@ -403,7 +409,7 @@ class SplyraCliTests(unittest.TestCase):
             self.assertEqual(cm2.exception.code, 1)
             splyra.validate_target_package("com.unscoped.app", force=True)
 
-        # monkey aborted causes non-zero exit in cmd_run
+        # unlaunchable activity causes non-zero exit in cmd_run (without invoking monkey)
         args = argparse.Namespace(
             package="com.example.demo",
             script=None,
@@ -419,7 +425,9 @@ class SplyraCliTests(unittest.TestCase):
             if cmd[:2] == ("pm", "path"):
                 return ("package:/data/app/com.example.demo/base.apk", "")
             if cmd[0] == "monkey":
-                return ("** No activities found to run, monkey aborted.", "")
+                raise AssertionError("cmd_run must never call monkey")
+            if cmd[:3] == ("cmd", "package", "resolve-activity"):
+                return ("No activity found", "")
             return ("", "")
 
         with patch.object(splyra, "adb_shell_argv", side_effect=fake_shell), \
@@ -427,6 +435,63 @@ class SplyraCliTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm3:
                 splyra.cmd_run(args)
             self.assertEqual(cm3.exception.code, 1)
+
+    def test_launch_target_app_uses_am_start_without_monkey(self):
+        self.assertEqual(
+            splyra._parse_resolved_activity(
+                "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\n"
+                "com.example.app/.MainActivity\n"
+            ),
+            "com.example.app/.MainActivity",
+        )
+        self.assertIsNone(splyra._parse_resolved_activity("No activity found\n"))
+
+        calls = []
+
+        def fake_ok(*cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:3] == ("cmd", "package", "resolve-activity"):
+                return (
+                    "priority=0 preferredOrder=0 match=0x108000\ncom.example.app/.MainActivity\n",
+                    "",
+                )
+            if cmd[:2] == ("am", "start"):
+                return ("Starting: Intent { cmp=com.example.app/.MainActivity }\n", "")
+            raise AssertionError(f"Unexpected shell call: {cmd}")
+
+        with patch.object(splyra, "adb_shell_argv", side_effect=fake_ok):
+            ok, detail = splyra.launch_target_app("com.example.app")
+        self.assertTrue(ok)
+        self.assertEqual(detail, "com.example.app/.MainActivity")
+        self.assertTrue(all(c[0] != "monkey" for c in calls))
+        self.assertIn(
+            ("am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", "com.example.app/.MainActivity"),
+            calls,
+        )
+
+        # am start error is reported as failure
+        def fake_am_err(*cmd, **kwargs):
+            if cmd[:3] == ("cmd", "package", "resolve-activity"):
+                return ("com.example.app/.MainActivity\n", "")
+            if cmd[:2] == ("am", "start"):
+                return ("Error: Activity class {com.example.app/.MainActivity} does not exist.\n", "")
+            return ("", "")
+
+        with patch.object(splyra, "adb_shell_argv", side_effect=fake_am_err):
+            ok2, detail2 = splyra.launch_target_app("com.example.app")
+        self.assertFalse(ok2)
+        self.assertIn("Error:", detail2)
+
+        # missing activity returns failure cleanly without calling monkey
+        def fake_none(*cmd, **kwargs):
+            if cmd[0] == "monkey":
+                raise AssertionError("launch_target_app must never call monkey")
+            return ("No activity found\n", "")
+
+        with patch.object(splyra, "adb_shell_argv", side_effect=fake_none):
+            ok3, detail3 = splyra.launch_target_app("com.example.noact")
+        self.assertFalse(ok3)
+        self.assertIn("No activity found", detail3)
 
     def test_reload_reports_unsupported_and_guidance(self):
         stderr_buf = io.StringIO()
