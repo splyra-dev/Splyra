@@ -83,8 +83,8 @@ import com.kulipai.splyra.BuildConfig
 import com.kulipai.splyra.R
 import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.MiuixOverlaySlideContainer
+import com.kulipai.splyra.ui.components.SplyraFrostedSubpageScaffold
 import com.kulipai.splyra.ui.components.contributors.ContributorsCard
-import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
 import com.kulipai.splyra.ui.components.motion.SplyraBlurText
 import com.kulipai.splyra.ui.components.motion.SplyraBlurTransitions
 import com.kulipai.splyra.ui.theme.LocalSplyraDarkTheme
@@ -227,44 +227,14 @@ private fun AboutMainContent(
             .fillMaxSize()
             .background(colors.surface),
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Immersive status-bar top bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.surfaceContainer)
-                    .statusBarsPadding()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                LiquidIconButton(
-                    onClick = onBack,
-                    backdrop = null,
-                    size = 38.dp,
-                    showBorder = false,
-                    surfaceColor = toolbarButtonFill,
-                ) {
-                    Icon(
-                        imageVector = MiuixIcons.Back,
-                        contentDescription = stringResource(R.string.about_back),
-                        modifier = Modifier.size(19.dp),
-                        tint = colors.onSurfaceContainer,
-                    )
-                }
-                Text(
-                    text = stringResource(R.string.about_title),
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.onSurfaceContainer,
-                )
-            }
-
-            HorizontalDivider()
-
+        SplyraFrostedSubpageScaffold(
+            title = stringResource(R.string.about_title),
+            onBack = onBack,
+            backContentDescription = stringResource(R.string.about_back),
+        ) { topBarPadding ->
             LazyColumn(
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(top = 12.dp, bottom = navBarBottom + 24.dp),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(top = topBarPadding + 8.dp, bottom = navBarBottom + 24.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 item(key = "hero_logo") {

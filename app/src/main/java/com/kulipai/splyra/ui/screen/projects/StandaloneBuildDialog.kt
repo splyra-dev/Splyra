@@ -54,6 +54,7 @@ import com.kulipai.splyra.builder.StubTemplateInfo
 import com.kulipai.splyra.builder.StubTemplateManager
 import com.kulipai.splyra.project.SplyraProject
 import com.kulipai.splyra.ui.components.LocalSplyraToast
+import com.kulipai.splyra.ui.components.SplyraSheet
 import com.kyant.shapes.Capsule
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -70,7 +71,6 @@ import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.basic.Check
 import top.yukonga.miuix.kmp.icon.extended.Delete
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.window.WindowDialog
 import java.io.FileInputStream
 import java.util.Locale
 
@@ -291,11 +291,15 @@ fun StandaloneBuildDialog(
         }
     }
 
-    WindowDialog(
+    SplyraSheet(
         show = show,
         title = stringResource(R.string.build_apk_dialog_title),
         summary = stringResource(R.string.build_apk_dialog_summary, project.name),
+        allowExpand = true,
+        dismissOnTouchOutside = !isBuilding && !isDownloadingStub,
+        confirmEnabled = !isBuilding && !isDownloadingStub && activeStub != null,
         onDismissRequest = { if (!isBuilding && !isDownloadingStub) onDismiss() },
+        onConfirm = { startBuild() },
     ) {
         val compactMargin = remember { DpSize(14.dp, 12.dp) }
         val dexkitSummaryRes = when (dexkitMode) {
@@ -305,13 +309,15 @@ fun StandaloneBuildDialog(
         }
 
         Column(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 460.dp)
+                    .weight(1f, fill = false)
                     .verticalScroll(scrollState),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -786,28 +792,6 @@ fun StandaloneBuildDialog(
                     text = buildStageText,
                     fontSize = 12.sp,
                     color = colors.primary,
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TextButton(
-                    text = stringResource(R.string.action_close),
-                    onClick = onDismiss,
-                    enabled = !isBuilding && !isDownloadingStub,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = if (isBuilding) {
-                        stringResource(R.string.build_apk_building)
-                    } else {
-                        stringResource(R.string.build_apk_start)
-                    },
-                    onClick = { startBuild() },
-                    enabled = !isBuilding && !isDownloadingStub && activeStub != null,
-                    colors = ButtonDefaults.textButtonColorsPrimary(),
-                    modifier = Modifier.weight(1f),
                 )
             }
         }

@@ -147,6 +147,71 @@ object SplyraEditorIcons {
             }
         }.build()
     }
+
+    val DragHandle: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "SplyraDragHandle",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.0f,
+                strokeLineCap = StrokeCap.Round,
+            ) {
+                moveTo(4f, 7f)
+                lineTo(20f, 7f)
+                moveTo(4f, 12f)
+                lineTo(20f, 12f)
+                moveTo(4f, 17f)
+                lineTo(20f, 17f)
+            }
+        }.build()
+    }
+
+    val ExpandMore: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "SplyraExpandMore",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.0f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(6f, 9f)
+                lineTo(12f, 15f)
+                lineTo(18f, 9f)
+            }
+        }.build()
+    }
+
+    val ExpandLess: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "SplyraExpandLess",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.0f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(6f, 15f)
+                lineTo(12f, 9f)
+                lineTo(18f, 15f)
+            }
+        }.build()
+    }
 }
 
 private val LuaIcon: ImageVector by lazy {

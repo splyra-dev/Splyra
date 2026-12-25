@@ -7,6 +7,7 @@ import android.content.res.Resources
 import android.os.LocaleList
 import androidx.annotation.StringRes
 import com.kulipai.splyra.R
+import com.kulipai.splyra.ui.editor.SymbolBarRepository
 import com.kulipai.splyra.ui.theme.SplyraUiStyle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -101,6 +102,7 @@ object SplyraSettings {
     private const val KEY_ROOT_GRANTED = "root_granted"
     private const val KEY_ROOT_DETAIL = "root_detail"
     private const val KEY_MAX_LOG_FILES = "max_log_files"
+    private const val KEY_SYMBOL_BAR_CONFIG = "symbol_bar_config"
 
     @Volatile
     private var initialized = false
@@ -208,6 +210,7 @@ object SplyraSettings {
             put(KEY_STORAGE_CHANNEL, cur.storageChannel.name)
             put(KEY_PRIVILEGE_MODE, cur.privilegeMode.name)
             put(KEY_MAX_LOG_FILES, cur.maxLogFiles)
+            put(KEY_SYMBOL_BAR_CONFIG, SymbolBarRepository.exportJson(context))
         }.toString(2)
     }
 
@@ -232,6 +235,10 @@ object SplyraSettings {
                     privilegeMode = priv,
                     maxLogFiles = maxLog,
                 )
+            }
+            val symbolBarRaw = obj.optString(KEY_SYMBOL_BAR_CONFIG, "")
+            if (symbolBarRaw.isNotBlank()) {
+                SymbolBarRepository.importJson(context, symbolBarRaw)
             }
             true
         }.getOrDefault(false)

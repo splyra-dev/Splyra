@@ -70,10 +70,12 @@ import com.kulipai.splyra.settings.BackupManager
 import com.kulipai.splyra.settings.PrivilegeMode
 import com.kulipai.splyra.settings.SplyraSettings
 import com.kulipai.splyra.settings.StorageChannelMode
+import com.kulipai.splyra.ui.editor.SymbolBarRepository
 import com.kulipai.splyra.ui.SplyraAdaptiveTopBar
 import com.kulipai.splyra.ui.components.GlassMenuItem
 import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
+import com.kulipai.splyra.ui.components.SplyraSheet
 import com.kulipai.splyra.ui.components.motion.SplyraBlurText
 import com.kulipai.splyra.ui.components.motion.SplyraBlurTransitions
 import com.kulipai.splyra.ui.components.rememberGlassMenuState
@@ -105,7 +107,6 @@ import top.yukonga.miuix.kmp.icon.basic.Close
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
-import top.yukonga.miuix.kmp.window.WindowDialog
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -121,11 +122,14 @@ fun SettingsScreen(
     onBackupRestored: () -> Unit,
     pluginsRefreshTick: Int = 0,
     onOpenPlugins: () -> Unit = {},
+    onOpenSymbolBar: () -> Unit = {},
     onOpenAbout: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val settings by SplyraSettings.state.collectAsState()
+    LaunchedEffect(Unit) { SymbolBarRepository.init(context) }
+    val symbolBarConfig by SymbolBarRepository.state.collectAsState()
 
     val toast = LocalSplyraToast.current
     var isProbingRoot by remember { mutableStateOf(false) }
@@ -471,6 +475,16 @@ fun SettingsScreen(
                                 } else {
                                     null
                                 },
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                            BasicComponent(
+                                title = stringResource(R.string.symbol_bar_title),
+                                summary = stringResource(
+                                    R.string.symbol_bar_summary,
+                                    symbolBarConfig.groups.size,
+                                    symbolBarConfig.activeGroup().items.size,
+                                ),
+                                onClick = onOpenSymbolBar,
                             )
                         }
                     }
@@ -832,50 +846,32 @@ fun SettingsScreen(
 
     if (showMaxLogDialog) {
         var inputText by remember(showMaxLogDialog) { mutableStateOf(settings.maxLogFiles.toString()) }
-        WindowDialog(
+        SplyraSheet(
             show = true,
             title = stringResource(R.string.settings_max_log_files_dialog_title),
             summary = stringResource(R.string.settings_max_log_files_dialog_summary),
             onDismissRequest = { showMaxLogDialog = false },
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                TextField(
-                    value = inputText,
-                    onValueChange = { raw ->
-                        if (raw.all { it.isDigit() } && raw.length <= 5) {
-                            inputText = raw
-                        }
-                    },
-                    label = stringResource(R.string.settings_max_log_files_hint),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    TextButton(
-                        text = stringResource(R.string.action_cancel),
-                        onClick = { showMaxLogDialog = false },
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(
-                        text = stringResource(R.string.editor_save),
-                        onClick = {
-                            val parsed = inputText.trim().toIntOrNull()
-                            if (parsed == null || parsed < 0 || parsed > 10000) {
-                                toast.warning(context.getString(R.string.settings_max_log_files_invalid))
-                            } else {
-                                showMaxLogDialog = false
-                                applyMaxLogLimit(parsed)
-                            }
-                        },
-                        colors = ButtonDefaults.textButtonColorsPrimary(),
-                        modifier = Modifier.weight(1f),
-                    )
+            onConfirm = {
+                val parsed = inputText.trim().toIntOrNull()
+                if (parsed == null || parsed < 0 || parsed > 10000) {
+                    toast.warning(context.getString(R.string.settings_max_log_files_invalid))
+                } else {
+                    showMaxLogDialog = false
+                    applyMaxLogLimit(parsed)
                 }
-            }
+            },
+        ) {
+            TextField(
+                value = inputText,
+                onValueChange = { raw ->
+                    if (raw.all { it.isDigit() } && raw.length <= 5) {
+                        inputText = raw
+                    }
+                },
+                label = stringResource(R.string.settings_max_log_files_hint),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }

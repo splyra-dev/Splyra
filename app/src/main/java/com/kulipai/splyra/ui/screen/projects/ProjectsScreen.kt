@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -64,6 +65,7 @@ import com.kulipai.splyra.ui.SplyraTopBarActionButton
 import com.kulipai.splyra.ui.components.GlassMenuItem
 import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
+import com.kulipai.splyra.ui.components.SplyraSheet
 import com.kulipai.splyra.ui.components.glassMenuAnchorTarget
 import com.kulipai.splyra.ui.components.liquid.LiquidButtonGroup
 import com.kulipai.splyra.ui.components.motion.SplyraBlurText
@@ -110,7 +112,6 @@ import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
 import top.yukonga.miuix.kmp.utils.overScrollVertical
-import top.yukonga.miuix.kmp.window.WindowDialog
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -781,7 +782,7 @@ fun ProjectsScreen(
 
     pendingRemoveDeployment?.let { target ->
         val colors = MiuixTheme.colorScheme
-        WindowDialog(
+        SplyraSheet(
             show = true,
             title = stringResource(R.string.projects_purge_title),
             summary = stringResource(
@@ -790,75 +791,43 @@ fun ProjectsScreen(
                 target.appLabel,
                 target.packageName,
             ),
+            confirmDestructive = true,
             onDismissRequest = { pendingRemoveDeployment = null },
+            onConfirm = {
+                pendingRemoveDeployment = null
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        DeploymentRepository.removeDeployment(context, lsposedService, target)
+                    }
+                    reloadDeployments()
+                    toast.success(context.getString(R.string.projects_purged, target.appLabel))
+                }
+            },
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TextButton(
-                    text = stringResource(R.string.action_cancel),
-                    onClick = { pendingRemoveDeployment = null },
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = stringResource(R.string.projects_purge_confirm),
-                    onClick = {
-                        pendingRemoveDeployment = null
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                DeploymentRepository.removeDeployment(context, lsposedService, target)
-                            }
-                            reloadDeployments()
-                            toast.success(context.getString(R.string.projects_purged, target.appLabel))
-                        }
-                    },
-                    colors = ButtonDefaults.textButtonColors(
-                        color = colors.error,
-                        textColor = colors.onError,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-            }
+            Spacer(modifier = Modifier.height(4.dp))
         }
     }
 
     if (confirmClearAllDeployments) {
         val colors = MiuixTheme.colorScheme
-        WindowDialog(
+        SplyraSheet(
             show = true,
             title = stringResource(R.string.projects_clear_all_title),
             summary = stringResource(R.string.projects_clear_all_summary, deployments.size),
+            confirmDestructive = true,
             onDismissRequest = { confirmClearAllDeployments = false },
+            onConfirm = {
+                confirmClearAllDeployments = false
+                scope.launch {
+                    val cleared = withContext(Dispatchers.IO) {
+                        DeploymentRepository.clearAllDeployments(context, lsposedService)
+                    }
+                    reloadDeployments()
+                    toast.success(context.getString(R.string.projects_cleared_count, cleared))
+                }
+            },
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TextButton(
-                    text = stringResource(R.string.action_cancel),
-                    onClick = { confirmClearAllDeployments = false },
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = stringResource(R.string.projects_clear_all_confirm),
-                    onClick = {
-                        confirmClearAllDeployments = false
-                        scope.launch {
-                            val cleared = withContext(Dispatchers.IO) {
-                                DeploymentRepository.clearAllDeployments(context, lsposedService)
-                            }
-                            reloadDeployments()
-                            toast.success(context.getString(R.string.projects_cleared_count, cleared))
-                        }
-                    },
-                    colors = ButtonDefaults.textButtonColors(
-                        color = colors.error,
-                        textColor = colors.onError,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-            }
+            Spacer(modifier = Modifier.height(4.dp))
         }
     }
 
@@ -1386,13 +1355,21 @@ private fun CreateProjectDialog(
     val context = LocalContext.current
     val colors = MiuixTheme.colorScheme
 
-    WindowDialog(
+    SplyraSheet(
         show = show,
         title = stringResource(R.string.projects_new_title),
         summary = stringResource(R.string.projects_new_summary),
+        allowExpand = true,
         onDismissRequest = onDismiss,
+        onConfirm = { onCreate(name, targetPkg, description, template) },
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             TextField(
                 value = name,
                 onValueChange = { name = it },
@@ -1471,23 +1448,6 @@ private fun CreateProjectDialog(
                 fontSize = 12.sp,
                 color = colors.onSurfaceVariantSummary,
             )
-            Spacer(modifier = Modifier.height(4.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TextButton(
-                    text = stringResource(R.string.action_cancel),
-                    onClick = onDismiss,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = stringResource(R.string.projects_create_open),
-                    onClick = { onCreate(name, targetPkg, description, template) },
-                    colors = ButtonDefaults.textButtonColorsPrimary(),
-                    modifier = Modifier.weight(1f),
-                )
-            }
         }
     }
 }
@@ -1509,30 +1469,14 @@ private fun DeleteConfirmationDialog(
             projects.joinToString(joiner) { it.name },
         )
     }
-    WindowDialog(
+    SplyraSheet(
         show = true,
         title = stringResource(R.string.projects_delete_title),
         summary = summary,
+        confirmDestructive = true,
         onDismissRequest = onDismiss,
+        onConfirm = onConfirmDelete,
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            TextButton(
-                text = stringResource(R.string.action_cancel),
-                onClick = onDismiss,
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(
-                text = stringResource(R.string.projects_delete_confirm),
-                onClick = onConfirmDelete,
-                colors = ButtonDefaults.textButtonColors(
-                    color = colors.error,
-                    textColor = colors.onError,
-                ),
-                modifier = Modifier.weight(1f),
-            )
-        }
+        Spacer(modifier = Modifier.height(4.dp))
     }
 }

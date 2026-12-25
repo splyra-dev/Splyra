@@ -61,6 +61,7 @@ import com.kulipai.splyra.ui.SplyraAdaptiveTopBar
 import com.kulipai.splyra.ui.components.GlassMenuItem
 import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
+import com.kulipai.splyra.ui.components.SplyraSheet
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
 import com.kulipai.splyra.ui.components.motion.SplyraBlurText
 import com.kulipai.splyra.ui.components.motion.SplyraBlurTransitions
@@ -99,7 +100,6 @@ import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
 import top.yukonga.miuix.kmp.utils.overScrollVertical
-import top.yukonga.miuix.kmp.window.WindowDialog
 
 private data class HomeServiceSnapshot(
     val bound: Boolean,
@@ -447,47 +447,25 @@ fun HomeScreen(
         } else {
             stringResource(R.string.home_soft_reboot_body)
         }
-        WindowDialog(
+        SplyraSheet(
             show = true,
             title = title,
             summary = summary,
+            confirmDestructive = isDevice,
             onDismissRequest = { pendingRootReboot = null },
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TextButton(
-                    text = stringResource(R.string.action_cancel),
-                    onClick = { pendingRootReboot = null },
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = stringResource(if (isDevice) R.string.home_reboot_device_confirm else R.string.home_soft_reboot_confirm),
-                    onClick = {
-                        val cmd = if (isDevice) "reboot" else "setprop ctl.restart zygote"
-                        pendingRootReboot = null
-                        scope.launch {
-                            val ok = withContext(Dispatchers.IO) { runRootCommand(cmd) }
-                            if (ok) {
-                                toast.success(context.getString(R.string.home_reboot_sent))
-                            } else {
-                                toast.error(context.getString(R.string.home_reboot_need_root))
-                            }
-                        }
-                    },
-                    colors = if (isDevice) {
-                        ButtonDefaults.textButtonColors(
-                            color = MiuixTheme.colorScheme.error,
-                            textColor = MiuixTheme.colorScheme.onError,
-                        )
+            onConfirm = {
+                val cmd = if (isDevice) "reboot" else "setprop ctl.restart zygote"
+                pendingRootReboot = null
+                scope.launch {
+                    val ok = withContext(Dispatchers.IO) { runRootCommand(cmd) }
+                    if (ok) {
+                        toast.success(context.getString(R.string.home_reboot_sent))
                     } else {
-                        ButtonDefaults.textButtonColorsPrimary()
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
+                        toast.error(context.getString(R.string.home_reboot_need_root))
+                    }
+                }
+            },
+        ) { }
     }
 }
 

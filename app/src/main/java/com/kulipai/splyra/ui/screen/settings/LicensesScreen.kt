@@ -38,6 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kulipai.splyra.R
+import com.kulipai.splyra.ui.components.SplyraFrostedSubpageScaffold
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
 import com.mikepenz.aboutlibraries.ui.compose.android.produceLibraries
 import com.mikepenz.aboutlibraries.ui.compose.m3.LibrariesContainer
@@ -109,81 +110,32 @@ fun LicensesScreen(
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val toolbarButtonFill = colors.onSurface.copy(alpha = 0.06f)
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.surface),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(colors.surfaceContainer)
-                .statusBarsPadding(),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+    SplyraFrostedSubpageScaffold(
+        title = stringResource(R.string.licenses_title),
+        subtitle = if (searchQuery.isNotBlank()) {
+            stringResource(R.string.licenses_matched, shownCount, totalCount)
+        } else {
+            stringResource(R.string.licenses_total, totalCount)
+        },
+        onBack = onBack,
+        backContentDescription = stringResource(R.string.licenses_back),
+        actions = { kyantBackdrop ->
+            LiquidIconButton(
+                onClick = { showSearchBar = !showSearchBar },
+                backdrop = kyantBackdrop,
+                size = 38.dp,
+                showBorder = false,
+                surfaceColor = if (showSearchBar) colors.primary.copy(alpha = 0.16f) else toolbarButtonFill,
             ) {
-                LiquidIconButton(
-                    onClick = onBack,
-                    backdrop = null,
-                    size = 38.dp,
-                    showBorder = false,
-                    surfaceColor = toolbarButtonFill,
-                ) {
-                    Icon(
-                        imageVector = MiuixIcons.Back,
-                        contentDescription = stringResource(R.string.licenses_back),
-                        modifier = Modifier.size(19.dp),
-                        tint = colors.onSurfaceContainer,
-                    )
-                }
-
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 4.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.licenses_title),
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.onSurfaceContainer,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = if (searchQuery.isNotBlank()) {
-                            stringResource(R.string.licenses_matched, shownCount, totalCount)
-                        } else {
-                            stringResource(R.string.licenses_total, totalCount)
-                        },
-                        fontSize = 11.sp,
-                        color = colors.onSurfaceVariantSummary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                LiquidIconButton(
-                    onClick = { showSearchBar = !showSearchBar },
-                    backdrop = null,
-                    size = 38.dp,
-                    showBorder = false,
-                    surfaceColor = if (showSearchBar) colors.primary.copy(alpha = 0.16f) else toolbarButtonFill,
-                ) {
-                    Icon(
-                        imageVector = MiuixIcons.Search,
-                        contentDescription = stringResource(R.string.licenses_search),
-                        modifier = Modifier.size(19.dp),
-                        tint = if (showSearchBar) colors.primary else colors.onSurfaceContainer,
-                    )
-                }
+                Icon(
+                    imageVector = MiuixIcons.Search,
+                    contentDescription = stringResource(R.string.licenses_search),
+                    modifier = Modifier.size(19.dp),
+                    tint = if (showSearchBar) colors.primary else colors.onSurface,
+                )
             }
-
+        },
+        bottomBarContent = {
             AnimatedVisibility(
                 visible = showSearchBar,
                 enter = expandVertically() + fadeIn(),
@@ -216,24 +168,16 @@ fun LicensesScreen(
                     )
                 }
             }
-        }
-
-        HorizontalDivider()
-
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-        ) {
-            LibrariesContainer(
-                libraries = filteredLibraries,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 8.dp, bottom = navBarBottom + 16.dp),
-                variant = LibrariesVariant.Refined,
-                density = LibrariesDensity.Cozy,
-                detailMode = LibraryDetailMode.Inline,
-                actionMode = LibraryActionMode.Chips,
-            )
-        }
+        },
+    ) { topBarPadding ->
+        LibrariesContainer(
+            libraries = filteredLibraries,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(top = topBarPadding + 6.dp, bottom = navBarBottom + 16.dp),
+            variant = LibrariesVariant.Refined,
+            density = LibrariesDensity.Cozy,
+            detailMode = LibraryDetailMode.Inline,
+            actionMode = LibraryActionMode.Chips,
+        )
     }
 }

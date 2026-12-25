@@ -81,7 +81,9 @@ import com.kulipai.splyra.logs.ParsedLogLine
 import com.kulipai.splyra.logs.SessionLogEntry
 import com.kulipai.splyra.ui.components.GlassMenuItem
 import com.kulipai.splyra.ui.components.LocalSplyraToast
+import com.kulipai.splyra.ui.components.SplyraFrostedSubpageScaffold
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
+import com.kulipai.splyra.ui.components.SplyraSheet
 import com.kulipai.splyra.ui.components.glassMenuAnchorTarget
 import com.kulipai.splyra.ui.components.liquid.LiquidButtonGroup
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
@@ -118,7 +120,6 @@ import top.yukonga.miuix.kmp.icon.extended.SelectAll
 import top.yukonga.miuix.kmp.icon.extended.Share
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.window.WindowDialog
 import java.io.File
 
 sealed interface LogViewerTarget {
@@ -290,326 +291,288 @@ fun LogViewerScreen(
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val toolbarButtonFill = colors.onSurface.copy(alpha = 0.06f)
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.surface),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .let { base ->
-                    if (menuBackdrop != null) {
-                        base.kyantLayerBackdrop(menuBackdrop).background(colors.surface)
-                    } else {
-                        base
-                    }
-                },
-        ) {
-            // Seamless immersive top header (extends surfaceContainer behind status bar)
+    SplyraFrostedSubpageScaffold(
+        title = titleText,
+        subtitle = subtitleText,
+        backIcon = if (lineSelectionMode) MiuixIcons.Basic.Close else MiuixIcons.Back,
+        backContentDescription = stringResource(if (lineSelectionMode) R.string.viewer_exit_line_select else R.string.viewer_back_to_list),
+        onBack = {
+            if (lineSelectionMode) {
+                lineSelectionMode = false
+                selectedLineNumbers = emptySet()
+            } else {
+                onBack()
+            }
+        },
+        titleContent = {
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.surfaceContainer)
-                    .statusBarsPadding(),
+                    .weight(1f)
+                    .padding(horizontal = 4.dp),
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                SplyraBlurText(
+                    text = titleText,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    transition = SplyraBlurTransitions.Subtle,
+                    contentAlignment = Alignment.CenterStart,
+                )
+                SplyraBlurText(
+                    text = subtitleText,
+                    fontSize = 11.sp,
+                    color = colors.onSurfaceVariantSummary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    transition = SplyraBlurTransitions.Subtle,
+                    contentAlignment = Alignment.CenterStart,
+                )
+            }
+        },
+        actions = { kyantBackdrop ->
+            LiquidButtonGroup(
+                backdrop = kyantBackdrop,
+                spacing = 4.dp,
+                surfaceColor = toolbarButtonFill,
+            ) {
+                LiquidIconButton(
+                    onClick = { showSearchBar = !showSearchBar },
+                    backdrop = kyantBackdrop,
+                    size = 38.dp,
+                    showBorder = false,
+                    surfaceColor = if (showSearchBar) colors.primary.copy(alpha = 0.16f) else toolbarButtonFill,
                 ) {
+                    Icon(
+                        imageVector = MiuixIcons.Search,
+                        contentDescription = stringResource(R.string.viewer_search_lines),
+                        modifier = Modifier.size(19.dp),
+                        tint = if (showSearchBar) colors.primary else colors.onSurface,
+                    )
+                }
+
+                LiquidIconButton(
+                    onClick = { reloadTick++ },
+                    backdrop = kyantBackdrop,
+                    size = 38.dp,
+                    showBorder = false,
+                    surfaceColor = toolbarButtonFill,
+                ) {
+                    Icon(
+                        imageVector = MiuixIcons.Refresh,
+                        contentDescription = stringResource(R.string.viewer_reload),
+                        modifier = Modifier.size(19.dp),
+                        tint = colors.onSurface,
+                    )
+                }
+
+                Box(modifier = Modifier.onGloballyPositioned { moreAnchorBounds = it.boundsInWindow() }) {
+                    val openViewerMore: () -> Unit = {
+                        menuState.open(
+                            anchorBounds = moreAnchorBounds,
+                            horizontalAlignment = Alignment.End,
+                            anchorKey = "viewer_more",
+                            anchorIcon = MiuixIcons.More,
+                            anchorIconTint = colors.onSurface,
+                            items = buildList {
+                                add(
+                                    GlassMenuItem(
+                                        id = "multi_select",
+                                        label = context.getString(if (lineSelectionMode) R.string.viewer_exit_copy_select else R.string.viewer_copy_select),
+                                        icon = MiuixIcons.SelectAll,
+                                        selected = lineSelectionMode,
+                                        enabled = filteredLines.isNotEmpty(),
+                                        onClick = {
+                                            if (lineSelectionMode) {
+                                                lineSelectionMode = false
+                                                selectedLineNumbers = emptySet()
+                                            } else {
+                                                lineSelectionMode = true
+                                            }
+                                        },
+                                    ),
+                                )
+                                add(
+                                    GlassMenuItem(
+                                        id = "word_wrap",
+                                        label = context.getString(R.string.viewer_word_wrap),
+                                        icon = MiuixIcons.Edit,
+                                        selected = wordWrap,
+                                        onClick = { wordWrap = !wordWrap },
+                                    ),
+                                )
+                                add(
+                                    GlassMenuItem(
+                                        id = "scroll_top",
+                                        label = context.getString(R.string.viewer_jump_top),
+                                        icon = MiuixIcons.ExpandLess,
+                                        enabled = filteredLines.isNotEmpty(),
+                                        onClick = {
+                                            scope.launch { listState.animateScrollToItem(0) }
+                                        },
+                                    ),
+                                )
+                                add(
+                                    GlassMenuItem(
+                                        id = "scroll_bottom",
+                                        label = context.getString(R.string.viewer_jump_bottom),
+                                        icon = MiuixIcons.ExpandMore,
+                                        enabled = filteredLines.isNotEmpty(),
+                                        onClick = {
+                                            scope.launch {
+                                                listState.animateScrollToItem(
+                                                    (filteredLines.lastIndex).coerceAtLeast(0),
+                                                )
+                                            }
+                                        },
+                                    ),
+                                )
+                                add(
+                                    GlassMenuItem(
+                                        id = "copy_body",
+                                        label = context.getString(R.string.viewer_copy_body),
+                                        summary = context.getString(R.string.viewer_line_count, filteredLines.size),
+                                        icon = MiuixIcons.Edit,
+                                        showDividerBefore = true,
+                                        enabled = filteredLines.isNotEmpty(),
+                                        onClick = {
+                                            copyText(
+                                                "splyra_log_body",
+                                                formatLinesForCopy(filteredLines, includeMeta = false),
+                                                context.getString(R.string.viewer_copied_body, filteredLines.size),
+                                            )
+                                        },
+                                    ),
+                                )
+                                add(
+                                    GlassMenuItem(
+                                        id = "copy_full",
+                                        label = context.getString(R.string.viewer_copy_full),
+                                        summary = context.getString(R.string.viewer_line_count, filteredLines.size),
+                                        icon = MiuixIcons.Edit,
+                                        enabled = filteredLines.isNotEmpty(),
+                                        onClick = {
+                                            copyText(
+                                                "splyra_log_full",
+                                                formatLinesForCopy(filteredLines, includeMeta = true),
+                                                context.getString(R.string.viewer_copied_full, filteredLines.size),
+                                            )
+                                        },
+                                    ),
+                                )
+                                add(
+                                    GlassMenuItem(
+                                        id = "share",
+                                        label = context.getString(R.string.viewer_share_file),
+                                        icon = MiuixIcons.Share,
+                                        onClick = { shareCurrentLog() },
+                                    ),
+                                )
+                                if (target is LogViewerTarget.SessionFile) {
+                                    add(
+                                        GlassMenuItem(
+                                            id = "delete",
+                                            label = context.getString(R.string.viewer_delete_log),
+                                            icon = MiuixIcons.Delete,
+                                            destructive = true,
+                                            showDividerBefore = true,
+                                            onClick = { showDeleteConfirm = true },
+                                        ),
+                                    )
+                                }
+                            },
+                        )
+                    }
                     LiquidIconButton(
-                        onClick = {
-                            if (lineSelectionMode) {
-                                lineSelectionMode = false
-                                selectedLineNumbers = emptySet()
-                            } else {
-                                onBack()
-                            }
-                        },
-                        backdrop = null,
+                        visibleAlpha = menuState.anchorAlphaFor("viewer_more"),
+                        pressSlideMenuState = menuState,
+                        onPressOpenMenu = openViewerMore,
+                        onClick = openViewerMore,
+                        backdrop = kyantBackdrop,
                         size = 38.dp,
                         showBorder = false,
                         surfaceColor = toolbarButtonFill,
                     ) {
                         Icon(
-                            imageVector = if (lineSelectionMode) MiuixIcons.Basic.Close else MiuixIcons.Back,
-                            contentDescription = stringResource(if (lineSelectionMode) R.string.viewer_exit_line_select else R.string.viewer_back_to_list),
+                            imageVector = MiuixIcons.More,
+                            contentDescription = stringResource(R.string.viewer_more_options),
                             modifier = Modifier.size(19.dp),
-                            tint = colors.onSurfaceContainer,
+                            tint = colors.onSurface,
                         )
-                    }
-
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 6.dp),
-                    ) {
-                        SplyraBlurText(
-                            text = titleText,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.onSurfaceContainer,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            transition = SplyraBlurTransitions.Subtle,
-                            contentAlignment = Alignment.CenterStart,
-                        )
-                        SplyraBlurText(
-                            text = subtitleText,
-                            fontSize = 11.sp,
-                            color = colors.onSurfaceVariantSummary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            transition = SplyraBlurTransitions.Subtle,
-                            contentAlignment = Alignment.CenterStart,
-                        )
-                    }
-
-                    LiquidButtonGroup(
-                        backdrop = null,
-                        spacing = 4.dp,
-                        surfaceColor = toolbarButtonFill,
-                    ) {
-                        LiquidIconButton(
-                            onClick = { showSearchBar = !showSearchBar },
-                            backdrop = null,
-                            size = 38.dp,
-                            showBorder = false,
-                            surfaceColor = if (showSearchBar) colors.primary.copy(alpha = 0.16f) else toolbarButtonFill,
-                        ) {
-                            Icon(
-                                imageVector = MiuixIcons.Search,
-                                contentDescription = stringResource(R.string.viewer_search_lines),
-                                modifier = Modifier.size(19.dp),
-                                tint = if (showSearchBar) colors.primary else colors.onSurfaceContainer,
-                            )
-                        }
-
-                        LiquidIconButton(
-                            onClick = { reloadTick++ },
-                            backdrop = null,
-                            size = 38.dp,
-                            showBorder = false,
-                            surfaceColor = toolbarButtonFill,
-                        ) {
-                            Icon(
-                                imageVector = MiuixIcons.Refresh,
-                                contentDescription = stringResource(R.string.viewer_reload),
-                                modifier = Modifier.size(19.dp),
-                                tint = colors.onSurfaceContainer,
-                            )
-                        }
-
-                        Box(modifier = Modifier.onGloballyPositioned { moreAnchorBounds = it.boundsInWindow() }) {
-                            val openViewerMore: () -> Unit = {
-                                menuState.open(
-                                    anchorBounds = moreAnchorBounds,
-                                    horizontalAlignment = Alignment.End,
-                                    anchorKey = "viewer_more",
-                                    anchorIcon = MiuixIcons.More,
-                                    anchorIconTint = colors.onSurfaceContainer,
-                                    items = buildList {
-                                        add(
-                                            GlassMenuItem(
-                                                id = "multi_select",
-                                                label = context.getString(if (lineSelectionMode) R.string.viewer_exit_copy_select else R.string.viewer_copy_select),
-                                                icon = MiuixIcons.SelectAll,
-                                                selected = lineSelectionMode,
-                                                enabled = filteredLines.isNotEmpty(),
-                                                onClick = {
-                                                    if (lineSelectionMode) {
-                                                        lineSelectionMode = false
-                                                        selectedLineNumbers = emptySet()
-                                                    } else {
-                                                        lineSelectionMode = true
-                                                    }
-                                                },
-                                            ),
-                                        )
-                                        add(
-                                            GlassMenuItem(
-                                                id = "word_wrap",
-                                                label = context.getString(R.string.viewer_word_wrap),
-                                                icon = MiuixIcons.Edit,
-                                                selected = wordWrap,
-                                                onClick = { wordWrap = !wordWrap },
-                                            ),
-                                        )
-                                        add(
-                                            GlassMenuItem(
-                                                id = "scroll_top",
-                                                label = context.getString(R.string.viewer_jump_top),
-                                                icon = MiuixIcons.ExpandLess,
-                                                enabled = filteredLines.isNotEmpty(),
-                                                onClick = {
-                                                    scope.launch { listState.animateScrollToItem(0) }
-                                                },
-                                            ),
-                                        )
-                                        add(
-                                            GlassMenuItem(
-                                                id = "scroll_bottom",
-                                                label = context.getString(R.string.viewer_jump_bottom),
-                                                icon = MiuixIcons.ExpandMore,
-                                                enabled = filteredLines.isNotEmpty(),
-                                                onClick = {
-                                                    scope.launch {
-                                                        listState.animateScrollToItem(
-                                                            (filteredLines.lastIndex).coerceAtLeast(0),
-                                                        )
-                                                    }
-                                                },
-                                            ),
-                                        )
-                                        add(
-                                            GlassMenuItem(
-                                                id = "copy_body",
-                                                label = context.getString(R.string.viewer_copy_body),
-                                                summary = context.getString(R.string.viewer_line_count, filteredLines.size),
-                                                icon = MiuixIcons.Edit,
-                                                showDividerBefore = true,
-                                                enabled = filteredLines.isNotEmpty(),
-                                                onClick = {
-                                                    copyText(
-                                                        "splyra_log_body",
-                                                        formatLinesForCopy(filteredLines, includeMeta = false),
-                                                        context.getString(R.string.viewer_copied_body, filteredLines.size),
-                                                    )
-                                                },
-                                            ),
-                                        )
-                                        add(
-                                            GlassMenuItem(
-                                                id = "copy_full",
-                                                label = context.getString(R.string.viewer_copy_full),
-                                                summary = context.getString(R.string.viewer_line_count, filteredLines.size),
-                                                icon = MiuixIcons.Edit,
-                                                enabled = filteredLines.isNotEmpty(),
-                                                onClick = {
-                                                    copyText(
-                                                        "splyra_log_full",
-                                                        formatLinesForCopy(filteredLines, includeMeta = true),
-                                                        context.getString(R.string.viewer_copied_full, filteredLines.size),
-                                                    )
-                                                },
-                                            ),
-                                        )
-                                        add(
-                                            GlassMenuItem(
-                                                id = "share",
-                                                label = context.getString(R.string.viewer_share_file),
-                                                icon = MiuixIcons.Share,
-                                                onClick = { shareCurrentLog() },
-                                            ),
-                                        )
-                                        if (target is LogViewerTarget.SessionFile) {
-                                            add(
-                                                GlassMenuItem(
-                                                    id = "delete",
-                                                    label = context.getString(R.string.viewer_delete_log),
-                                                    icon = MiuixIcons.Delete,
-                                                    destructive = true,
-                                                    showDividerBefore = true,
-                                                    onClick = { showDeleteConfirm = true },
-                                                ),
-                                            )
-                                        }
-                                    },
-                                )
-                            }
-                            LiquidIconButton(
-                                visibleAlpha = menuState.anchorAlphaFor("viewer_more"),
-                                pressSlideMenuState = menuState,
-                                onPressOpenMenu = openViewerMore,
-                                onClick = openViewerMore,
-                                backdrop = null,
-                                size = 38.dp,
-                                showBorder = false,
-                                surfaceColor = toolbarButtonFill,
-                            ) {
-                            Icon(
-                                imageVector = MiuixIcons.More,
-                                contentDescription = stringResource(R.string.viewer_more_options),
-                                modifier = Modifier.size(19.dp),
-                                tint = colors.onSurfaceContainer,
-                            )
-                        }
                     }
                 }
+            }
+        },
+        bottomBarContent = {
+            // Level filter chips
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LevelFilterChip(
+                    label = stringResource(R.string.logs_filter_all, contentResult.lines.size),
+                    selected = selectedLevel == null,
+                    tint = colors.primary,
+                    onClick = { selectedLevel = null },
+                )
+                listOf(
+                    Triple(LogLevel.ERROR, "E", levelColor(LogLevel.ERROR, isDark, colors.primary)),
+                    Triple(LogLevel.WARN, "W", levelColor(LogLevel.WARN, isDark, colors.primary)),
+                    Triple(LogLevel.INFO, "I", levelColor(LogLevel.INFO, isDark, colors.primary)),
+                    Triple(LogLevel.DEBUG, "D", levelColor(LogLevel.DEBUG, isDark, colors.primary)),
+                    Triple(LogLevel.VERBOSE, "V", levelColor(LogLevel.VERBOSE, isDark, colors.primary)),
+                ).forEach { (lvl, shortName, tint) ->
+                    val count = levelCounts[lvl] ?: 0
+                    LevelFilterChip(
+                        label = "$shortName $count",
+                        selected = selectedLevel == lvl,
+                        tint = tint,
+                        onClick = {
+                            selectedLevel = if (selectedLevel == lvl) null else lvl
+                        },
+                    )
                 }
+            }
 
-                // Level filter chips
+            AnimatedVisibility(
+                visible = showSearchBar,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    LevelFilterChip(
-                        label = stringResource(R.string.logs_filter_all, contentResult.lines.size),
-                        selected = selectedLevel == null,
-                        tint = colors.primary,
-                        onClick = { selectedLevel = null },
-                    )
-                    listOf(
-                        Triple(LogLevel.ERROR, "E", levelColor(LogLevel.ERROR, isDark, colors.primary)),
-                        Triple(LogLevel.WARN, "W", levelColor(LogLevel.WARN, isDark, colors.primary)),
-                        Triple(LogLevel.INFO, "I", levelColor(LogLevel.INFO, isDark, colors.primary)),
-                        Triple(LogLevel.DEBUG, "D", levelColor(LogLevel.DEBUG, isDark, colors.primary)),
-                        Triple(LogLevel.VERBOSE, "V", levelColor(LogLevel.VERBOSE, isDark, colors.primary)),
-                    ).forEach { (lvl, shortName, tint) ->
-                        val count = levelCounts[lvl] ?: 0
-                        LevelFilterChip(
-                            label = "$shortName $count",
-                            selected = selectedLevel == lvl,
-                            tint = tint,
-                            onClick = {
-                                selectedLevel = if (selectedLevel == lvl) null else lvl
-                            },
-                        )
-                    }
-                }
-
-                AnimatedVisibility(
-                    visible = showSearchBar,
-                    enter = expandVertically() + fadeIn(),
-                    exit = shrinkVertically() + fadeOut(),
-                ) {
-                    Row(
+                    TextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        label = stringResource(R.string.viewer_search_matches, filteredLines.size),
+                        singleLine = true,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        TextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            label = stringResource(R.string.viewer_search_matches, filteredLines.size),
-                            singleLine = true,
-                            modifier = Modifier
-                                .weight(1f)
-                                .focusRequester(searchFocusRequester),
-                            trailingIcon = if (searchQuery.isNotEmpty()) {
-                                {
-                                    IconButton(onClick = { searchQuery = "" }) {
-                                        Icon(
-                                            imageVector = MiuixIcons.Basic.Close,
-                                            contentDescription = stringResource(R.string.viewer_clear),
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                    }
+                            .weight(1f)
+                            .focusRequester(searchFocusRequester),
+                        trailingIcon = if (searchQuery.isNotEmpty()) {
+                            {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(
+                                        imageVector = MiuixIcons.Basic.Close,
+                                        contentDescription = stringResource(R.string.viewer_clear),
+                                        modifier = Modifier.size(16.dp),
+                                    )
                                 }
-                            } else {
-                                null
-                            },
-                        )
-                    }
+                            }
+                        } else {
+                            null
+                        },
+                    )
                 }
             }
 
@@ -640,18 +603,24 @@ fun LogViewerScreen(
                     )
                 }
             }
-
-            HorizontalDivider()
-
+        },
+        overlayContent = { kyantBackdrop ->
+            SplyraGlassMenuHost(
+                state = menuState,
+                backdrop = kyantBackdrop,
+            )
+        },
+    ) { topBarPadding ->
             BoxWithConstraints(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxSize(),
             ) {
                 val minRowWidth = (maxWidth - 24.dp).coerceAtLeast(220.dp)
                 if (isLoading && contentResult.lines.isEmpty()) {
                     Box(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = topBarPadding),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -662,7 +631,9 @@ fun LogViewerScreen(
                     }
                 } else if (filteredLines.isEmpty()) {
                     Box(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = topBarPadding),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -681,7 +652,7 @@ fun LogViewerScreen(
                             .let { base -> if (!wordWrap) base.horizontalScroll(horizontalScroll) else base },
                         contentPadding = PaddingValues(
                             start = 12.dp,
-                            top = 10.dp,
+                            top = topBarPadding + 6.dp,
                             end = 12.dp,
                             bottom = navBarBottom + selectionExtraPadding,
                         ),
@@ -780,61 +751,40 @@ fun LogViewerScreen(
                     )
                 }
             }
-        }
-
-        SplyraGlassMenuHost(
-            state = menuState,
-            backdrop = menuBackdrop,
-        )
     }
 
     freeSelectDialogText?.let { selectableText ->
-        WindowDialog(
+        SplyraSheet(
             show = true,
             title = stringResource(R.string.viewer_free_select_title),
             summary = stringResource(if (includeTimestampOnCopy) R.string.viewer_free_select_fmt_time else R.string.viewer_free_select_fmt_body),
+            allowExpand = true,
             onDismissRequest = { freeSelectDialogText = null },
+            onConfirm = {
+                copyText("splyra_log_free", selectableText, context.getString(R.string.viewer_copied_free))
+                freeSelectDialogText = null
+                lineSelectionMode = false
+                selectedLineNumbers = emptySet()
+            },
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 90.dp, max = 280.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(colors.surface)
-                        .border(0.75.dp, colors.onSurface.copy(alpha = 0.1f), RoundedCornerShape(14.dp))
-                        .verticalScroll(rememberScrollState())
-                        .padding(12.dp),
-                ) {
-                    SelectionContainer {
-                        Text(
-                            text = selectableText,
-                            fontFamily = monoFamily,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                            color = colors.onSurface,
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    TextButton(
-                        text = stringResource(R.string.action_close),
-                        onClick = { freeSelectDialogText = null },
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(
-                        text = stringResource(R.string.viewer_copy_all),
-                        onClick = {
-                            copyText("splyra_log_free", selectableText, context.getString(R.string.viewer_copied_free))
-                            freeSelectDialogText = null
-                            lineSelectionMode = false
-                            selectedLineNumbers = emptySet()
-                        },
-                        colors = ButtonDefaults.textButtonColorsPrimary(),
-                        modifier = Modifier.weight(1f),
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .heightIn(min = 100.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.surface)
+                    .border(0.75.dp, colors.onSurface.copy(alpha = 0.1f), RoundedCornerShape(14.dp))
+                    .verticalScroll(rememberScrollState())
+                    .padding(12.dp),
+            ) {
+                SelectionContainer {
+                    Text(
+                        text = selectableText,
+                        fontFamily = monoFamily,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = colors.onSurface,
                     )
                 }
             }
@@ -842,40 +792,22 @@ fun LogViewerScreen(
     }
 
     if (showDeleteConfirm && target is LogViewerTarget.SessionFile) {
-        WindowDialog(
+        SplyraSheet(
             show = true,
             title = stringResource(R.string.viewer_delete_title),
             summary = stringResource(R.string.viewer_delete_summary, target.entry.fileName),
+            confirmDestructive = true,
             onDismissRequest = { showDeleteConfirm = false },
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TextButton(
-                    text = stringResource(R.string.action_cancel),
-                    onClick = { showDeleteConfirm = false },
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = stringResource(R.string.logs_delete_confirm),
-                    onClick = {
-                        showDeleteConfirm = false
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                LogRepository.deleteLogs(context, listOf(target.entry))
-                            }
-                            onLogDeleted()
-                        }
-                    },
-                    colors = ButtonDefaults.textButtonColors(
-                        color = colors.error,
-                        textColor = colors.onError,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
+            onConfirm = {
+                showDeleteConfirm = false
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        LogRepository.deleteLogs(context, listOf(target.entry))
+                    }
+                    onLogDeleted()
+                }
+            },
+        ) { }
     }
 }
 

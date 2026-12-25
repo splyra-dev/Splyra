@@ -4,6 +4,11 @@ import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -111,6 +116,7 @@ import com.kulipai.splyra.ui.components.GlassMenuState
 import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.SplyraEditorIcons
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
+import com.kulipai.splyra.ui.components.SplyraSheet
 import com.kulipai.splyra.ui.components.glassMenuAnchorTarget
 import com.kulipai.splyra.ui.components.liquid.LiquidButtonGroup
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
@@ -121,11 +127,15 @@ import com.kulipai.splyra.ui.editor.CodeFormatter
 import com.kulipai.splyra.ui.editor.LuaContextAnalyzer
 import com.kulipai.splyra.ui.editor.LuaSyntaxChecker
 import com.kulipai.splyra.ui.editor.LuaSyntaxIssue
+import com.kulipai.splyra.ui.editor.QuickSymbolBar
 import com.kulipai.splyra.ui.editor.SignatureHelpInfo
 import com.kulipai.splyra.ui.editor.SoraTextMateManager
 import com.kulipai.splyra.ui.editor.SplyraCompletionAdapter
 import com.kulipai.splyra.ui.editor.SplyraCompletionLayout
 import com.kulipai.splyra.ui.editor.SplyraLuaCompletionCatalog
+import com.kulipai.splyra.ui.editor.SymbolBarActionExecutor
+import com.kulipai.splyra.ui.editor.SymbolBarCustomizerScreen
+import com.kulipai.splyra.ui.editor.SymbolBarRepository
 import com.kulipai.splyra.ui.theme.LocalSplyraDarkTheme
 import io.github.libxposed.service.XposedService
 import io.github.rosemoe.sora.event.ContentChangeEvent
@@ -172,7 +182,6 @@ import top.yukonga.miuix.kmp.icon.extended.Share
 import top.yukonga.miuix.kmp.icon.extended.Undo
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.window.WindowDialog
 import java.io.File
 
 private class OpenFileTab(
@@ -185,35 +194,6 @@ private class OpenFileTab(
     var isDirty by mutableStateOf(isDirty)
     var lastSavedText: String = lastSavedText
 }
-
-private data class QuickSymbol(
-    val label: String,
-    val insertText: String,
-    val cursorOffset: Int = insertText.length,
-)
-
-private val QUICK_SYMBOLS = listOf(
-    QuickSymbol("Tab", "    "),
-    QuickSymbol("()", "()", 1),
-    QuickSymbol("{}", "{}", 1),
-    QuickSymbol("[]", "[]", 1),
-    QuickSymbol("\"\"", "\"\"", 1),
-    QuickSymbol("''", "''", 1),
-    QuickSymbol("=", "="),
-    QuickSymbol(":", ":"),
-    QuickSymbol(".", "."),
-    QuickSymbol(",", ","),
-    QuickSymbol(";", ";"),
-    QuickSymbol("_", "_"),
-    QuickSymbol("..", ".."),
-    QuickSymbol("~=", "~="),
-    QuickSymbol("--", "-- "),
-    QuickSymbol("->", "->"),
-    QuickSymbol("local", "local "),
-    QuickSymbol("func", "function "),
-    QuickSymbol("end", "end"),
-    QuickSymbol("req", "require(\"\")", 9),
-)
 
 @Composable
 fun ProjectEditorScreen(
@@ -313,6 +293,11 @@ fun ProjectEditorScreen(
     var renameTargetNode by remember { mutableStateOf<ProjectFileNode?>(null) }
     var deleteConfirmNode by remember { mutableStateOf<ProjectFileNode?>(null) }
     var showBuildApkDialog by remember { mutableStateOf(false) }
+    var showSymbolBarCustomizer by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        SymbolBarRepository.init(context)
+    }
+    val symbolBarConfig by SymbolBarRepository.state.collectAsState()
     var importTargetDir by remember { mutableStateOf<File>(File(activeProject.dir, "assets")) }
     val sandboxState by HostSandboxRunner.state.collectAsState()
     var showSandboxConsole by remember(projectId) { mutableStateOf(activeProject.mode == ProjectMode.SANDBOX) }
@@ -462,7 +447,7 @@ fun ProjectEditorScreen(
         }
     }
 
-    BackHandler {
+    BackHandler(enabled = !showSymbolBarCustomizer) {
         when {
             menuState.visible -> menuState.dismiss()
             drawerState.isOpen -> scope.launch { drawerState.close() }
@@ -599,7 +584,7 @@ fun ProjectEditorScreen(
     LaunchedEffect(showSearchBar) {
         val wasOpen = prevShowSearchBar
         prevShowSearchBar = showSearchBar
-        if (wasOpen && !showSearchBar && !isDrawerActive &&
+        if (wasOpen && !showSearchBar && !isDrawerActive && !showSymbolBarCustomizer &&
             showCreateFileParent == null && showCreateFolderParent == null &&
             renameTargetNode == null && deleteConfirmNode == null && !showBuildApkDialog
         ) {
@@ -617,7 +602,7 @@ fun ProjectEditorScreen(
                 focusManager.clearFocus(force = true)
                 if (cur == DrawerValue.Closed) {
                     wasDrawerOpen = false
-                    if (!showSearchBar && showCreateFileParent == null && showCreateFolderParent == null &&
+                    if (!showSearchBar && !showSymbolBarCustomizer && showCreateFileParent == null && showCreateFolderParent == null &&
                         renameTargetNode == null && deleteConfirmNode == null && !showBuildApkDialog
                     ) {
                         editorRef?.let { ed -> ed.post { runCatching { ed.requestFocus() } } }
@@ -865,6 +850,12 @@ fun ProjectEditorScreen(
                                         },
                                     ),
                                     GlassMenuItem(
+                                        id = "symbol_bar",
+                                        label = context.getString(R.string.editor_customize_symbol_bar),
+                                        icon = MiuixIcons.Edit,
+                                        onClick = { showSymbolBarCustomizer = true },
+                                    ),
+                                    GlassMenuItem(
                                         id = "wordwrap",
                                         label = context.getString(R.string.editor_word_wrap),
                                         summary = context.getString(if (wordWrap) R.string.editor_on else R.string.editor_off),
@@ -948,22 +939,28 @@ fun ProjectEditorScreen(
                                             }
                                         },
                                     ),
-                                    GlassMenuItem(
-                                        id = "run_sandbox",
-                                        label = context.getString(R.string.editor_run_sandbox),
-                                        icon = MiuixIcons.Play,
-                                        onClick = {
-                                            val targetProject = ProjectRepository.findProject(context, projectId) ?: activeProject
-                                            runInHostSandbox(targetProject)
-                                        },
-                                    ),
-                                    GlassMenuItem(
-                                        id = "toggle_sandbox_console",
-                                        label = context.getString(R.string.editor_sandbox_console),
-                                        icon = MiuixIcons.Regular.Notes,
-                                        selected = showSandboxConsole,
-                                        onClick = { showSandboxConsole = !showSandboxConsole },
-                                    ),
+                                ) + (if (activeProject.mode == ProjectMode.SANDBOX) {
+                                    listOf(
+                                        GlassMenuItem(
+                                            id = "run_sandbox",
+                                            label = context.getString(R.string.editor_run_sandbox),
+                                            icon = MiuixIcons.Play,
+                                            onClick = {
+                                                val targetProject = ProjectRepository.findProject(context, projectId) ?: activeProject
+                                                runInHostSandbox(targetProject)
+                                            },
+                                        ),
+                                        GlassMenuItem(
+                                            id = "toggle_sandbox_console",
+                                            label = context.getString(R.string.editor_sandbox_console),
+                                            icon = MiuixIcons.Regular.Notes,
+                                            selected = showSandboxConsole,
+                                            onClick = { showSandboxConsole = !showSandboxConsole },
+                                        ),
+                                    )
+                                } else {
+                                    emptyList()
+                                }) + listOf(
                                     GlassMenuItem(
                                         id = "save_all",
                                         label = context.getString(R.string.editor_save_all),
@@ -1293,7 +1290,7 @@ fun ProjectEditorScreen(
                         }
                     }
 
-                        if (showSandboxConsole) {
+                        if (activeProject.mode == ProjectMode.SANDBOX && showSandboxConsole) {
                             val minConsoleHeight = 132f
                             val maxConsoleHeight = (workspaceHeightDp * 0.80f).coerceAtLeast(180f)
                             val effectiveConsoleHeight = (
@@ -1410,28 +1407,55 @@ fun ProjectEditorScreen(
 
                     HorizontalDivider()
 
-                    // 4. Bottom Quick Symbol Bar
+                    // 4. Bottom Quick Symbol Bar (single horizontal row + trailing customize button)
                     QuickSymbolBar(
-                        onInsertSymbol = { sym ->
+                        config = symbolBarConfig,
+                        onAction = { action ->
                             if (showSandboxConsole && sandboxInputFocused) {
-                                val current = sandboxEvalValue.text
-                                val start = sandboxEvalValue.selection.min.coerceIn(0, current.length)
-                                val end = sandboxEvalValue.selection.max.coerceIn(start, current.length)
-                                val newText = buildString(current.length + sym.insertText.length) {
-                                    append(current, 0, start)
-                                    append(sym.insertText)
-                                    append(current, end, current.length)
+                                SymbolBarActionExecutor.executeOnTextField(sandboxEvalValue, action)?.let { updated ->
+                                    sandboxEvalValue = updated
+                                    sandboxHistoryIndex = -1
                                 }
-                                val newCursor = (start + sym.cursorOffset).coerceIn(0, newText.length)
-                                sandboxEvalValue = TextFieldValue(newText, TextRange(newCursor))
-                                sandboxHistoryIndex = -1
                             } else {
-                                editorRef?.let { ed ->
-                                    if (activeTab != null) {
-                                        ed.insertText(sym.insertText, sym.cursorOffset)
-                                    }
+                                val ed = editorRef
+                                val tab = activeTab
+                                if (ed != null && tab != null) {
+                                    SymbolBarActionExecutor.executeOnEditor(
+                                        editor = ed,
+                                        action = action,
+                                        fileName = tab.file.name,
+                                        onFormatCode = {
+                                            val currentText = ed.text.toString()
+                                            CodeFormatter.formatCode(tab.file.name, currentText)
+                                                .onSuccess { formatted ->
+                                                    if (formatted != currentText) {
+                                                        if (ed.text !== tab.content) {
+                                                            tab.content = ed.text
+                                                        }
+                                                        ed.text.replace(0, ed.text.length, formatted)
+                                                        tab.isDirty = true
+                                                        canUndo = ed.canUndo()
+                                                        canRedo = ed.canRedo()
+                                                        toast.success(context.getString(R.string.editor_formatted, tab.file.name))
+                                                    } else {
+                                                        toast.info(context.getString(R.string.editor_format_ok))
+                                                    }
+                                                }
+                                                .onFailure { err ->
+                                                    toast.error(err.message ?: context.getString(R.string.editor_format_failed))
+                                                }
+                                        },
+                                        onAfterEdit = {
+                                            canUndo = ed.canUndo()
+                                            canRedo = ed.canRedo()
+                                        },
+                                    )
                                 }
                             }
+                        },
+                        onOpenCustomizer = {
+                            focusManager.clearFocus(force = true)
+                            showSymbolBarCustomizer = true
                         },
                     )
                 }
@@ -1443,6 +1467,21 @@ fun ProjectEditorScreen(
             state = menuState,
             backdrop = menuBackdrop,
         )
+
+        // Full-screen Quick Symbol Bar customizer overlay
+        AnimatedVisibility(
+            visible = showSymbolBarCustomizer,
+            enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(),
+            exit = slideOutHorizontally(targetOffsetX = { it }) + fadeOut(),
+        ) {
+            SymbolBarCustomizerScreen(
+                onBack = {
+                    showSymbolBarCustomizer = false
+                    editorRef?.let { ed -> ed.post { runCatching { ed.requestFocus() } } }
+                },
+                enableBackHandler = showSymbolBarCustomizer,
+            )
+        }
     }
 
     // Create File Dialog (text input requires modal dialog)
@@ -1528,9 +1567,9 @@ fun ProjectEditorScreen(
         onDismiss = { showBuildApkDialog = false },
     )
 
-    // Delete File Confirmation Dialog (safety confirmation)
+    // Delete File Confirmation Sheet
     deleteConfirmNode?.let { node ->
-        WindowDialog(
+        SplyraSheet(
             show = true,
             title = stringResource(R.string.projects_delete_title),
             summary = if (node.isDirectory) {
@@ -1538,42 +1577,26 @@ fun ProjectEditorScreen(
             } else {
                 stringResource(R.string.editor_delete_file_summary, node.relativePath)
             },
+            confirmDestructive = true,
             onDismissRequest = { deleteConfirmNode = null },
+            onConfirm = {
+                val targetPath = node.file.absolutePath
+                val tabIdx = openTabs.indexOfFirst { it.file.absolutePath == targetPath }
+                if (tabIdx >= 0) {
+                    openTabs.removeAt(tabIdx)
+                    if (openTabs.isEmpty()) {
+                        activeTabIndex = -1
+                        appliedTabPath = null
+                    } else if (activeTabIndex >= openTabs.size) {
+                        activeTabIndex = openTabs.lastIndex
+                    }
+                }
+                ProjectRepository.deleteFileNode(node.file)
+                deleteConfirmNode = null
+                refreshTree()
+            },
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TextButton(
-                    text = stringResource(R.string.action_cancel),
-                    onClick = { deleteConfirmNode = null },
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = stringResource(R.string.projects_delete_confirm),
-                    onClick = {
-                        val targetPath = node.file.absolutePath
-                        val tabIdx = openTabs.indexOfFirst { it.file.absolutePath == targetPath }
-                        if (tabIdx >= 0) {
-                            openTabs.removeAt(tabIdx)
-                            if (openTabs.isEmpty()) {
-                                activeTabIndex = -1
-                                appliedTabPath = null
-                            } else if (activeTabIndex >= openTabs.size) {
-                                activeTabIndex = openTabs.lastIndex
-                            }
-                        }
-                        ProjectRepository.deleteFileNode(node.file)
-                        deleteConfirmNode = null
-                        refreshTree()
-                    },
-                    colors = ButtonDefaults.textButtonColors(
-                        color = colors.error,
-                        textColor = colors.onError,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-            }
+            Spacer(modifier = Modifier.height(4.dp))
         }
     }
 }
@@ -1893,43 +1916,6 @@ private fun EditorSearchReplaceBar(
 }
 
 @Composable
-private fun QuickSymbolBar(
-    onInsertSymbol: (QuickSymbol) -> Unit,
-) {
-    val colors = MiuixTheme.colorScheme
-    LazyRow(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .background(colors.surfaceContainer),
-        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        items(QUICK_SYMBOLS, key = { it.label }) { sym ->
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(colors.surfaceContainerHighest)
-                    .focusProperties { canFocus = false }
-                    .clickable { onInsertSymbol(sym) }
-                    .padding(horizontal = 11.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = sym.label,
-                    fontSize = 13.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.onSurfaceContainer,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun EditorFileDrawerContent(
     project: SplyraProject,
     fileTree: List<ProjectFileNode>,
@@ -2180,36 +2166,19 @@ private fun NameInputDialog(
     onConfirm: (String) -> Unit,
 ) {
     var value by remember(initialValue) { mutableStateOf(initialValue) }
-    WindowDialog(
+    SplyraSheet(
         show = true,
         title = title,
         summary = summary,
         onDismissRequest = onDismiss,
+        onConfirm = { onConfirm(value) },
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            TextField(
-                value = value,
-                onValueChange = { value = it },
-                label = label,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TextButton(
-                    text = stringResource(R.string.action_cancel),
-                    onClick = onDismiss,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = confirmText,
-                    onClick = { onConfirm(value) },
-                    colors = ButtonDefaults.textButtonColorsPrimary(),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
+        TextField(
+            value = value,
+            onValueChange = { value = it },
+            label = label,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 

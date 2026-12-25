@@ -45,6 +45,7 @@ import com.kulipai.splyra.runtime.OfficialPluginSpec
 import com.kulipai.splyra.runtime.PluginInfo
 import com.kulipai.splyra.runtime.PluginManager
 import com.kulipai.splyra.ui.components.LocalSplyraToast
+import com.kulipai.splyra.ui.components.SplyraFrostedSubpageScaffold
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -164,65 +165,32 @@ fun PluginsScreen(
     val officialModulesLower = PluginManager.OFFICIAL_CATALOG.map { it.moduleName.lowercase() }.toSet()
     val otherPlugins = plugins.filter { it.moduleName.lowercase() !in officialModulesLower }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.surface),
-    ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.surfaceContainer)
-                    .statusBarsPadding()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+    SplyraFrostedSubpageScaffold(
+        title = stringResource(R.string.plugins_page_title),
+        onBack = onBack,
+        backContentDescription = stringResource(R.string.about_back),
+        actions = { kyantBackdrop ->
+            LiquidIconButton(
+                onClick = { if (!isLoading) refreshPlugins() },
+                backdrop = kyantBackdrop,
+                size = 38.dp,
+                showBorder = false,
+                surfaceColor = toolbarButtonFill,
             ) {
-                LiquidIconButton(
-                    onClick = onBack,
-                    backdrop = null,
-                    size = 38.dp,
-                    showBorder = false,
-                    surfaceColor = toolbarButtonFill,
-                ) {
-                    Icon(
-                        imageVector = MiuixIcons.Back,
-                        contentDescription = stringResource(R.string.about_back),
-                        modifier = Modifier.size(19.dp),
-                        tint = colors.onSurfaceContainer,
-                    )
-                }
-                Text(
-                    text = stringResource(R.string.plugins_page_title),
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.onSurfaceContainer,
-                    modifier = Modifier.weight(1f),
+                Icon(
+                    imageVector = MiuixIcons.Refresh,
+                    contentDescription = stringResource(R.string.settings_plugins_refresh),
+                    modifier = Modifier.size(19.dp),
+                    tint = colors.onSurface,
                 )
-                LiquidIconButton(
-                    onClick = { if (!isLoading) refreshPlugins() },
-                    backdrop = null,
-                    size = 38.dp,
-                    showBorder = false,
-                    surfaceColor = toolbarButtonFill,
-                ) {
-                    Icon(
-                        imageVector = MiuixIcons.Refresh,
-                        contentDescription = stringResource(R.string.settings_plugins_refresh),
-                        modifier = Modifier.size(19.dp),
-                        tint = colors.onSurfaceContainer,
-                    )
-                }
             }
-
-            HorizontalDivider()
-
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(top = 12.dp, bottom = navBarBottom + 24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
+        },
+    ) { topBarPadding ->
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(top = topBarPadding + 8.dp, bottom = navBarBottom + 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
                 item(key = "overview") {
                     Card(
                         modifier = Modifier
@@ -347,7 +315,6 @@ fun PluginsScreen(
             }
         }
     }
-}
 
 @Composable
 private fun OfficialPluginCard(

@@ -57,6 +57,7 @@ import com.kulipai.splyra.ui.screen.projects.ProjectsScreen
 import com.kulipai.splyra.ui.screen.settings.AboutScreen
 import com.kulipai.splyra.ui.screen.settings.PluginsScreen
 import com.kulipai.splyra.ui.screen.settings.SettingsScreen
+import com.kulipai.splyra.ui.editor.SymbolBarCustomizerScreen
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop as kyantLayerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop as rememberKyantLayerBackdrop
@@ -78,6 +79,7 @@ private sealed interface SplyraOverlayRoute {
     data class Editor(val projectId: String) : SplyraOverlayRoute
     data class LogViewer(val target: LogViewerTarget) : SplyraOverlayRoute
     data object Plugins : SplyraOverlayRoute
+    data object SymbolBarCustomizer : SplyraOverlayRoute
     data object About : SplyraOverlayRoute
 }
 
@@ -99,6 +101,7 @@ fun SplyraAppShell(
     var editingProjectId by rememberSaveable { mutableStateOf<String?>(null) }
     var activeLogTarget by remember { mutableStateOf<LogViewerTarget?>(null) }
     var showPluginsScreen by rememberSaveable { mutableStateOf(false) }
+    var showSymbolBarScreen by rememberSaveable { mutableStateOf(false) }
     var pluginsRefreshTick by remember { mutableIntStateOf(0) }
     var showAboutScreen by rememberSaveable { mutableStateOf(false) }
     val toastState = rememberSplyraToastState()
@@ -165,6 +168,7 @@ fun SplyraAppShell(
         editingProjectId != null -> SplyraOverlayRoute.Editor(editingProjectId!!)
         activeLogTarget != null -> SplyraOverlayRoute.LogViewer(activeLogTarget!!)
         showPluginsScreen -> SplyraOverlayRoute.Plugins
+        showSymbolBarScreen -> SplyraOverlayRoute.SymbolBarCustomizer
         showAboutScreen -> SplyraOverlayRoute.About
         else -> null
     }
@@ -280,6 +284,9 @@ fun SplyraAppShell(
                                         onOpenPlugins = {
                                             showPluginsScreen = true
                                         },
+                                        onOpenSymbolBar = {
+                                            showSymbolBarScreen = true
+                                        },
                                         onOpenAbout = {
                                             showAboutScreen = true
                                         },
@@ -336,6 +343,12 @@ fun SplyraAppShell(
                             onBack = {
                                 showPluginsScreen = false
                                 pluginsRefreshTick++
+                            },
+                        )
+
+                        SplyraOverlayRoute.SymbolBarCustomizer -> SymbolBarCustomizerScreen(
+                            onBack = {
+                                showSymbolBarScreen = false
                             },
                         )
 

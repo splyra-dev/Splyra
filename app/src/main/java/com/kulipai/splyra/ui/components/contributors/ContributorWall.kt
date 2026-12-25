@@ -85,7 +85,7 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.window.WindowDialog
+import com.kulipai.splyra.ui.components.SplyraSheet
 import kotlin.math.abs
 
 private const val MinWallZoom = 0.6f
@@ -508,7 +508,7 @@ private fun ContributorDetailsDialog(
         profile.profileUrl.contains("github.com") -> "@${profile.login}"
         else -> null
     }
-    WindowDialog(
+    SplyraSheet(
         show = show,
         title = profile.name,
         summary = dialogSummary,
@@ -587,23 +587,13 @@ private fun ContributorDetailsDialog(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
+            if (profile.profileUrl.isNotBlank()) {
                 TextButton(
-                    text = stringResource(R.string.action_close),
-                    onClick = onDismiss,
-                    modifier = Modifier.weight(1f),
+                    text = stringResource(R.string.about_contributor_view_github),
+                    onClick = onOpenProfile,
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                if (profile.profileUrl.isNotBlank()) {
-                    TextButton(
-                        text = stringResource(R.string.about_contributor_view_github),
-                        onClick = onOpenProfile,
-                        colors = ButtonDefaults.textButtonColorsPrimary(),
-                        modifier = Modifier.weight(1f),
-                    )
-                }
             }
         }
     }

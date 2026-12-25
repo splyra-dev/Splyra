@@ -70,6 +70,7 @@ import com.kulipai.splyra.ui.SplyraTopBarActionButton
 import com.kulipai.splyra.ui.components.GlassMenuItem
 import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.SplyraGlassMenuHost
+import com.kulipai.splyra.ui.components.SplyraSheet
 import com.kulipai.splyra.ui.components.glassMenuAnchorTarget
 import com.kulipai.splyra.ui.components.SplyraTabIcons
 import com.kulipai.splyra.ui.components.liquid.LiquidButtonGroup
@@ -110,7 +111,6 @@ import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
 import top.yukonga.miuix.kmp.utils.overScrollVertical
-import top.yukonga.miuix.kmp.window.WindowDialog
 
 @Composable
 fun LogsScreen(
@@ -608,43 +608,25 @@ fun LogsScreen(
         } else {
             context.getString(R.string.logs_delete_many_summary, targets.size)
         }
-        WindowDialog(
+        SplyraSheet(
             show = true,
             title = stringResource(if (targets.size == 1) R.string.logs_delete_title_one else R.string.logs_delete_title_many),
             summary = summary,
+            confirmDestructive = true,
             onDismissRequest = { pendingDeleteLogs = null },
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TextButton(
-                    text = stringResource(R.string.action_cancel),
-                    onClick = { pendingDeleteLogs = null },
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = stringResource(R.string.logs_delete_confirm),
-                    onClick = {
-                        pendingDeleteLogs = null
-                        scope.launch {
-                            val deleted = withContext(Dispatchers.IO) {
-                                LogRepository.deleteLogs(context, targets)
-                            }
-                            selectionMode = false
-                            selectedIds = emptySet()
-                            manualReloadTick++
-                            toast.success(context.getString(R.string.logs_deleted_count, deleted))
-                        }
-                    },
-                    colors = ButtonDefaults.textButtonColors(
-                        color = MiuixTheme.colorScheme.error,
-                        textColor = MiuixTheme.colorScheme.onError,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
+            onConfirm = {
+                pendingDeleteLogs = null
+                scope.launch {
+                    val deleted = withContext(Dispatchers.IO) {
+                        LogRepository.deleteLogs(context, targets)
+                    }
+                    selectionMode = false
+                    selectedIds = emptySet()
+                    manualReloadTick++
+                    toast.success(context.getString(R.string.logs_deleted_count, deleted))
+                }
+            },
+        ) { }
     }
 }
 
