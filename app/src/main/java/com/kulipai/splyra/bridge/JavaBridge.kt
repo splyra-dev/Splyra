@@ -2,7 +2,9 @@ package com.kulipai.splyra.bridge
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Application
+import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.Bundle
@@ -60,9 +62,22 @@ object JavaBridge {
     private var cachedPackageName: String? = null
 
     @Volatile
+    var cachedProcessName: String? = null
+
+    @Volatile
     private var topActivityRef: WeakReference<Activity>? = null
 
-    private val logFileInitialized = AtomicBoolean(false)
+    private val logInitLock = Any()
+
+    @Volatile
+    private var logFileReady = false
+
+    private val exitReasonChecked = AtomicBoolean(false)
+    private val crashLoggingInProgress = ThreadLocal<Boolean>()
+
+    @Volatile
+    private var lastLoggedCrashRef: WeakReference<Throwable>? = null
+
     const val DEFAULT_MAX_LOG_FILES = 30
 
     @Volatile
@@ -84,6 +99,12 @@ object JavaBridge {
     // ==================== 供 Kotlin 回调进 Zig / Lua 的 JNI 原语 ====================
     @JvmStatic
     external fun nativeInitLogFile(path: String, tzOffsetSec: Int): Boolean
+
+    @JvmStatic
+    external fun nativeWriteEmergencyLog(tag: String, text: String)
+
+    @JvmStatic
+    external fun nativeWriteSessionLog(priority: Int, tag: String, text: String)
 
     @JvmStatic
     external fun nativeInvokeHook(hookId: Long, chain: ChainContext): Any?
@@ -199,6 +220,9 @@ object JavaBridge {
                 appClassLoader = defaultCl
             }
         }
+        if (!logFileReady) {
+            initSessionLogEarly(cachedProcessName ?: packageName, appInfo)
+        }
         try {
             nativeOnPackageLoaded(packageName, isFirstPackage, defaultCl, appInfo)
         } catch (e: UnsatisfiedLinkError) {
@@ -219,6 +243,9 @@ object JavaBridge {
             cachedPackageName = packageName
             cachedAppInfo = appInfo
             packageReady = true
+        }
+        if (!logFileReady) {
+            initSessionLogEarly(cachedProcessName ?: packageName, appInfo)
         }
         tryResolveApplicationFallback()?.let { ensureActivityLifecycleTracker(it) }
         try {
@@ -260,6 +287,7 @@ object JavaBridge {
 
     internal fun ensureActivityLifecycleTracker(app: Application) {
         initSessionLogFileAsync(app)
+        recordPreviousProcessExitAsync(app)
         if (cachedApplication === app) return
         cachedApplication = app
         if (cachedPackageName == null) {
@@ -343,53 +371,194 @@ object JavaBridge {
         return null
     }
 
-    private fun currentSubprocTag(): String {
-        val procName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            Application.getProcessName()
-        } else {
-            ""
-        }
+    private fun sanitizeSubprocTag(procName: String): String {
         val idx = procName.indexOf(':')
         if (idx < 0 || idx + 1 >= procName.length) return ""
         val sanitized = procName.substring(idx + 1).replace(Regex("[^A-Za-z0-9._-]"), "_")
         return if (sanitized.isNotEmpty()) "_$sanitized" else ""
     }
 
-    private fun initSessionLogFileAsync(app: Application) {
-        if (!enableSessionLogFile) return
-        if (!logFileInitialized.compareAndSet(false, true)) return
-        if (app.packageName == "android") return
+    private fun currentSubprocTag(): String {
+        val procName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Application.getProcessName()
+        } else {
+            cachedProcessName.orEmpty()
+        }
+        return sanitizeSubprocTag(procName)
+    }
 
+    private fun pruneOldLogsAsync(dir: File, limit: Int) {
+        if (limit <= 0) return
         Thread({
             try {
-                val dir = resolveLogDir(app) ?: run {
-                    Log.w(TAG, "Persistent log disabled: no writable splyra_logs dir for ${app.packageName}")
-                    return@Thread
-                }
-                val limit = maxLogFiles
-                if (limit > 0) {
-                    val existing = dir.listFiles { f -> f.isFile && f.name.endsWith(".log") }
-                    if (existing != null && existing.size >= limit) {
-                        existing.sortBy { it.lastModified() }
-                        val removeCount = existing.size - (limit - 1)
-                        for (i in 0 until removeCount) {
-                            try {
-                                existing[i].delete()
-                            } catch (_: Throwable) {
-                            }
+                val existing = dir.listFiles { f -> f.isFile && f.name.endsWith(".log") }
+                if (existing != null && existing.size > limit) {
+                    existing.sortBy { it.lastModified() }
+                    val removeCount = existing.size - limit
+                    for (i in 0 until removeCount) {
+                        try {
+                            existing[i].delete()
+                        } catch (_: Throwable) {
                         }
                     }
                 }
+            } catch (_: Throwable) {
+            }
+        }, "splyra-log-prune").apply {
+            isDaemon = true
+            start()
+        }
+    }
 
-                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val subproc = currentSubprocTag()
-                val logFile = File(dir, "${stamp}${subproc}_pid${Process.myPid()}.log")
-                val tzOffsetSec = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000
-                nativeInitLogFile(logFile.absolutePath, tzOffsetSec)
+    private fun tryOpenSessionLogInDir(dir: File, subprocTag: String): Boolean {
+        return try {
+            if (!dir.exists()) dir.mkdirs()
+            if (!dir.isDirectory || !dir.canWrite()) return false
+            try {
+                val nomedia = File(dir, ".nomedia")
+                if (!nomedia.exists()) nomedia.createNewFile()
+            } catch (_: Throwable) {
+            }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val logFile = File(dir, "${stamp}${subprocTag}_pid${Process.myPid()}.log")
+            val tzOffsetSec = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000
+            val opened = nativeInitLogFile(logFile.absolutePath, tzOffsetSec)
+            if (opened) {
+                logFileReady = true
+                pruneOldLogsAsync(dir, maxLogFiles)
+            }
+            opened
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * L0: Early synchronous session log initialization before target script execution so crashes
+     * during startup / Application.attachBaseContext / Application.onCreate are still captured.
+     * Safe to call multiple times: retries only until one sink succeeds, opening at most one file.
+     */
+    internal fun initSessionLogEarly(processName: String, appInfo: ApplicationInfo? = null) {
+        if (!enableSessionLogFile || logFileReady) return
+        val mainPkg = processName.substringBefore(":")
+        if (mainPkg.isBlank() || mainPkg == "android") return
+        val subprocTag = sanitizeSubprocTag(processName)
+        synchronized(logInitLock) {
+            if (!enableSessionLogFile || logFileReady) return
+            val candidates = ArrayList<File>(2)
+            candidates.add(File("/storage/emulated/0/Android/media/$mainPkg/splyra_logs"))
+            val info = appInfo ?: cachedAppInfo
+            info?.dataDir?.takeIf { it.isNotBlank() }?.let {
+                candidates.add(File(it, "files/splyra_logs"))
+            }
+            for (dir in candidates) {
+                if (tryOpenSessionLogInDir(dir, subprocTag)) {
+                    return
+                }
+            }
+        }
+    }
+
+    private fun initSessionLogFileAsync(app: Application) {
+        if (!enableSessionLogFile || logFileReady) return
+        if (app.packageName == "android") return
+
+        synchronized(logInitLock) {
+            if (!enableSessionLogFile || logFileReady) return
+            try {
+                val dir = resolveLogDir(app) ?: run {
+                    Log.w(TAG, "Persistent log disabled: no writable splyra_logs dir for ${app.packageName}")
+                    return
+                }
+                tryOpenSessionLogInDir(dir, currentSubprocTag())
             } catch (t: Throwable) {
                 Log.w(TAG, "Failed to initialize persistent session log file: $t")
             }
-        }, "splyra-log-init").apply {
+        }
+    }
+
+    /**
+     * L1: Read-only uncaught Java exception recorder invoked from an Xposed hook on
+     * `Thread.dispatchUncaughtException` (no replacement of `DefaultUncaughtExceptionHandler`).
+     * Never throws or swallows the exception.
+     */
+    internal fun recordUncaughtJavaException(thread: Thread, throwable: Throwable) {
+        if (crashLoggingInProgress.get() == true) return
+        if (lastLoggedCrashRef?.get() === throwable) return
+        crashLoggingInProgress.set(true)
+        try {
+            lastLoggedCrashRef = WeakReference(throwable)
+            val procName = cachedProcessName ?: cachedPackageName ?: ""
+            val isMain = try {
+                thread === Looper.getMainLooper()?.thread
+            } catch (_: Throwable) {
+                false
+            }
+            val stamp = try {
+                SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+            } catch (_: Throwable) {
+                "unknown"
+            }
+            val formatted = CrashLogFormatter.formatJavaCrash(
+                pid = Process.myPid(),
+                tid = Process.myTid(),
+                processName = procName,
+                threadName = thread.name.orEmpty(),
+                threadId = thread.id,
+                isMainThread = isMain,
+                throwable = throwable,
+                timestamp = stamp,
+            )
+            try {
+                nativeWriteEmergencyLog("SplyraCrash", formatted)
+            } catch (_: UnsatisfiedLinkError) {
+                Log.e("SplyraCrash", formatted)
+            }
+        } catch (_: Throwable) {
+        } finally {
+            crashLoggingInProgress.set(false)
+        }
+    }
+
+    /**
+     * L2: Android 11+ historical exit reason backfill (covers SIGKILL, LMK, ANR, native crash, etc.).
+     * Zero-risk observation: reads system history without touching signal handlers or crash chains.
+     */
+    private fun recordPreviousProcessExitAsync(app: Application) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (!enableSessionLogFile || app.packageName == "android") return
+        if (!exitReasonChecked.compareAndSet(false, true)) return
+
+        Thread({
+            try {
+                val am = app.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return@Thread
+                val selfPid = Process.myPid()
+                val selfProc = Application.getProcessName()
+                val reasons = am.getHistoricalProcessExitReasons(app.packageName, 0, 5)
+                if (reasons.isNullOrEmpty()) return@Thread
+                val prev = reasons.firstOrNull { it.pid != selfPid && it.processName == selfProc }
+                    ?: reasons.firstOrNull { it.pid != selfPid }
+                    ?: return@Thread
+                val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date(prev.timestamp))
+                val summary = CrashLogFormatter.formatPreviousExit(
+                    pid = prev.pid,
+                    processName = prev.processName,
+                    reason = prev.reason,
+                    status = prev.status,
+                    timestampStr = stamp,
+                    pssKb = prev.pss,
+                    rssKb = prev.rss,
+                    description = prev.description,
+                )
+                val prio = if (CrashLogFormatter.isAbnormalExitReason(prev.reason)) Log.WARN else Log.INFO
+                try {
+                    nativeWriteSessionLog(prio, "SplyraExit", summary)
+                } catch (_: UnsatisfiedLinkError) {
+                    Log.println(prio, "SplyraExit", summary)
+                }
+            } catch (_: Throwable) {
+            }
+        }, "splyra-exit-info").apply {
             isDaemon = true
             start()
         }

@@ -41,6 +41,7 @@ var g_ring_seq: u64 = 0;
 
 var g_file_lock: sync.SpinLock = .{};
 var g_log_fd: i32 = -1;
+var g_emergency_fd: std.atomic.Value(i32) = .init(-1);
 var g_log_path_buf: [512]u8 = @splat(0);
 var g_log_path_len: usize = 0;
 var g_tz_offset_sec: i64 = 0;
@@ -235,6 +236,7 @@ pub fn initAutoFileSink(path: []const u8, tz_offset_sec: i64) bool {
     }
 
     g_log_fd = new_fd;
+    g_emergency_fd.store(new_fd, .release);
     g_tz_offset_sec = tz_offset_sec;
     @memcpy(g_log_path_buf[0..path.len], path);
     g_log_path_buf[path.len] = 0;
@@ -271,6 +273,7 @@ pub fn setFileSink(path: ?[]const u8) bool {
     if (clean == null) {
         g_file_lock.lock();
         defer g_file_lock.unlock();
+        g_emergency_fd.store(-1, .release);
         if (g_log_fd >= 0) {
             _ = std.os.linux.close(g_log_fd);
             g_log_fd = -1;
@@ -287,10 +290,12 @@ pub fn setFileSink(path: ?[]const u8) bool {
     g_file_lock.lock();
     defer g_file_lock.unlock();
 
-    if (g_log_fd >= 0) {
-        _ = std.os.linux.close(g_log_fd);
-    }
+    const old_fd = g_log_fd;
     g_log_fd = new_fd;
+    g_emergency_fd.store(new_fd, .release);
+    if (old_fd >= 0) {
+        _ = std.os.linux.close(old_fd);
+    }
     @memcpy(g_log_path_buf[0..p.len], p);
     g_log_path_buf[p.len] = 0;
     g_log_path_len = p.len;
@@ -304,6 +309,50 @@ pub fn setFileSink(path: ?[]const u8) bool {
 
     writeSessionHeaderLocked(new_fd, nowRealtimeMs());
     return true;
+}
+
+/// Lock-free, async-signal-safe emergency write directly to the active session log fd.
+/// Intentionally bypasses `g_file_lock`, `g_ring_lock`, and the 16MB soft cap so crash details
+/// are preserved even when locks are contended or a noisy script filled the log cap.
+pub fn writeEmergencyRaw(data: []const u8) void {
+    const fd = g_emergency_fd.load(.acquire);
+    if (fd < 0 or data.len == 0) return;
+    _ = writeRawAll(fd, data);
+}
+
+/// Write a crash/emergency block straight to the session log file and mirror chunks to logcat.
+pub fn writeEmergencyBlock(tag: [*:0]const u8, body: []const u8) void {
+    if (body.len == 0) return;
+    writeEmergencyRaw(body);
+    if (body[body.len - 1] != '\n') {
+        writeEmergencyRaw("\n");
+    }
+    if (!is_android) return;
+
+    var offset: usize = 0;
+    var chunks: usize = 0;
+    while (offset < body.len) {
+        if (chunks >= LOGCAT_MAX_CHUNKS) {
+            writeAndroidLogLine(PRIO_ERROR, tag, "... [logcat chunk limit reached; full crash block in session .log]");
+            break;
+        }
+        const remaining = body.len - offset;
+        if (remaining <= LOGCAT_CHUNK_MAX) {
+            writeAndroidLogLine(PRIO_ERROR, tag, body[offset..]);
+            break;
+        }
+        var cut = LOGCAT_CHUNK_MAX;
+        const window = body[offset .. offset + LOGCAT_CHUNK_MAX];
+        if (std.mem.lastIndexOfScalar(u8, window[LOGCAT_CHUNK_MAX / 2 ..], '\n')) |rel_nl| {
+            cut = LOGCAT_CHUNK_MAX / 2 + rel_nl;
+            writeAndroidLogLine(PRIO_ERROR, tag, body[offset .. offset + cut]);
+            offset += cut + 1;
+        } else {
+            writeAndroidLogLine(PRIO_ERROR, tag, body[offset .. offset + cut]);
+            offset += cut;
+        }
+        chunks += 1;
+    }
 }
 
 pub fn getFileSinkPath(out_buf: []u8) []const u8 {
@@ -726,4 +775,27 @@ test "log error throttle folds repeated identical errors" {
     try std.testing.expectEqual(ErrorThrottleAction.emit_summary, summary.action);
     try std.testing.expectEqual(@as(u32, 3), summary.suppressed_count);
     try std.testing.expectEqual(@as(u64, 7), summary.total_count);
+}
+
+test "writeEmergencyRaw writes lock-free to active fd and no-ops when unset" {
+    const prev = g_emergency_fd.swap(-1, .acq_rel);
+    defer g_emergency_fd.store(prev, .release);
+
+    // Safe no-op when no fd is active
+    writeEmergencyRaw("should-not-crash\n");
+
+    var pipe_fds: [2]i32 = undefined;
+    const prc = std.os.linux.pipe2(&pipe_fds, .{ .CLOEXEC = true });
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(prc));
+    defer _ = std.os.linux.close(pipe_fds[0]);
+    defer _ = std.os.linux.close(pipe_fds[1]);
+
+    g_emergency_fd.store(pipe_fds[1], .release);
+    const payload = "=== CRASH TEST ===\n";
+    writeEmergencyRaw(payload);
+
+    var buf: [64]u8 = undefined;
+    const n = std.os.linux.read(pipe_fds[0], &buf, buf.len);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(n));
+    try std.testing.expectEqualStrings(payload, buf[0..n]);
 }

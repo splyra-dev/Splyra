@@ -347,6 +347,7 @@ class SplyraModule : XposedModule() {
                 val debugRepl = metaText != null && Regex(""""debugRepl"\s*:\s*true""").containsMatchIn(metaText)
                 val sessionLog = metaText != null && Regex(""""sessionLog"\s*:\s*true""").containsMatchIn(metaText)
                 JavaBridge.enableSessionLogFile = sessionLog
+                JavaBridge.initSessionLogEarly(processName)
                 val flags = if (debugRepl) FLAG_ENABLE_REPL else 0
 
                 val resEntry = zip.getEntry("assets/splyra_res.sly")
@@ -377,6 +378,7 @@ class SplyraModule : XposedModule() {
 
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         super.onModuleLoaded(param)
+        JavaBridge.cachedProcessName = param.processName
         Log.d(TAG, "onModuleLoaded ${param.processName}")
 
         try {
@@ -471,12 +473,14 @@ class SplyraModule : XposedModule() {
             if (bundles.size == 1) {
                 val b = bundles[0]
                 JavaBridge.enableSessionLogFile = b.logEnabled
+                JavaBridge.initSessionLogEarly(param.processName)
                 Log.i(TAG, "Loaded bundle (${b.label}, logFile=${b.logEnabled})")
                 nativeStartEngineBundle(b.codeFd, b.resFd, param.processName)
                 engineStarted = true
                 return
             } else if (bundles.size > 1) {
                 JavaBridge.enableSessionLogFile = bundles.any { it.logEnabled }
+                JavaBridge.initSessionLogEarly(param.processName)
                 val limit = minOf(bundles.size, 16)
                 val codeFds = IntArray(limit)
                 val resFds = IntArray(limit)
@@ -540,6 +544,7 @@ class SplyraModule : XposedModule() {
                 byteArrayOf()
             }
 
+            JavaBridge.initSessionLogEarly(param.processName)
             nativeStartEngine(scriptBytes, param.processName)
             engineStarted = true
 

@@ -512,6 +512,53 @@ fn nativeInitLogFile(
     return 0;
 }
 
+fn nativeWriteEmergencyLog(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    jtag: jni.jstring,
+    jtext: jni.jstring,
+) callconv(.c) void {
+    _ = cls;
+    if (jtext == null) return;
+    const c_text = env.*.*.GetStringUTFChars.?(env, jtext, null) orelse return;
+    defer env.*.*.ReleaseStringUTFChars.?(env, jtext, c_text);
+    const text_slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_text)));
+
+    if (jtag != null) {
+        if (env.*.*.GetStringUTFChars.?(env, jtag, null)) |c_tag| {
+            defer env.*.*.ReleaseStringUTFChars.?(env, jtag, c_tag);
+            const tag_ptr: [*:0]const u8 = @ptrCast(c_tag);
+            log.writeEmergencyBlock(tag_ptr, text_slice);
+            return;
+        }
+    }
+    log.writeEmergencyBlock("SplyraCrash", text_slice);
+}
+
+fn nativeWriteSessionLog(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    priority: jni.jint,
+    jtag: jni.jstring,
+    jtext: jni.jstring,
+) callconv(.c) void {
+    _ = cls;
+    if (jtext == null) return;
+    const c_text = env.*.*.GetStringUTFChars.?(env, jtext, null) orelse return;
+    defer env.*.*.ReleaseStringUTFChars.?(env, jtext, c_text);
+    const text_slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_text)));
+
+    if (jtag != null) {
+        if (env.*.*.GetStringUTFChars.?(env, jtag, null)) |c_tag| {
+            defer env.*.*.ReleaseStringUTFChars.?(env, jtag, c_tag);
+            const tag_ptr: [*:0]const u8 = @ptrCast(c_tag);
+            log.printRaw(@intCast(priority), tag_ptr, text_slice);
+            return;
+        }
+    }
+    log.printRaw(@intCast(priority), TAG, text_slice);
+}
+
 fn nativeInvokeMainCallback(
     env: [*c]jni.JNIEnv,
     cls: jni.jclass,
@@ -1177,6 +1224,16 @@ const java_bridge_methods = [_]jni.JNINativeMethod{
         .name = "nativeInitLogFile",
         .signature = "(Ljava/lang/String;I)Z",
         .fnPtr = @ptrCast(@constCast(&nativeInitLogFile)),
+    },
+    .{
+        .name = "nativeWriteEmergencyLog",
+        .signature = "(Ljava/lang/String;Ljava/lang/String;)V",
+        .fnPtr = @ptrCast(@constCast(&nativeWriteEmergencyLog)),
+    },
+    .{
+        .name = "nativeWriteSessionLog",
+        .signature = "(ILjava/lang/String;Ljava/lang/String;)V",
+        .fnPtr = @ptrCast(@constCast(&nativeWriteSessionLog)),
     },
     .{
         .name = "nativeInvokeMainCallback",
