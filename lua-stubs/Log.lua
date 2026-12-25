@@ -51,4 +51,23 @@ function Log.hexdump(ptr_or_bytes, len) end
 ---@return string|nil
 function Log.hexString(ptr_or_bytes, len) end
 
+---@class SplyraCrashCaptureOpts
+---@field signals? (string|integer)[] 要捕获的信号列表（如 {"SIGSEGV", "SIGABRT"}，支持名称或编号）
+---@field trap? boolean 默认 false；为 true 时在默认集合中额外包含 SIGTRAP
+---@field maxFrames? integer 默认 8；ARM64 FP 栈回溯最大帧数（0..16）
+
+--- 启用 L3 Native 致命信号捕获（默认关闭，按需开启以保持反检测零侵入）
+--- 捕获后直接无锁写入会话 .log 并恢复原信号处理器/转发给 tombstoned
+---@param opts? SplyraCrashCaptureOpts
+---@return boolean ok, string|nil err
+function Log.enableCrashCapture(opts) end
+
+--- 关闭 Native 致命信号捕获并恢复此前保存的 sigaction 处理器
+---@return boolean disabled
+function Log.disableCrashCapture() end
+
+--- 查询当前是否已启用 Native 致命信号捕获
+---@return boolean enabled
+function Log.isCrashCaptureEnabled() end
+
 return Log

@@ -355,9 +355,12 @@ function onNativeInit()
     end, { matchArg = 0, matchVal = -100 })
     Kernel.hookSyscall("openat", { match = "su", skip = true, ret = -2 })
 
-    -- 3) 诊断信息与 RingBuffer 状态监控
-    local d = Kernel.diag()         -- { brpSlots, wrpSlots, mdscrEl1, hooks, logs }
+    -- 3) 诊断信息、退出监控与 RingBuffer 状态监控
+    local d = Kernel.diag()         -- { brpSlots, wrpSlots, mdscrEl1, hooks (含 exitWatch), logs }
     local st = Kernel.ringStats()   -- { dropped, pending, capacity = 512 }
+    -- Pure-KPM v0.10.0+ 可无注入监听目标进程崩溃/强杀/退出：
+    -- Kernel.watchExit({ persistUid = true }, function(ev) Log.w("[EXIT]", ev.tgid, ev.signalName, ev.status) end)
+    -- local exits = Kernel.lastExits(16)
 
     -- 4) 无痕页表 COW 热补丁 / 特征码扫描 / ARM64 硬件断点（需等 .so 加载完成）
     Native.onLoad("libtarget.so", function(mod)
@@ -519,7 +522,7 @@ v1/v2/v3 + 持久化自签证书；成品可直接安装 / 分享 / 另存为。
 
 ### 持久化会话日志与其它常用命令
 
-每次运行都会把本次完整日志自动落盘到目标应用目录（如 `/sdcard/Android/media/<pkg>/splyra_logs/*.log`），可用 `logs` 子命令直接查看、导出或清理：
+每次运行都会把本次完整日志自动落盘到目标应用目录（如 `/sdcard/Android/media/<pkg>/splyra_logs/*.log`），且默认自带 **L0（启动前同步建档 + 无锁紧急直写）**、**L1（Xposed Hook `Thread.dispatchUncaughtException` 记录 Java 崩溃栈）** 与 **L2（Android 11+ `ApplicationExitInfo` 回溯上次 `CRASH`/`SIGKILL`/LMK）**；遇到 Native 崩溃可按需在脚本中调用 `Log.enableCrashCapture()`（默认关闭，保持零 `sigaction` 暴露面）。可用 `logs` 子命令直接查看、导出或清理：
 
 ```bash
 ./splyra init my-mod                 # 创建项目模板 + LuaLS 类型补全 (.luarc.json)

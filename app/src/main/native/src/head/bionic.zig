@@ -134,6 +134,11 @@ pub extern fn clock_gettime(clk_id: c_int, tp: *Timespec) callconv(.c) c_int;
 pub extern fn __system_property_get(name: [*:0]const u8, value: [*]u8) callconv(.c) c_int;
 
 // ==================== POSIX Signals (Bionic sigaction / libsigchain) ====================
+pub const SIGILL: c_int = 4;
+pub const SIGTRAP: c_int = 5;
+pub const SIGABRT: c_int = 6;
+pub const SIGBUS: c_int = 7;
+pub const SIGFPE: c_int = 8;
 pub const SIGSEGV: c_int = 11;
 pub const SIGSYS: c_int = 31;
 pub const SA_SIGINFO: c_int = 0x00000004;

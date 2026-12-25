@@ -3,6 +3,7 @@ const std = @import("std");
 const lua = @import("../head/luajit.zig");
 const log = @import("../libs/log.zig");
 const hook_manager = @import("../runtime/hook_manager.zig");
+const crash_capture = @import("../runtime/crash_capture.zig");
 const repl_eval = @import("../repl/eval.zig");
 const memory = @import("../memory/mod.zig");
 const helpers = @import("helpers.zig");
@@ -41,6 +42,9 @@ pub fn luaopen_log(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "hex", .func = l_hex },
         .{ .name = "hexdump", .func = l_hex },
         .{ .name = "hexString", .func = l_hex_string },
+        .{ .name = "enableCrashCapture", .func = l_enable_crash_capture },
+        .{ .name = "disableCrashCapture", .func = l_disable_crash_capture },
+        .{ .name = "isCrashCaptureEnabled", .func = l_is_crash_capture_enabled },
     };
     for (funcs) |entry| {
         lua.lua_pushcfunction(L, entry.func);
@@ -290,5 +294,104 @@ fn l_hex_string(L: ?*lua.lua_State) callconv(.c) c_int {
     };
     defer allocator.free(formatted);
     lua.lua_pushlstring(L, formatted.ptr, formatted.len);
+    return 1;
+}
+
+/// Log.enableCrashCapture([opts]) -> boolean, err?
+/// opts = { signals?: (string|integer)[], trap?: boolean, maxFrames?: integer (0..16, default 8) }
+fn l_enable_crash_capture(L: ?*lua.lua_State) callconv(.c) c_int {
+    var cfg: crash_capture.Config = .{};
+    if (lua.lua_gettop(L) >= 1 and !lua.lua_isnil(L, 1)) {
+        if (!lua.lua_istable(L, 1)) {
+            lua.lua_pushboolean(L, 0);
+            lua.lua_pushstring(L, "Log.enableCrashCapture expects an optional opts table");
+            return 2;
+        }
+
+        lua.lua_getfield(L, 1, "trap");
+        if (!lua.lua_isnil(L, -1) and lua.lua_toboolean(L, -1) != 0) {
+            cfg.mask |= crash_capture.MASK_SIGTRAP;
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, 1, "maxFrames");
+        if (!lua.lua_isnil(L, -1)) {
+            if (lua.lua_type(L, -1) != lua.LUA_TNUMBER) {
+                lua.lua_pop(L, 1);
+                lua.lua_pushboolean(L, 0);
+                lua.lua_pushstring(L, "opts.maxFrames must be an integer between 0 and 16");
+                return 2;
+            }
+            const mf = lua.lua_tointeger(L, -1);
+            if (mf < 0 or mf > crash_capture.MAX_BACKTRACE_FRAMES) {
+                lua.lua_pop(L, 1);
+                lua.lua_pushboolean(L, 0);
+                lua.lua_pushstring(L, "opts.maxFrames must be an integer between 0 and 16");
+                return 2;
+            }
+            cfg.max_frames = @intCast(mf);
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, 1, "signals");
+        if (!lua.lua_isnil(L, -1)) {
+            if (!lua.lua_istable(L, -1)) {
+                lua.lua_pop(L, 1);
+                lua.lua_pushboolean(L, 0);
+                lua.lua_pushstring(L, "opts.signals must be an array of signal names or numbers");
+                return 2;
+            }
+            const sig_tbl = lua.lua_gettop(L);
+            const n = lua.lua_objlen(L, sig_tbl);
+            var mask: u32 = 0;
+            var idx: usize = 1;
+            while (idx <= n) : (idx += 1) {
+                lua.lua_rawgeti(L, sig_tbl, @intCast(idx));
+                const ty = lua.lua_type(L, -1);
+                const bit: ?u32 = if (ty == lua.LUA_TSTRING) blk: {
+                    var slen: usize = 0;
+                    const sptr = lua.lua_tolstring(L, -1, &slen);
+                    break :blk if (sptr != null) crash_capture.signalBitForName(sptr[0..slen]) else null;
+                } else if (ty == lua.LUA_TNUMBER) blk: {
+                    const num = lua.lua_tointeger(L, -1);
+                    break :blk crash_capture.signalBitForNumber(@intCast(num));
+                } else null;
+                lua.lua_pop(L, 1);
+                if (bit) |b| {
+                    mask |= b;
+                } else {
+                    lua.lua_pop(L, 1);
+                    lua.lua_pushboolean(L, 0);
+                    lua.lua_pushstring(L, "unsupported signal in opts.signals (allowed: SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP)");
+                    return 2;
+                }
+            }
+            cfg.mask = mask;
+        }
+        lua.lua_pop(L, 1);
+    }
+
+    crash_capture.enable(cfg) catch |err| {
+        const msg: [*:0]const u8 = switch (err) {
+            error.EmptySignalSet => "signal set cannot be empty",
+            error.SigactionFailed => "sigaction failed while installing crash capture",
+        };
+        lua.lua_pushboolean(L, 0);
+        lua.lua_pushstring(L, msg);
+        return 2;
+    };
+    lua.lua_pushboolean(L, 1);
+    return 1;
+}
+
+/// Log.disableCrashCapture() -> boolean
+fn l_disable_crash_capture(L: ?*lua.lua_State) callconv(.c) c_int {
+    lua.lua_pushboolean(L, if (crash_capture.disable()) 1 else 0);
+    return 1;
+}
+
+/// Log.isCrashCaptureEnabled() -> boolean
+fn l_is_crash_capture_enabled(L: ?*lua.lua_State) callconv(.c) c_int {
+    lua.lua_pushboolean(L, if (crash_capture.isEnabled()) 1 else 0);
     return 1;
 }

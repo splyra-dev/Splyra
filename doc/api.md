@@ -402,8 +402,14 @@ Native.attach(dartFnAddr, {
 | `Log.dump(val, [opts_or_depth])` | 调用全局 `dump()` 并以 Debug 级别打印 |
 | `Log.hex(ptr_or_bytes, [len=64])` / `Log.hexdump(...)` | 打印 16 字节/行经典 Hex + ASCII 转储（支持内存指针、Lua 字节串以及 Java `byte[]`/`ByteBuffer`，安全校验不可读地址） |
 | `Log.hexString(ptr_or_bytes, [len=64])` | 仅返回格式化后的 hexdump 字符串（不自动打印），读取失败返回 `nil` |
+| `Log.enableCrashCapture([opts])` | 按需启用 L3 Native 致命信号捕获（**默认关闭**）；`opts = { signals?: (string\|integer)[], trap?: boolean, maxFrames?: integer (0..16, 默认 8) }`；捕获后无锁直写当前 `.log`（含信号、fault_addr、PC/LR/SP/FP、寄存器与 `/proc/self/maps` 模块偏移）并恢复/转发原处理器至 `tombstoned` |
+| `Log.disableCrashCapture()` | 关闭 Native 致命信号捕获并恢复此前保存的 `sigaction` 处理器，返回是否已执行关闭 |
+| `Log.isCrashCaptureEnabled()` | 查询当前是否已启用 Native 致命信号捕获 |
 
-> **自动会话日志持久化**：每次注入目标应用运行后，Splyra 会在宿主应用首次获取到 `Application` 时自动创建独立会话日志文件（无需额外存储权限，优先保存至 `/sdcard/Android/media/<pkg>/splyra_logs/YYYYMMDD_HHMMSS_pid<PID>.log` 方便系统/MT 文件管理器直接浏览，不可写时回退 `/sdcard/Android/data/<pkg>/files/splyra_logs/`）。底层直接通过 Linux 系统调用实时落盘（防闪退丢日志且免疫 `libc.so` Hook 递归），并自动按时间顺序回放 `Application` 初始化前的早启动日志；单目录最多保留最近 `30` 份历史日志，单文件上限 `16 MB`。
+> **自动会话日志持久化与异常/退出记录**：每次注入目标应用运行后，Splyra 会在引擎启动前（`onModuleLoaded` 提前同步建档，若不可写则在 `onPackageLoaded` / `onPackageReady` / `Application.onCreate` 自动重试）创建独立会话日志文件（优先 `/sdcard/Android/media/<pkg>/splyra_logs/YYYYMMDD_HHMMSS_pid<PID>.log`，不可写时回退 `dataDir/files/splyra_logs/`）。底层直接通过 Linux 系统调用实时落盘（防闪退丢日志且免疫 `libc.so` Hook 递归），并自动按时间顺序回放早启动日志；单目录最多保留最近 `30` 份历史日志，单文件上限 `16 MB`。
+> - **L1（默认开启，低侵入）**：通过 Xposed Hook `Thread.dispatchUncaughtException`（不替换 `DefaultUncaughtExceptionHandler`）只读记录未捕获 Java 异常栈与 `Caused by` 链，无锁直写会话 `.log` 与 Logcat，随后原样放行给 App 与系统崩溃流程。
+> - **L2（默认开启，零风险）**：Android 11+ 下次启动时自动通过 `ApplicationExitInfo` 回溯上次进程退出原因（`CRASH` / `CRASH_NATIVE` / `LOW_MEMORY` / `SIGNALED` / `ANR` / `FREEZER` 等、信号名与 PSS/RSS），以 `[W/SplyraExit]` 或 `[I/SplyraExit]` 写入新会话日志。
+> - **L3（默认关闭，按需开启）**：`Log.enableCrashCapture()` 注册独立 `sigaltstack` + `SA_SIGINFO | SA_ONSTACK`（通过 Bionic `sigaction` / `libsigchain`，不抢 ART 空指针检测）；强反作弊目标可保持关闭以维持零 `sigaction` 暴露面。
 
 ### 5.1 长日志与内嵌 NUL 的处理约定
 
@@ -1390,6 +1396,8 @@ end
 | `Kernel.nop(addr, [count=1], [opts])` / `Kernel.retBool(addr, [val=true], [opts])` / `Kernel.retInt(addr, val, [opts])` | 常用 ARM64 无痕 COW 补丁快捷构造器：`nop`（`1..16` 条）、`retBool`、`retInt`（32 位整数），均不触发 `mprotect` 且兼容 `Ui.HookSwitch` 与 `Splyra.reset()` 自动还原（`v0.7.0+`） | `patch \| nil, err` |
 | `Kernel.scanMem(pattern, [opts])` / `Kernel.scanMem(moduleName, pattern, [opts])` | 基于内核 `FOLL_FORCE` 页表读取的 IDA 通配符扫描器（支持 `??`/`?`，最长 128 字节）；`opts = { module, start, endAddr, size, perms, pid, limit = 64 }`（`limit` 上限 1024）。未指定 `perms` 时连同 `---p` 保护段一并扫描且跳过未映射空洞不崩溃（`v0.7.0+`） | `Ptr[] \| nil, err` |
 | `Kernel.watchHw(addr, [opts], [cb])` | 安装 ARM64 硬件断点/观察点并自动完成单步重装；`opts = { mode = "x"\|"w"\|"r"\|"rw", size = 1\|2\|4\|8, tid = 0, allThreads = false, once = false, setRegs = { x0 = ..., pc = "lr" }, setReg, onHit }` | `handle \| nil, err` |
+| `Kernel.watchExit([opts], [cb])` | 注册 KPM `do_exit` 进程/线程退出监控（需 `splyra_bridge.kpm v0.10.0+`，推荐在 Pure-KPM 宿主代理模式下监听目标崩溃）；`opts = { threads = false, persistUid = true }`；回调收到 `kind = "exit"` 事件（含 `signal`、`signalName`、`status`、`exitCode`、`isGroupLeader`、`coredump`、`isCrash`、`tgid`、`tid`） | `handle \| nil, err` |
+| `Kernel.lastExits([limit=32])` | 查询当前 UID 最近捕获的 `do_exit` 退出历史（`1..32` 条，最新在前，需 `splyra_bridge.kpm v0.10.0+`）；只要目标 UID 存在活跃会话或退出监控，组长退出时会自动记录 | `ExitRecord[] \| nil, err` |
 
 - **约束与自动多槽位**：
   - 地址 `addr` 必须按 `size` 对齐（`addr % size == 0`），且 `mode = "x"`（执行断点）固定要求 `size = 4`；分配调试寄存器槽位前 KPM 会通过 `access_process_vm` 探针校验目标地址在当前进程已映射可读（如传入 `0x1000` 等未映射地址直接返回 `nil, "FAULT"`）。受硬件调试寄存器限制，每个线程可用执行断点与观察点各约 4 个。

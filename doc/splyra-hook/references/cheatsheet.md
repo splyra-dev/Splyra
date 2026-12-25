@@ -412,6 +412,8 @@ Log.setTag("T")                 -- 仅改正文前缀风格的 tag（实际输�
 Log.hex(ptr, 64) / Log.hexdump(...)
 Log.hexString(ptr, 16)
 Log.getFile() / Log.setFile(false)
+Log.enableCrashCapture({ trap = false, maxFrames = 8 }) -- 按需开启 L3 Native 致命信号捕获（默认关闭）
+Log.disableCrashCapture() / Log.isCrashCaptureEnabled()
 Log.dump(val)
 
 local Sys = require("Sys")
@@ -522,6 +524,8 @@ Kernel.patchHex(addr, "1F 20 03 D5")             -- 无痕 COW 十六进制补�
 Kernel.scanMem("libfoo.so", "FD 7B ?? A9", { limit = 64 }) -- FOLL_FORCE 扫描（未指定 perms 时含 ---p 段）
 Kernel.watchHw(addr, { mode="x"|"w"|"r"|"rw", size=4, allThreads=true, once=true, setRegs={x0=1,pc="lr"} }, cb)
 -- allThreads 会枚举 /proc/self/task 存量 TID；枚举失败/空结果返回 nil, err 并回滚
+Kernel.watchExit({ threads=false, persistUid=true }, function(ev) print(ev.tgid, ev.signalName, ev.status) end) -- KPM v0.10.0+
+Kernel.lastExits(16)                             -- 最近退出历史（最新在前，KPM v0.10.0+）
 Kernel.listRules() / Kernel.clear([{ allUid = true }])
 
 -- 无注入 Pure-KPM 代理自省 (v0.9.0+, 宿主 Sandbox 内跨 UID 控制目标进程)

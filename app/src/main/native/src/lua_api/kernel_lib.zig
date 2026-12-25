@@ -40,6 +40,9 @@ const CMD_FD_HIDE_ADD: usize = 22;
 const CMD_FD_HIDE_DEL: usize = 23;
 const CMD_UNAME_SET: usize = 24;
 const CMD_UNAME_CLEAR: usize = 25;
+const CMD_EXIT_WATCH_ADD: usize = 28;
+const CMD_EXIT_WATCH_DEL: usize = 29;
+const CMD_EXIT_HISTORY: usize = 30;
 
 const CMD_ADMIN_STATUS: usize = 0x100;
 const CMD_ADMIN_GRANT: usize = 0x101;
@@ -64,6 +67,13 @@ const SC_FLAG_SET_ARGS: u32 = 1 << 6;
 
 const EV_FLAG_SKIPPED: u32 = 1 << 0;
 const EV_FLAG_HAS_RET: u32 = 1 << 1;
+const EV_KIND_EXIT: u32 = 4;
+
+const EXIT_FLAG_INCLUDE_THREADS: u32 = 1 << 0;
+const EXIT_FLAG_PERSIST_UID: u32 = 1 << 1;
+const EXIT_FLAG_GROUP_LEADER: u32 = 1 << 2;
+const EXIT_FLAG_COREDUMP: u32 = 1 << 3;
+const MAX_EXIT_HISTORY: usize = 32;
 
 const MAX_PATTERN_LEN: usize = 63;
 const MAX_REDIRECT_TO_LEN: usize = 191;
@@ -103,6 +113,25 @@ const DIAG_FLAG_STATX: u32 = 1 << 6;
 const DIAG_FLAG_INOTIFY: u32 = 1 << 7;
 const DIAG_FLAG_UNAME: u32 = 1 << 8;
 const DIAG_FLAG_PROXY_OPS: u32 = 1 << 9;
+const DIAG_FLAG_EXIT_WATCH: u32 = 1 << 10;
+
+pub const ExitWatchReq = extern struct {
+    flags: u32 = 0,
+    _pad: u32 = 0,
+};
+
+pub const ExitRecord = extern struct {
+    seq: u64 = 0,
+    ts_ns: u64 = 0,
+    uid: u32 = 0,
+    tgid: i32 = 0,
+    pid: i32 = 0,
+    exit_code: i32 = 0,
+    signal: u32 = 0,
+    status: u32 = 0,
+    flags: u32 = 0,
+    _pad: u32 = 0,
+};
 
 pub const ProxyGrantReq = extern struct {
     controller_uid: u32 = 0,
@@ -487,8 +516,27 @@ fn parseKvDecU64(text: []const u8, key: []const u8) ?u64 {
     return null;
 }
 
+fn signalName(sig: u32) ?[]const u8 {
+    return switch (sig) {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        31 => "SIGSYS",
+        else => null,
+    };
+}
+
 fn pushEventTable(L: ?*lua.lua_State, ev: *const KernelEvent) void {
-    lua.lua_createtable(L, 0, 20);
+    lua.lua_createtable(L, 0, 24);
     const t = lua.lua_gettop(L);
 
     lua.lua_pushnumber(L, @floatFromInt(ev.seq));
@@ -500,6 +548,7 @@ fn pushEventTable(L: ?*lua.lua_State, ev: *const KernelEvent) void {
     const kind_str: [*:0]const u8 = switch (ev.kind) {
         2 => "hook",
         3 => "hwbp",
+        4 => "exit",
         else => "trace",
     };
     lua.lua_pushstring(L, kind_str);
@@ -514,6 +563,12 @@ fn pushEventTable(L: ?*lua.lua_State, ev: *const KernelEvent) void {
         }
         lua.lua_setfield(L, t, "mode");
         lua.lua_pushnil(L);
+    } else if (ev.kind == EV_KIND_EXIT) {
+        if (signalName(ev.nr)) |sname| {
+            lua.lua_pushlstring(L, sname.ptr, sname.len);
+        } else {
+            lua.lua_pushstring(L, "EXIT");
+        }
     } else if (findSyscallByNr(ev.nr)) |def| {
         lua.lua_pushlstring(L, def.name.ptr, def.name.len);
     } else {
@@ -594,6 +649,26 @@ fn pushEventTable(L: ?*lua.lua_State, ev: *const KernelEvent) void {
             lua.lua_pushinteger(L, @intCast(hits_v));
             lua.lua_setfield(L, t, "hits");
         }
+    } else if (ev.kind == EV_KIND_EXIT) {
+        const eflags: u32 = @truncate(ev.args[2]);
+        lua.lua_pushinteger(L, @intCast(ev.nr));
+        lua.lua_setfield(L, t, "signal");
+        if (signalName(ev.nr)) |sname| {
+            lua.lua_pushlstring(L, sname.ptr, sname.len);
+        } else {
+            lua.lua_pushnil(L);
+        }
+        lua.lua_setfield(L, t, "signalName");
+        lua.lua_pushinteger(L, @intCast(ev.args[0]));
+        lua.lua_setfield(L, t, "status");
+        lua.lua_pushinteger(L, @intCast(ev.ret));
+        lua.lua_setfield(L, t, "exitCode");
+        lua.lua_pushboolean(L, if ((eflags & EXIT_FLAG_GROUP_LEADER) != 0) 1 else 0);
+        lua.lua_setfield(L, t, "isGroupLeader");
+        lua.lua_pushboolean(L, if ((eflags & EXIT_FLAG_COREDUMP) != 0) 1 else 0);
+        lua.lua_setfield(L, t, "coredump");
+        lua.lua_pushboolean(L, if (ev.nr != 0) 1 else 0);
+        lua.lua_setfield(L, t, "isCrash");
     }
 }
 
@@ -3999,10 +4074,11 @@ fn l_diag(L: ?*lua.lua_State) callconv(.c) c_int {
     lua.lua_pushinteger(L, @intCast(info.log_seq));
     lua.lua_setfield(L, tbl, "logSeq");
 
-    lua.lua_createtable(L, 0, 10);
+    lua.lua_createtable(L, 0, 11);
     const htbl = lua.lua_gettop(L);
     const hook_flags = [_]struct { name: [*:0]const u8, bit: u32 }{
         .{ .name = "exitHook", .bit = DIAG_FLAG_EXIT_HOOK },
+        .{ .name = "exitWatch", .bit = DIAG_FLAG_EXIT_WATCH },
         .{ .name = "bufOps", .bit = DIAG_FLAG_BUF_OPS },
         .{ .name = "memOps", .bit = DIAG_FLAG_MEM_OPS },
         .{ .name = "hwbpOps", .bit = DIAG_FLAG_HWBP_OPS },
@@ -4129,6 +4205,175 @@ fn attachExistingThreadGroup(L: ?*lua.lua_State, rule_id: u32, skipped_out: *usi
     if (enumerated == 0) return "allThreads found no thread IDs in /proc/self/task";
     enumerated_out.* = enumerated;
     return null;
+}
+
+fn l_exit_watch_unhook(L: ?*lua.lua_State) callconv(.c) c_int {
+    if (checkAndUnmarkHandle(L)) {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    }
+    var removed = false;
+    lua.lua_getfield(L, 1, "ruleId");
+    const rid_i = lua.lua_tointeger(L, -1);
+    lua.lua_pop(L, 1);
+    if (rid_i > 0) {
+        const rid: u32 = @intCast(rid_i);
+        unregisterCallbackRef(L, rid);
+        switch (callBridgePrctlRaw(CMD_EXIT_WATCH_DEL, rid, 0)) {
+            .ok => |cnt| removed = cnt > 0,
+            .err => |msg| {
+                lua.lua_pushboolean(L, 0);
+                lua.lua_pushstring(L, msg);
+                return 2;
+            },
+        }
+    }
+    markHandleUnhooked(L);
+    lua.lua_pushboolean(L, if (removed) 1 else 0);
+    return 1;
+}
+
+/// Kernel.watchExit([opts], [callback]) -> HookHandle | (nil, err)
+/// opts = { threads?: boolean, persistUid?: boolean (default true) }
+fn l_watch_exit(L: ?*lua.lua_State) callconv(.c) c_int {
+    var opts_idx: c_int = 0;
+    var cb_idx: c_int = 0;
+    const argc = lua.lua_gettop(L);
+    var i: c_int = 1;
+    while (i <= @min(argc, 2)) : (i += 1) {
+        if (lua.lua_isfunction(L, i) and cb_idx == 0) {
+            cb_idx = i;
+        } else if (lua.lua_istable(L, i) and opts_idx == 0) {
+            opts_idx = i;
+        } else if (!lua.lua_isnil(L, i)) {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "watchExit expects optional opts table and/or callback function");
+            return 2;
+        }
+    }
+
+    var req: ExitWatchReq = .{ .flags = EXIT_FLAG_PERSIST_UID };
+    if (opts_idx != 0) {
+        lua.lua_getfield(L, opts_idx, "threads");
+        if (!lua.lua_isnil(L, -1) and lua.lua_toboolean(L, -1) != 0) {
+            req.flags |= EXIT_FLAG_INCLUDE_THREADS;
+        }
+        lua.lua_pop(L, 1);
+
+        lua.lua_getfield(L, opts_idx, "persistUid");
+        if (!lua.lua_isnil(L, -1) and lua.lua_toboolean(L, -1) == 0) {
+            req.flags &= ~EXIT_FLAG_PERSIST_UID;
+        }
+        lua.lua_pop(L, 1);
+    }
+
+    switch (callBridgePrctlRaw(CMD_EXIT_WATCH_ADD, @intFromPtr(&req), 0)) {
+        .ok => |rid_raw| {
+            const rid: u32 = @intCast(rid_raw);
+            if (cb_idx != 0) {
+                if (!registerCallbackRef(L, rid, cb_idx)) {
+                    _ = callBridgePrctlRaw(CMD_EXIT_WATCH_DEL, rid, 0);
+                    lua.lua_pushnil(L);
+                    lua.lua_pushstring(L, "callback slot pool full");
+                    return 2;
+                }
+                ensurePollerStarted();
+            }
+
+            lua.lua_createtable(L, 0, 8);
+            const h = lua.lua_gettop(L);
+            lua.lua_pushinteger(L, @intCast(rid));
+            lua.lua_setfield(L, h, "ruleId");
+            lua.lua_pushboolean(L, 0);
+            lua.lua_setfield(L, h, "_unhooked");
+            lua.lua_pushboolean(L, 1);
+            lua.lua_setfield(L, h, "_enabled");
+            lua.lua_pushcfunction(L, l_exit_watch_unhook);
+            lua.lua_setfield(L, h, "unhook");
+            lua.lua_pushcfunction(L, l_exit_watch_unhook);
+            lua.lua_setfield(L, h, "remove");
+            lua.lua_pushcfunction(L, l_rule_is_unhooked);
+            lua.lua_setfield(L, h, "isUnhooked");
+            lua.lua_pushcfunction(L, l_sc_rule_enable);
+            lua.lua_setfield(L, h, "enable");
+            lua.lua_pushcfunction(L, l_rule_is_enabled);
+            lua.lua_setfield(L, h, "isEnabled");
+            helpers.registerSessionResource(L, "kernel_exit", h, "watchExit");
+            return 1;
+        },
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    }
+}
+
+/// Kernel.lastExits([limit]) -> ExitRecord[] | (nil, err)
+fn l_last_exits(L: ?*lua.lua_State) callconv(.c) c_int {
+    const req_lim: usize = blk: {
+        if (lua.lua_isnoneornil(L, 1)) break :blk MAX_EXIT_HISTORY;
+        if (lua.lua_type(L, 1) != lua.LUA_TNUMBER) {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "limit must be an integer between 1 and 32");
+            return 2;
+        }
+        const n = lua.lua_tointeger(L, 1);
+        if (n < 1 or n > MAX_EXIT_HISTORY) {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, "limit must be an integer between 1 and 32");
+            return 2;
+        }
+        break :blk @intCast(n);
+    };
+
+    var records: [MAX_EXIT_HISTORY]ExitRecord = @splat(.{});
+    switch (callBridgePrctlRaw(CMD_EXIT_HISTORY, req_lim, @intFromPtr(&records))) {
+        .ok => |cnt_raw| {
+            const cnt = @min(cnt_raw, req_lim);
+            lua.lua_createtable(L, @intCast(cnt), 0);
+            const arr = lua.lua_gettop(L);
+            for (records[0..cnt], 0..) |*rec, idx| {
+                lua.lua_createtable(L, 0, 12);
+                const r = lua.lua_gettop(L);
+                lua.lua_pushnumber(L, @floatFromInt(rec.seq));
+                lua.lua_setfield(L, r, "seq");
+                lua.lua_pushnumber(L, @floatFromInt(rec.ts_ns));
+                lua.lua_setfield(L, r, "tsNs");
+                lua.lua_pushinteger(L, @intCast(rec.uid));
+                lua.lua_setfield(L, r, "uid");
+                lua.lua_pushinteger(L, @intCast(rec.tgid));
+                lua.lua_setfield(L, r, "tgid");
+                lua.lua_pushinteger(L, @intCast(rec.pid));
+                lua.lua_setfield(L, r, "pid");
+                lua.lua_pushinteger(L, @intCast(rec.exit_code));
+                lua.lua_setfield(L, r, "exitCode");
+                lua.lua_pushinteger(L, @intCast(rec.signal));
+                lua.lua_setfield(L, r, "signal");
+                if (signalName(rec.signal)) |sname| {
+                    lua.lua_pushlstring(L, sname.ptr, sname.len);
+                } else {
+                    lua.lua_pushnil(L);
+                }
+                lua.lua_setfield(L, r, "signalName");
+                lua.lua_pushinteger(L, @intCast(rec.status));
+                lua.lua_setfield(L, r, "status");
+                lua.lua_pushboolean(L, if ((rec.flags & EXIT_FLAG_GROUP_LEADER) != 0) 1 else 0);
+                lua.lua_setfield(L, r, "isGroupLeader");
+                lua.lua_pushboolean(L, if ((rec.flags & EXIT_FLAG_COREDUMP) != 0) 1 else 0);
+                lua.lua_setfield(L, r, "coredump");
+                lua.lua_pushboolean(L, if (rec.signal != 0) 1 else 0);
+                lua.lua_setfield(L, r, "isCrash");
+                lua.lua_rawseti(L, arr, @intCast(idx + 1));
+            }
+            return 1;
+        },
+        .err => |msg| {
+            lua.lua_pushnil(L);
+            lua.lua_pushstring(L, msg);
+            return 2;
+        },
+    }
 }
 
 /// Kernel.watchHw(addr, [opts], [cb]) -> handle | (nil, err)
@@ -5319,6 +5564,8 @@ pub fn luaopen_kernel(L: ?*lua.lua_State) callconv(.c) c_int {
         .{ .name = "retInt", .func = l_kpatch_ret_int },
         .{ .name = "scanMem", .func = l_scan_mem },
         .{ .name = "watchHw", .func = l_watch_hw },
+        .{ .name = "watchExit", .func = l_watch_exit },
+        .{ .name = "lastExits", .func = l_last_exits },
         .{ .name = "listRules", .func = l_list_rules },
         .{ .name = "clear", .func = l_clear },
     };
@@ -5336,6 +5583,8 @@ pub fn register(L: ?*lua.lua_State) void {
 
 test "kernel_lib proxy ABI sizes and remote ELF helpers" {
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(ProxyGrantReq));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(ExitWatchReq));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(ExitRecord));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(Elf64Ehdr));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(Elf64Phdr));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(Elf64Dyn));

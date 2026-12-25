@@ -736,6 +736,36 @@ function Kernel.module(name, pidOrOpts) end
 ---@return SplyraKernelRemoteModule|nil mod, string|nil err
 function Kernel.waitModule(name, timeoutOrOpts) end
 
+---@class SplyraKernelExitWatchOpts
+---@field threads? boolean 默认 false；为 true 时同时上报子线程退出
+---@field persistUid? boolean 默认 true；目标进程崩溃/重启后规则仍保留（UID 级）
+
+---@class SplyraKernelExitRecord
+---@field seq integer 递增序号
+---@field tsNs integer 内核单调时钟纳秒时间戳
+---@field uid integer 目标 UID
+---@field tgid integer 进程 TGID
+---@field pid integer 退出的线程/进程 PID
+---@field exitCode integer 内核 do_exit 原始 exit_code
+---@field signal integer 终止信号号（0 表示正常退出）
+---@field signalName string|nil 信号名（如 "SIGSEGV" / "SIGKILL"）
+---@field status integer 正常退出状态码（(exitCode >> 8) & 0xff）
+---@field isGroupLeader boolean 是否为主线程/进程组长退出
+---@field coredump boolean exit_code 是否带 coredump 标志
+---@field isCrash boolean 是否因信号终止（signal ~= 0）
+
+--- 注册 KPM `do_exit` 进程/线程退出监控（需 `splyra_bridge.kpm v0.10.0+`）
+--- 在目标崩溃/被杀/退出前写入事件环并记录到 `Kernel.lastExits()` 历史
+---@param optsOrCb? SplyraKernelExitWatchOpts|fun(ev: SplyraKernelEvent)
+---@param cbOrOpts? fun(ev: SplyraKernelEvent)|SplyraKernelExitWatchOpts
+---@return SplyraHookHandle|nil handle, string|nil err
+function Kernel.watchExit(optsOrCb, cbOrOpts) end
+
+--- 查询当前 UID 最近捕获的进程退出记录（最多 32 条，最新在前，需 `splyra_bridge.kpm v0.10.0+`）
+---@param limit? integer 默认 32（1..32）
+---@return SplyraKernelExitRecord[]|nil records, string|nil err
+function Kernel.lastExits(limit) end
+
 --- 清空当前进程在 `splyra_bridge.kpm` 中的规则、策略与事件回调（传 `{ allUid = true }` 时清空整 UID）
 ---@param opts? SplyraKernelClearOpts
 ---@return integer|nil count, string|nil err
