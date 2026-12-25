@@ -25,8 +25,33 @@ jobs:
       - name: Verify API docs sync
         run: diff -u doc/api.md doc/splyra-hook/references/api.md
 
+      - name: Resolve Skill version
+        id: ver
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/skill-v* ]]; then
+            echo "version=${GITHUB_REF_NAME#skill-v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Package Skill ZIP
-        run: ./gradlew :app:packageSkill --no-daemon
+        run: |
+          if [ -n "${{ steps.ver.outputs.version }}" ]; then
+            ./gradlew :app:packageSkill -Psplyra.skillVersion="${{ steps.ver.outputs.version }}" --no-daemon
+            unzip -p "app/release/splyra-skill-${{ steps.ver.outputs.version }}.zip" splyra-hook/SKILL.md | grep -qE "^  version: ${{ steps.ver.outputs.version }}$"
+          else
+            ./gradlew :app:packageSkill --no-daemon
+          fi
+
+      - name: Generate release notes
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          python3 .github/scripts/gen_release_notes.py \
+            --component skill \
+            --tag "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --output app/release/RELEASE_NOTES.md \
+            --tg-output app/release/TG_NOTES.txt
 
       - name: Generate checksums
         run: |
@@ -37,7 +62,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: app/release/RELEASE_NOTES.md
           files: |
             app/release/splyra-skill-*.zip
             app/release/SHA256SUMS.txt
@@ -53,4 +78,5 @@ jobs:
             --kind skill \
             --tag "${{ github.ref_name }}" \
             --repo "${{ github.repository }}" \
+            --notes-file app/release/TG_NOTES.txt \
             --files app/release/splyra-skill-*.zip

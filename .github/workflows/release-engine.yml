@@ -70,6 +70,16 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./gradlew release buildStub -Psplyra.contributors.refresh=true --no-daemon
 
+      - name: Generate release notes
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          python3 .github/scripts/gen_release_notes.py \
+            --component engine \
+            --tag "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --output app/release/RELEASE_NOTES.md \
+            --tg-output app/release/TG_NOTES.txt
+
       - name: Generate checksums
         run: |
           cd app/release
@@ -88,7 +98,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: app/release/RELEASE_NOTES.md
           files: |
             app/release/Splyra-*.apk
             app/release/SHA256SUMS.txt
@@ -104,4 +114,5 @@ jobs:
             --kind engine \
             --tag "${{ github.ref_name }}" \
             --repo "${{ github.repository }}" \
+            --notes-file app/release/TG_NOTES.txt \
             --files app/release/Splyra-*.apk

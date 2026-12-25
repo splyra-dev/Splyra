@@ -48,36 +48,31 @@ def resolve_files(patterns: list[str]) -> list[str]:
     return found
 
 
-def same_prefix_glob(tag: str) -> str:
-    if tag.startswith("cli-v"):
-        return "cli-v*"
-    if tag.startswith("skill-v"):
-        return "skill-v*"
-    if tag.startswith("stubs-v"):
-        return "stubs-v*"
-    return "v[0-9]*"
-
-
-def recent_commits(tag: str, limit: int = 6) -> list[str]:
-    try:
-        pattern = same_prefix_glob(tag)
-        prev_proc = subprocess.run(
-            ["git", "describe", "--tags", "--abbrev=0", "--match", pattern, f"{tag}^"],
-            capture_output=True, text=True, check=False,
-        )
-        rev_range = f"{prev_proc.stdout.strip()}..{tag}" if prev_proc.returncode == 0 and prev_proc.stdout.strip() else tag
-        log_proc = subprocess.run(
-            ["git", "log", rev_range, f"-n{limit}", "--no-merges", "--pretty=format:%s"],
-            capture_output=True, text=True, check=False,
-        )
-        if log_proc.returncode != 0:
-            return []
-        return [line.strip() for line in log_proc.stdout.splitlines() if line.strip()]
-    except OSError:
+def load_notes_lines(notes_file: str | None) -> list[str]:
+    if not notes_file or not os.path.isfile(notes_file):
         return []
+    with open(notes_file, "r", encoding="utf-8") as f:
+        lines = []
+        for raw in f.read().splitlines():
+            cleaned = raw.strip()
+            if not cleaned:
+                continue
+            if cleaned.startswith("• "):
+                cleaned = cleaned[2:].strip()
+            elif cleaned.startswith(("- ", "* ")):
+                cleaned = cleaned[2:].strip()
+            if cleaned:
+                lines.append(cleaned)
+        return lines
 
 
-def build_caption(kind: str, tag: str, repo: str, files: list[str]) -> str:
+def build_caption(
+    kind: str,
+    tag: str,
+    repo: str,
+    files: list[str],
+    notes_lines: list[str] | None = None,
+) -> str:
     emoji, title = KIND_META.get(kind, ("📦", "Splyra 新版本发布"))
     release_url = f"https://github.com/{repo}/releases/tag/{tag}"
 
@@ -96,7 +91,29 @@ def build_caption(kind: str, tag: str, repo: str, files: list[str]) -> str:
             lines.append(f"• <code>{fname}</code> ({fsize})")
         files_block = "\n📦 <b>产物</b>\n" + "\n".join(lines) + "\n"
 
-    caption = header + files_block + footer
+    notes_block = ""
+    clean_notes = notes_lines or []
+    if clean_notes:
+        kept: list[str] = []
+        for idx, line in enumerate(clean_notes):
+            candidate_lines = kept + [f"• {html.escape(line)}"]
+            if idx + 1 < len(clean_notes):
+                reserve = "\n• …详见 GitHub Release"
+            else:
+                reserve = ""
+            candidate_block = "\n📝 <b>更新内容</b>\n" + "\n".join(candidate_lines) + reserve + "\n"
+            if len(header + candidate_block + files_block + footer) <= MAX_CAPTION_LEN:
+                kept.append(f"• {html.escape(line)}")
+            else:
+                if kept:
+                    kept.append("• …详见 GitHub Release")
+                break
+        if kept:
+            notes_block = "\n📝 <b>更新内容</b>\n" + "\n".join(kept) + "\n"
+
+    caption = header + notes_block + files_block + footer
+    if len(caption) > MAX_CAPTION_LEN:
+        caption = header + files_block + footer
     if len(caption) > MAX_CAPTION_LEN:
         caption = header + footer
     if len(caption) > MAX_CAPTION_LEN:
@@ -138,6 +155,7 @@ def main() -> int:
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "splyra-dev/Splyra"))
     parser.add_argument("--chat-id", default=os.environ.get("TELEGRAM_CHAT_ID") or "@Splyra")
     parser.add_argument("--files", nargs="*", default=[])
+    parser.add_argument("--notes-file", default="", help="Optional plain-text changelog summary file")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -147,7 +165,8 @@ def main() -> int:
         return 0
 
     files = resolve_files(args.files)
-    caption = build_caption(args.kind, args.tag, args.repo, files)
+    notes_lines = load_notes_lines(args.notes_file)
+    caption = build_caption(args.kind, args.tag, args.repo, files, notes_lines=notes_lines)
     print(f"Prepared Telegram caption ({len(caption)}/{MAX_CAPTION_LEN} chars), {len(files)} file(s).")
     if args.dry_run:
         print("--- CAPTION PREVIEW ---")

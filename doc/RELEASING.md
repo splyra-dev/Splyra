@@ -87,18 +87,19 @@ APK 与 skill **分开发布**——APK 迭代频繁，skill 不必跟着重发�
 
 ```bash
 ./gradlew packageSkill
+# 指定版本号（CI 打 skill-v* Tag 时自动传入）
+./gradlew packageSkill -Psplyra.skillVersion=1.7.0
 ```
 
-产出 `app/release/splyra-skill-<skill版本>.zip`，文件名里的版本来自 SKILL.md 的
-`version` 字段（如 `1.0.1`），与 APK 版本无关。
+产出 `app/release/splyra-skill-<skill版本>.zip`。版本优先级：`-Psplyra.skillVersion` → 最新 `skill-v*` Git Tag → `SKILL.md` 源文件的 `version` 字段，**无需手动改版本号**。
 
-SKILL.md 源文件**只维护自己的 `version` 和静态内容**。打包时才把下面三个字段注入
-zip 内的副本，不回写源文件，因此不会弄脏 git 工作区：
+打包时只改写 zip 内的 `SKILL.md` 副本，不回写源文件，因此不会弄脏 git 工作区：
 
 | 字段 | 来源 |
 | :--- | :--- |
+| `version` | `-Psplyra.skillVersion` / 最新 `skill-v*` Tag / 源文件 `version` |
 | `splyra-version` | 打包时的 APK versionName |
-| `cli-version` | `./splyra` 的 `__version__` |
+| `cli-version` | `-Psplyra.cliVersion` / 最新 `cli-v*` Tag / `./splyra` 回退值 |
 | `last-updated` | 打包当天日期 |
 
 解压后 zip 内的 `SKILL.md` 含完整元数据，可直接放进 `~/.claude/skills/`。
@@ -125,11 +126,25 @@ Zig 原生库由 `preBuild` 自动联动 `buildZigNative` 编译进 `src/main/jn
 ## 发布 checklist
 
 1. 提交所有改动（否则版本号会带 `-dirty`）
-2. 通过多前缀 Git Tag 触发 GitHub Actions 独立发版（各产物互不干扰，且均会在配置 `TELEGRAM_BOT_TOKEN` 后自动推送通知与文件到频道 `@Splyra`）：
+2. 通过多前缀 Git Tag 触发 GitHub Actions 独立发版（各产物互不干扰，且均会在配置 `TELEGRAM_BOT_TOKEN` 后自动推送通知、更新摘要与文件到频道 `@Splyra`）：
    - `git tag v0.3.0 && git push origin v0.3.0`：构建并发布 `Splyra-*.apk` + `Splyra-stub-*.apk`（`versioning.gradle.kts` 仅匹配 `v[0-9]*`，不会受前缀 Tag 干扰）
-   - `git tag stubs-v1.0.0 && git push origin stubs-v1.0.0`：单独发布 `splyra-lua-stubs-*.zip`（版本默认来自 [`lua-stubs/VERSION`](../lua-stubs/VERSION)，打 `stubs-v*` Tag 时自动使用 Tag 中的版本号）
-   - `git tag cli-v1.2.0 && git push origin cli-v1.2.0`：单独发布 `splyra`（Python 单文件）、`splyra.bat`（Windows 启动器）与 `splyra-windows-x64.exe`（PyInstaller 免 Python 单文件，由 `windows-latest` job 构建并校验 `--version`），附 `SHA256SUMS.txt`
-   - `git tag skill-v1.0.2 && git push origin skill-v1.0.2`：单独发布 `splyra-skill-*.zip`
+   - `git tag stubs-v1.0.0 && git push origin stubs-v1.0.0`：单独发布 `splyra-lua-stubs-*.zip`（打 `stubs-v*` Tag 时自动使用 Tag 中的版本号）
+   - `git tag cli-v1.2.0 && git push origin cli-v1.2.0`：单独发布 `splyra`（Python 单文件）、`splyra.bat`（Windows 启动器）与 `splyra-windows-x64.exe`（PyInstaller 免 Python 单文件），CI 通过 `.github/scripts/stamp_cli_version.py` 自动从 Tag 注入 `__version__` 并校验 `--version`（**无需手动改 `splyra` 里的版本号**），附 `SHA256SUMS.txt`
+   - `git tag skill-v1.0.2 && git push origin skill-v1.0.2`：单独发布 `splyra-skill-*.zip`，CI 自动传入 `-Psplyra.skillVersion` 注入 zip 内 `SKILL.md` 的 `version`（**无需手动改 `SKILL.md`**）
+
+### 组件独立更新日志
+
+单仓多组件发布时不再使用 GitHub 默认的跨前缀 `generate_release_notes`，改为由 `.github/scripts/gen_release_notes.py` 按**同前缀上一个 Tag** 和**组件路径白名单**过滤提交并按 Conventional Commit 分类生成（同时输出 Telegram 简短摘要）：
+
+```bash
+# 本地预览某组件即将生成的更新日志
+python3 .github/scripts/gen_release_notes.py --component engine --tag v0.6.2 --ref HEAD
+python3 .github/scripts/gen_release_notes.py --component cli    --tag cli-v1.6.0 --ref HEAD
+python3 .github/scripts/gen_release_notes.py --component skill  --tag skill-v1.7.0 --ref HEAD
+python3 .github/scripts/gen_release_notes.py --component stubs  --tag stubs-v1.2.0 --ref HEAD
+```
+
+若使用**附注标签**（`git tag -a v0.6.2 -m "这里写重点说明"`），脚本会把标签说明置顶放到 `### 📌 版本说明` 中，便于补充人工摘要。
 3. 若本机手动发版：按需运行 `./gradlew release buildStub`、`./gradlew packageLuaStubs` 或 `./gradlew packageSkill`；检查输出里的 `🔐 / ✅ / 🔑` 三行确认签名
 
 ## skill 包

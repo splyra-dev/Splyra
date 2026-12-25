@@ -28,7 +28,34 @@ import zipfile
 from datetime import datetime
 from collections import deque
 
-__version__ = "1.5.0"
+__version__ = "0.0.0-dev"
+_VERSION_STAMPED = False
+
+
+def _resolve_dev_cli_version(fallback: str) -> str:
+    """在源码仓库中直接运行未封装的 splyra 时，自动读取最新 cli-v* Git Tag 作为版本号。"""
+    if _VERSION_STAMPED or getattr(sys, "frozen", False):
+        return fallback
+    try:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        if not os.path.exists(os.path.join(script_dir, ".git")):
+            return fallback
+        proc = subprocess.run(
+            ["git", "-C", script_dir, "describe", "--tags", "--abbrev=0", "--match", "cli-v*"],
+            capture_output=True,
+            text=True,
+            timeout=0.5,
+            check=False,
+        )
+        tag = proc.stdout.strip()
+        if proc.returncode == 0 and tag.startswith("cli-v") and len(tag) > len("cli-v"):
+            return tag[len("cli-v"):]
+    except Exception:
+        pass
+    return fallback
+
+
+__version__ = _resolve_dev_cli_version(__version__)
 
 DEFAULT_GITHUB_REPO = "splyra-dev/Splyra"
 MODULE_PKG = "com.kulipai.splyra"

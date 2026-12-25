@@ -443,15 +443,40 @@ tasks.register("collectReleaseApk") {
 // **只在 zip 内的副本里注入**，不回写源文件——避免每发一次版就弄脏 git 工作区。
 val skillDir: File = rootProject.file("doc/splyra-hook")
 
+fun readLatestGitTagVersion(matchPattern: String, stripPrefix: String): String? {
+    return try {
+        val execOut = providers.exec {
+            workingDir = rootProject.projectDir
+            commandLine("git", "describe", "--tags", "--abbrev=0", "--match", matchPattern)
+            isIgnoreExitValue = true
+        }
+        val rc = execOut.result.get().exitValue
+        val out = execOut.standardOutput.asText.get().trim()
+        if (rc == 0 && out.startsWith(stripPrefix) && out.length > stripPrefix.length) {
+            out.removePrefix(stripPrefix)
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
 fun readCliVersion(): String {
+    val override = (project.findProperty("splyra.cliVersion") as String?)?.trim()
+    if (!override.isNullOrEmpty()) return override
+    readLatestGitTagVersion("cli-v*", "cli-v")?.let { return it }
     val cli = rootProject.file("splyra")
     if (!cli.isFile) return "unknown"
     val m = Regex("""(?m)^__version__\s*=\s*["']([^"']+)["']""").find(cli.readText(Charsets.UTF_8))
     return m?.groupValues?.get(1) ?: "unknown"
 }
 
-/** skill 自身版本，从 SKILL.md 源文件的 frontmatter 读取（决定 zip 文件名） */
+/** skill 自身版本：优先 `-Psplyra.skillVersion`，其次最新 `skill-v*` Tag，最后回退 SKILL.md */
 fun readSkillVersion(): String {
+    val override = (project.findProperty("splyra.skillVersion") as String?)?.trim()
+    if (!override.isNullOrEmpty()) return override
+    readLatestGitTagVersion("skill-v*", "skill-v")?.let { return it }
     val md = File(skillDir, "SKILL.md")
     if (!md.isFile) return "0.0.0"
     val text = md.readText(Charsets.UTF_8)
@@ -473,9 +498,10 @@ tasks.register<Zip>("packageSkill") {
     from(skillDir) {
         exclude("**/.DS_Store", "**/*.swp", "**/__pycache__/**")
         // 只改写 zip 内的这份副本，磁盘上的 SKILL.md 保持干净。
-        // 源文件里没有这三个字段，因此在 `  version:` 行之后插入；
-        // 若源文件已含同名字段则就地替换，不会重复插入。
+        // 仅替换 frontmatter 中首个 `  version:` 行并紧随注入运行时字段；
+        // 若源文件已含同名运行时字段则就地替换，不会重复插入。
         filesMatching("SKILL.md") {
+            var replacedVersion = false
             filter { line: String ->
                 val indent = "  "
                 val existing = mapOf(
@@ -489,15 +515,18 @@ tasks.register<Zip>("packageSkill") {
                     // 已有字段：就地更新
                     key != null && existing.containsKey(key) ->
                         "$indent$key: ${existing[key]}"
-                    // version 行后插入缺失的运行时字段（保持固定顺序）
-                    line.matches(Regex("\\s{2}version:.*")) -> buildString {
-                        append(line)
-                        append('\n')
-                        append(indent).append("splyra-version: $apkVersion")
-                        append('\n')
-                        append(indent).append("cli-version: $cliVersion")
-                        append('\n')
-                        append(indent).append("last-updated: '$today'")
+                    // frontmatter 首个 version 行：写入目标版本并插入运行时字段（保持固定顺序）
+                    !replacedVersion && line.matches(Regex("\\s{2}version:.*")) -> {
+                        replacedVersion = true
+                        buildString {
+                            append(indent).append("version: $skillVersion")
+                            append('\n')
+                            append(indent).append("splyra-version: $apkVersion")
+                            append('\n')
+                            append(indent).append("cli-version: $cliVersion")
+                            append('\n')
+                            append(indent).append("last-updated: '$today'")
+                        }
                     }
                     else -> line
                 }
