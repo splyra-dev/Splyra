@@ -71,6 +71,31 @@ class TestStampCliVersion(unittest.TestCase):
             )
             self.assertEqual(proc.stdout.strip(), "splyra 2.3.4")
 
+    def test_stamp_preserves_crlf_on_windows_checkout(self) -> None:
+        stamp_mod = load_module("stamp_cli_version", "stamp_cli_version.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = os.path.join(tmp, "splyra")
+            with open(os.path.join(REPO_ROOT, "splyra"), "rb") as src:
+                raw_crlf = src.read().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+            with open(dst, "wb") as out:
+                out.write(raw_crlf)
+
+            ver = stamp_mod.stamp_file(dst, "cli-v2.3.4")
+            self.assertEqual(ver, "2.3.4")
+
+            with open(dst, "rb") as f:
+                data = f.read()
+            self.assertIn(b'__version__ = "2.3.4"\r\n', data)
+            self.assertIn(b"_VERSION_STAMPED = True\r\n", data)
+
+            proc = subprocess.run(
+                [sys.executable, dst, "--version"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(proc.stdout.strip(), "splyra 2.3.4")
+
 
 class TestGenReleaseNotes(unittest.TestCase):
     def setUp(self) -> None:

@@ -7,8 +7,8 @@ import re
 import sys
 
 VERSION_RE = re.compile(r"^[0-9A-Za-z._+-]+$")
-__VERSION_LINE_RE = re.compile(r"""(?m)^__version__\s*=\s*["'][^"']*["']$""")
-STAMPED_LINE_RE = re.compile(r"(?m)^_VERSION_STAMPED\s*=\s*(False|True)$")
+__VERSION_LINE_RE = re.compile(r"""(?m)^__version__\s*=\s*["'][^"']*["'](?=[ \t]*\r?$)""")
+STAMPED_LINE_RE = re.compile(r"(?m)^_VERSION_STAMPED\s*=\s*(False|True)(?=[ \t]*\r?$)")
 
 
 def normalize_version(raw: str) -> str:
